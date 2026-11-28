@@ -10,7 +10,7 @@
 
 Evergreen runs on **macOS 14 or later** on Apple silicon and Intel Macs. When a release is available, download its `Evergreen-<version>.zip`, unzip it, and move **Evergreen.app** to **Applications**. If there’s no release ZIP yet, you can [build a local copy](CONTRIBUTING.md#build-and-run).
 
-Open Evergreen to start guided setup. You can revisit it anytime in **Settings → General → Set Up Evergreen**.
+Open Evergreen to start guided setup. It walks through App Store updates, when to restart apps, scheduling, opening Evergreen at login, and macOS permission to replace apps. Choose **Not Now** to skip setup, or return to it in **Settings → General → Set Up Evergreen…**.
 
 ## Check and install updates
 
@@ -19,6 +19,8 @@ Open Evergreen to start guided setup. You can revisit it anytime in **Settings �
 3. A **Newer release** with an **Update** button can be installed from Evergreen. Other releases link to the app or its release page.
 
 Evergreen can install compatible Sparkle and Electron releases, including ZIP-only Electron releases, and supports Google Chrome’s updater and Microsoft AutoUpdate. When Homebrew is installed, **Brew** lists updates to formulae and casks. System updates open **System Settings**. For eligible Mac App Store apps, you can opt in to installation in **Settings → Updates**. macOS may ask for administrator approval. Leave Docker Desktop updates off if you can’t interrupt its workloads.
+
+In the menu bar, the Evergreen icon shows what’s running, when the last run started, or whether an update window was missed. From there, you can **Check for Updates**, open **History** or **Settings…**, or select **Run Updates Now** when a missed run is available. **Quit Evergreen** is disabled while updates are being applied. Show or hide the icon in **Settings → General**.
 
 ## Choose when apps can restart
 
