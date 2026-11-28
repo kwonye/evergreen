@@ -8,13 +8,13 @@ struct ResultsTable: View {
     @ScaledMetric(relativeTo: .body) private var rowHeight = 46.0
     @State private var selection: RunResult.ID?
     @State private var sortOrder: [KeyPathComparator<RunResult>] = []
-
-    private var rows: [RunResult] {
-        sortOrder.isEmpty ? results : results.sorted(using: sortOrder)
-    }
+    @State private var reviewFilter: RunResultReview.Filter = .all
 
     var body: some View {
-        let distinguishers = RunResultLabels.distinguishers(for: results)
+        let review = RunResultReview(results: results)
+        let distinguishers = review.labels
+        let shown = review.visibleResults(reviewFilter)
+        let rows = sortOrder.isEmpty ? shown : shown.sorted(using: sortOrder)
         Table(rows, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("App", value: \.historyDisplayName) { result in
                 ResultAppCell(result: result, subtitle: distinguishers[result.id], rowHeight: rowHeight)
@@ -49,11 +49,19 @@ struct ResultsTable: View {
             }
             .width(min: 120)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if review.canFilter {
+                ResultFilterBar(review: review, filter: $reviewFilter)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            selectedDetail(labels: distinguishers)
+            selectedDetail(rows: rows, labels: distinguishers)
+        }
+        .onChange(of: shown.map(\.id)) { _, visibleIDs in
+            if let selection, !visibleIDs.contains(selection) { self.selection = nil }
         }
         .contextMenu(forSelectionType: RunResult.ID.self) { ids in
-            if let id = ids.first, let result = results.first(where: { $0.id == id }) {
+            if let id = ids.first, let result = rows.first(where: { $0.id == id }) {
                 Button("Copy Bundle ID") { copy(result.bundleID) }
                     .disabled(result.bundleID.isEmpty)
                 Button("Copy App Path") { copy(result.path) }
@@ -65,7 +73,7 @@ struct ResultsTable: View {
     }
 
     @ViewBuilder
-    private func selectedDetail(labels: [RunResult.ID: String]) -> some View {
+    private func selectedDetail(rows: [RunResult], labels: [RunResult.ID: String]) -> some View {
         if let selected = rows.first(where: { $0.id == selection }), !detailText(selected).isEmpty {
             let name = selected.historyDisplayName
             let heading = labels[selected.id].map { "\(name), \($0)" } ?? name
@@ -98,6 +106,33 @@ struct ResultsTable: View {
     private func copy(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+    }
+}
+
+private struct ResultFilterBar: View {
+    let review: RunResultReview
+    @Binding var filter: RunResultReview.Filter
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Picker("App results", selection: $filter) {
+                    Text("All Results").tag(RunResultReview.Filter.all)
+                    Text("Needs Review").tag(RunResultReview.Filter.needsReview)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 240)
+                Text("\(review.needsReview.count) of \(review.results.count) need review")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            Divider()
+        }
+        .background(.background)
     }
 }
 
