@@ -329,7 +329,7 @@ private struct ReportDetail: View {
                 switch ReportResultsPresentation(report: report, showProtected: showProtected) {
                 case .noAppResults:
                     ContentUnavailableView("No App Results", systemImage: "tray",
-                                           description: Text("Evergreen didn’t record any app outcomes for this run."))
+                                           description: Text("This report has no app results to display."))
                 case .protectedOnly:
                     ContentUnavailableView("Only Protected Apps", systemImage: "checkmark.shield",
                                            description: Text("Show protected apps to see the full report."))
