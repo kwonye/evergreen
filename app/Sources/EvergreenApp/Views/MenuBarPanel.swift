@@ -28,6 +28,10 @@ struct MenuBarPanel: View {
                         Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) }
                     }
                     .disabled(!model.updates.canCheck)
+                    .accessibilityIdentifier("menuBar.runMissedUpdates")
+                    if !model.updates.canCheck {
+                        unavailableReason("Available when Evergreen is ready and no updates are running.")
+                    }
                 }
                 action("Check for Updates", icon: "arrow.down.app") {
                     showWindow(.updates)
@@ -38,6 +42,7 @@ struct MenuBarPanel: View {
                 }
                 .accessibilityIdentifier("menuBar.checkForUpdates")
                 action("History", icon: "clock.arrow.circlepath") { showWindow(.history) }
+                    .accessibilityIdentifier("menuBar.history")
             }
             Divider()
             VStack(alignment: .leading, spacing: 4) {
@@ -49,11 +54,22 @@ struct MenuBarPanel: View {
                 .accessibilityIdentifier("menuBar.settings")
                 action("Quit \(AppInfo.displayName)", icon: "power") { NSApp.terminate(nil) }
                     .disabled(model.isApplying)
+                    .accessibilityIdentifier("menuBar.quit")
+                if model.isApplying {
+                    unavailableReason("You can quit after the current update finishes.")
+                }
             }
         }
         .padding(14)
         .frame(width: 260)
         .task { await model.startIfNeeded() }
+    }
+
+    private func unavailableReason(_ reason: String) -> some View {
+        Text(reason)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var status: String {
