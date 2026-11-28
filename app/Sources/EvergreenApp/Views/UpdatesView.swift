@@ -10,7 +10,7 @@ struct UpdatesView: View {
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
-    @State private var batchConfirmation: [UpdateItem]?
+    @State private var batchConfirmation: UpdateBatchPreview?
 
     private var isBrew: Bool { scope == .brew }
     private var title: String { isBrew ? "Brew" : "Apps" }
@@ -69,19 +69,11 @@ struct UpdatesView: View {
         .confirmationDialog(batchTitle,
                             isPresented: Binding(get: { batchConfirmation != nil },
                                                  set: { if !$0 { batchConfirmation = nil } }),
-                            titleVisibility: .visible, presenting: batchConfirmation) { items in
-            Button("Update All") { Task { await model.installAll(items, in: scope) } }
+                            titleVisibility: .visible, presenting: batchConfirmation) { preview in
+            Button("Update All") { Task { await model.installAll(preview.targets, in: scope) } }
             Button("Cancel", role: .cancel) {}
-        } message: { items in
-            if isBrew {
-                Text(items.contains(where: \.isRunning)
-                     ? "Evergreen updates packages one at a time and may close and reopen running apps."
-                     : "Evergreen updates the selected Homebrew packages one at a time.")
-            } else {
-                let message = "Save your work first. Evergreen updates apps one at a time and may close and reopen running apps."
-                Text(items.contains(where: \.isMacAppStoreApp)
-                     ? message + " macOS may ask for administrator approval." : message)
-            }
+        } message: { preview in
+            Text(preview.summary + "\n\n" + batchWarning(for: preview.targets))
         }
         .alert(title, isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if model.offerAppStoreOnError {
@@ -122,9 +114,20 @@ struct UpdatesView: View {
     }
 
     private var batchTitle: String {
-        let count = batchConfirmation?.count ?? 0
+        let count = batchConfirmation?.targets.count ?? 0
         let item = isBrew ? "package" : "app"
         return count == 1 ? "Update 1 \(item)?" : "Update \(count) \(item)s?"
+    }
+
+    private func batchWarning(for targets: [UpdateItem]) -> String {
+        if isBrew {
+            return targets.contains(where: \.isRunning)
+                ? "Evergreen updates packages one at a time and may close and reopen running apps."
+                : "Evergreen updates the selected Homebrew packages one at a time."
+        }
+        let message = "Save your work first. Evergreen updates apps one at a time and may close and reopen running apps."
+        return targets.contains(where: \.isMacAppStoreApp)
+            ? message + " macOS may ask for administrator approval." : message
     }
 
     private var header: some View {
@@ -163,11 +166,16 @@ struct UpdatesView: View {
                 .controlSize(.large)
                 .disabled(!model.canCheck)
                 .accessibilityIdentifier("\(accessibilityPrefix).check")
-            Button("Update All…") { batchConfirmation = model.batchCandidates(in: scope).map(withLiveRunningStatus) }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(!model.canCheck || model.batchCandidates(in: scope).isEmpty)
-                .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+            Button("Update All…") {
+                let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
+                guard !targets.isEmpty else { return }
+                batchConfirmation = UpdateBatchPreview(targets: targets,
+                                                       visibleIDs: search.isEmpty ? nil : Set(visible.map(\.id)))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!model.canCheck || model.batchCandidates(in: scope).isEmpty)
+            .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 19)
