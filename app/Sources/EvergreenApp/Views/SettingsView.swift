@@ -274,20 +274,41 @@ private struct GeneralSettingsView: View {
                      ? "Open \(AppInfo.displayName) when you sign in to your Mac."
                      : "Start at Login is available in the packaged \(AppInfo.displayName) app.")
             }
-            if let updater = model.appUpdater, updater.isAvailable {
-                Section("\(AppInfo.displayName) Updates") {
-                    Toggle("Automatically check for updates", isOn: Binding(
+            Section {
+                if let updater = model.appUpdater, AppUpdater.hasFeed {
+                    Toggle("Automatically check for Evergreen updates", isOn: Binding(
                         get: { updater.automaticallyChecks },
                         set: { enabled in updater.setAutomaticChecks(enabled) }
                     ))
-                    Toggle("Automatically install updates", isOn: Binding(
-                        get: { updater.automaticallyInstalls },
+                    .accessibilityIdentifier("settings.evergreenAutomaticChecks")
+                    Toggle("Automatically install Evergreen updates", isOn: Binding(
+                        get: { updater.canEnableAutomaticInstallation && updater.automaticallyInstalls },
                         set: { enabled in updater.setAutomaticInstallation(enabled) }
                     ))
-                    .disabled(!updater.automaticallyChecks)
-                    Button("Check for \(AppInfo.displayName) Updates…", action: updater.check)
-                        .disabled(!updater.canCheck || model.isApplying)
+                    .disabled(!updater.canEnableAutomaticInstallation)
+                    .accessibilityIdentifier("settings.evergreenAutomaticInstallation")
+                    if !updater.automaticallyChecks {
+                        Text("Turn on automatic checks to enable automatic installation.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else if !updater.allowsAutomaticUpdates {
+                        Text("Automatic installation is unavailable in this build.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                Button(AppUpdater.checkTitle, action: model.checkForEvergreenUpdates)
+                    .disabled(!model.canCheckForEvergreenUpdates)
+                    .accessibilityIdentifier("settings.checkForEvergreenUpdates")
+                if let message = model.evergreenUpdateAvailabilityMessage {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Evergreen Updates")
+            } footer: {
+                Text("Use Schedule to manage automatic updates for other apps.")
             }
             Section {
                 Toggle("Show \(AppInfo.displayName) in the menu bar", isOn: $model.showMenuBar)

@@ -11,11 +11,19 @@ final class AppUpdater {
     private(set) var canCheck = false
     private(set) var automaticallyChecks = false
     private(set) var automaticallyInstalls = false
+    private(set) var allowsAutomaticUpdates = false
 
-    var isAvailable: Bool { controller != nil }
+    static let checkTitle = "Check for Evergreen Updates…"
+    static let hasFeed = if let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String {
+        !feed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    } else {
+        false
+    }
+
+    var canEnableAutomaticInstallation: Bool { automaticallyChecks && allowsAutomaticUpdates }
 
     init() {
-        guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil else {
+        guard Self.hasFeed else {
             controller = nil
             return
         }
@@ -29,6 +37,8 @@ final class AppUpdater {
             .store(in: &observations)
         updater.publisher(for: \.automaticallyDownloadsUpdates).sink { [weak self] in self?.automaticallyInstalls = $0 }
             .store(in: &observations)
+        updater.publisher(for: \.allowsAutomaticUpdates).sink { [weak self] in self?.allowsAutomaticUpdates = $0 }
+            .store(in: &observations)
         controller.startUpdater()
     }
 
@@ -41,6 +51,7 @@ final class AppUpdater {
     }
 
     func setAutomaticInstallation(_ enabled: Bool) {
+        guard canEnableAutomaticInstallation else { return }
         controller?.updater.automaticallyDownloadsUpdates = enabled
     }
 }

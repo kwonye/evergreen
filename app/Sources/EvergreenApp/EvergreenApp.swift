@@ -81,9 +81,9 @@ struct EvergreenCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
             Button("About \(AppInfo.displayName)") { AboutPanel.show() }
-            if let updater = model.appUpdater, updater.isAvailable {
-                Button("Check for Evergreen Updates…", action: updater.check)
-                    .disabled(!updater.canCheck || model.isApplying)
+            if AppUpdater.hasFeed {
+                Button(AppUpdater.checkTitle, action: model.checkForEvergreenUpdates)
+                    .disabled(!model.canCheckForEvergreenUpdates)
             }
         }
         CommandGroup(replacing: .newItem) {}

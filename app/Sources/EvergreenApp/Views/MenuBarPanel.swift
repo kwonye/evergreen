@@ -39,7 +39,7 @@ struct MenuBarPanel: View {
                         unavailableReason("Available when Evergreen is ready and no updates are running.")
                     }
                 }
-                action("Check for Updates", icon: "arrow.down.app") {
+                action("Check for Other App Updates", icon: "arrow.down.app") {
                     showWindow(.updates)
                     Task {
                         await model.startIfNeeded()
@@ -47,6 +47,16 @@ struct MenuBarPanel: View {
                     }
                 }
                 .accessibilityIdentifier("menuBar.checkForUpdates")
+                action(AppUpdater.checkTitle, icon: "arrow.clockwise") {
+                    dismiss()
+                    NSApp.activate()
+                    model.checkForEvergreenUpdates()
+                }
+                .disabled(!model.canCheckForEvergreenUpdates)
+                .accessibilityIdentifier("menuBar.checkForEvergreenUpdates")
+                if let message = model.evergreenUpdateAvailabilityMessage {
+                    unavailableReason(message)
+                }
                 action(reviewMessage == nil ? "History" : "Review in History",
                        icon: reviewMessage == nil ? "clock.arrow.circlepath" : "exclamationmark.circle") {
                     showWindow(.history)

@@ -163,6 +163,23 @@ final class AppModel {
     let loginItem = LoginItemModel()
     let backgroundUpdates = LoginItemModel(agentPlist: AppInfo.scheduleAgentPlist)
     private(set) var appUpdater: AppUpdater?
+    var canCheckForEvergreenUpdates: Bool { appUpdater?.canCheck == true && !isApplying }
+
+    var evergreenUpdateAvailabilityMessage: String? {
+        if !AppUpdater.hasFeed {
+            return AppInfo.isDevelopmentBuild
+                ? "Evergreen Dev builds don’t receive in-app updates."
+                : "This build has no update feed for Evergreen."
+        }
+        if isApplying { return "Check again after the current update run finishes." }
+        return nil
+    }
+
+    func checkForEvergreenUpdates() {
+        guard canCheckForEvergreenUpdates else { return }
+        appUpdater?.check()
+    }
+
     @ObservationIgnored private(set) lazy var config = ConfigModel(store: configStore, app: self)
     @ObservationIgnored private(set) lazy var updates = UpdatesModel(app: self)
     @ObservationIgnored private(set) lazy var inventory = InventoryModel(app: self)
