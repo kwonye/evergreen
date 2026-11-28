@@ -1,3 +1,4 @@
+import AppKit
 import EvergreenKit
 import SwiftUI
 
@@ -13,32 +14,10 @@ struct ResultsTable: View {
     }
 
     var body: some View {
+        let distinguishers = RunResultLabels.distinguishers(for: results)
         Table(rows, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn("App", value: \.name) { result in
-                HStack(spacing: 8) {
-                    BundleIconView(bundleID: result.bundleID, size: 20)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            Text(result.name.isEmpty ? result.bundleID : result.name)
-                                .lineLimit(1)
-                            if result.bundleID == InventoryApp.ownBundleID {
-                                Image(systemName: "tree.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.blue)
-                                    .help("Evergreen leaves itself running during updates.")
-                                    .accessibilityLabel("This app")
-                            }
-                        }
-                        Text(result.bundleID)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                .frame(height: rowHeight, alignment: .leading)
-                .help(result.path.isEmpty ? result.bundleID : result.path)
-                .accessibilityElement(children: .combine)
+            TableColumn("App", value: \.historyDisplayName) { result in
+                ResultAppCell(result: result, subtitle: distinguishers[result.id], rowHeight: rowHeight)
             }
             .width(min: 150, ideal: 210)
 
@@ -66,34 +45,47 @@ struct ResultsTable: View {
                     .frame(height: rowHeight, alignment: .leading)
                     .foregroundStyle(.secondary)
                     .help(detailText(result))
+                    .accessibilityHint(detailText(result).isEmpty ? "" : "Select the row to read the full explanation below the table.")
             }
             .width(min: 120)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let selected = rows.first(where: { $0.id == selection }), !detailText(selected).isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    Divider()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(selected.name).font(.headline)
-                            Text(detailText(selected)).font(.callout).textSelection(.enabled)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                    }
-                    .frame(maxHeight: 110)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .background(.background)
-            }
+            selectedDetail(labels: distinguishers)
         }
         .contextMenu(forSelectionType: RunResult.ID.self) { ids in
             if let id = ids.first, let result = results.first(where: { $0.id == id }) {
                 Button("Copy Bundle ID") { copy(result.bundleID) }
+                    .disabled(result.bundleID.isEmpty)
+                Button("Copy App Path") { copy(result.path) }
+                    .disabled(result.path.isEmpty)
                 Button("Copy Detail") { copy(detailText(result)) }
                     .disabled(detailText(result).isEmpty)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func selectedDetail(labels: [RunResult.ID: String]) -> some View {
+        if let selected = rows.first(where: { $0.id == selection }), !detailText(selected).isEmpty {
+            let name = selected.historyDisplayName
+            let heading = labels[selected.id].map { "\(name), \($0)" } ?? name
+            VStack(alignment: .leading, spacing: 0) {
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(heading)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(detailText(selected)).font(.callout).textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+                .frame(maxHeight: 110)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .background(.background)
         }
     }
 
@@ -106,6 +98,45 @@ struct ResultsTable: View {
     private func copy(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+    }
+}
+
+private struct ResultAppCell: View {
+    let result: RunResult
+    let subtitle: String?
+    let rowHeight: Double
+
+    private var helpText: String {
+        let name = result.historyDisplayName
+        return subtitle.map { "\(name), \($0)" } ?? name
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            BundleIconView(bundleID: result.bundleID, size: 20)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(result.historyDisplayName).lineLimit(1)
+                    if result.bundleID == InventoryApp.ownBundleID {
+                        Image(systemName: "tree.fill")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                            .help("Evergreen leaves itself running during updates.")
+                            .accessibilityLabel("This app")
+                    }
+                }
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+        .frame(height: rowHeight, alignment: .leading)
+        .help(helpText)
+        .accessibilityElement(children: .combine)
     }
 }
 
