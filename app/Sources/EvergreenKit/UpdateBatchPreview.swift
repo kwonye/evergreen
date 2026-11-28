@@ -6,6 +6,7 @@ public struct UpdateBatchPreview: Identifiable, Sendable {
         public let id: UpdateItem.ID
         public let name: String
         public let location: String?
+        public let packageKindLabel: String?
         public let isOutsideSearch: Bool
     }
 
@@ -16,13 +17,18 @@ public struct UpdateBatchPreview: Identifiable, Sendable {
     /// Pass nil when there is no search filter, or the visible item IDs when opening the confirmation.
     public init(targets: [UpdateItem], visibleIDs: Set<String>?) {
         self.targets = targets
-        let pathsByName = Dictionary(grouping: targets.filter { $0.path != nil }) { $0.name.localizedLowercase }
-            .mapValues { $0.compactMap(\.path) }
+        let targetsByName = Dictionary(grouping: targets) { $0.name.localizedLowercase }
         rows = targets.map { target in
+            let peers = targetsByName[target.name.localizedLowercase] ?? []
             let location = target.path.flatMap { path in
-                Self.distinguishingLocation(for: path, among: pathsByName[target.name.localizedLowercase] ?? [])
+                Self.distinguishingLocation(for: path, among: peers.compactMap(\.path))
             }
-            return Row(id: target.id, name: target.name, location: location,
+            let packageKindLabel = target.brewPackage.flatMap { package -> String? in
+                let otherKind: BrewPackage.Kind = package.kind == .formula ? .cask : .formula
+                guard peers.contains(where: { $0.brewPackage?.kind == otherKind }) else { return nil }
+                return package.kind == .formula ? "Formula" : "Cask"
+            }
+            return Row(id: target.id, name: target.name, location: location, packageKindLabel: packageKindLabel,
                        isOutsideSearch: visibleIDs?.contains(target.id) == false)
         }
     }

@@ -52,6 +52,25 @@ import Testing
         #expect(unfiltered.rows.allSatisfy { !$0.isOutsideSearch })
     }
 
+    @Test func duplicateHomebrewNamesShowTheirKindsAndKeepApprovedIDsInOrder() throws {
+        let cask = try #require(BrewPackage(name: "shared-name", kind: .cask))
+        let formula = try #require(BrewPackage(name: "shared-name", kind: .formula))
+        let unique = try #require(BrewPackage(name: "unique-name", kind: .formula))
+        let targets = [cask, unique, formula].map { package in
+            UpdateItem(name: package.name, bundleID: nil, path: nil, brewPackage: package,
+                       installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false,
+                       repository: nil, status: .available, action: .install)
+        }
+        let approvedIDs = ["brew:cask:shared-name", "brew:formula:unique-name", "brew:formula:shared-name"]
+        let preview = UpdateBatchPreview(targets: targets, visibleIDs: nil)
+
+        #expect(preview.rows.map(\.name) == ["shared-name", "unique-name", "shared-name"])
+        #expect(preview.rows.map(\.packageKindLabel) == ["Cask", nil, "Formula"])
+        #expect(preview.rows.map(\.id) == approvedIDs)
+        #expect(preview.targets.map(\.id) == approvedIDs)
+        #expect(preview.targets == targets)
+    }
+
     @Test func noMatchingResultsMarksEveryCapturedTarget() {
         let targets = [app("Editor"), app("Chat")]
         let preview = UpdateBatchPreview(targets: targets, visibleIDs: [])

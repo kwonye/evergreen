@@ -274,11 +274,16 @@ private struct UpdateBatchReview: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.name)
-                        if let location = row.location {
-                            Text(location)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        Group {
+                            if let packageKind = row.packageKindLabel {
+                                Text(packageKind)
+                            }
+                            if let location = row.location {
+                                Text(location)
+                            }
                         }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if row.isOutsideSearch {
