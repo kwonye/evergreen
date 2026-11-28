@@ -66,14 +66,13 @@ struct UpdatesView: View {
         .onChange(of: model.canCheck) {
             if model.canCheck { Task { await model.load() } }
         }
-        .confirmationDialog(batchTitle,
-                            isPresented: Binding(get: { batchConfirmation != nil },
-                                                 set: { if !$0 { batchConfirmation = nil } }),
-                            titleVisibility: .visible, presenting: batchConfirmation) { preview in
-            Button("Update All") { Task { await model.installAll(preview.targets, in: scope) } }
-            Button("Cancel", role: .cancel) {}
-        } message: { preview in
-            Text(preview.summary + "\n\n" + batchWarning(for: preview.targets))
+        .sheet(item: $batchConfirmation) { preview in
+            UpdateBatchReview(
+                title: batchTitle(count: preview.targets.count),
+                warning: batchWarning(for: preview.targets),
+                rows: preview.rows,
+                confirm: { Task { await model.installAll(preview.targets, in: scope) } }
+            )
         }
         .alert(title, isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if model.offerAppStoreOnError {
@@ -113,8 +112,7 @@ struct UpdatesView: View {
         section("Up to date", items: items.filter { $0.path != nil && $0.status == .current })
     }
 
-    private var batchTitle: String {
-        let count = batchConfirmation?.targets.count ?? 0
+    private func batchTitle(count: Int) -> String {
         let item = isBrew ? "package" : "app"
         return count == 1 ? "Update 1 \(item)?" : "Update \(count) \(item)s?"
     }
@@ -254,6 +252,59 @@ struct UpdatesView: View {
                 }
             }
         }
+    }
+}
+
+private struct UpdateBatchReview: View {
+    let title: String
+    let warning: String
+    let rows: [UpdateBatchPreview.Row]
+    let confirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text(warning)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            List(rows) { row in
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.name)
+                        if let location = row.location {
+                            Text(location)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if row.isOutsideSearch {
+                        Text("Outside current search")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .listStyle(.inset)
+            .frame(height: 240)
+            .accessibilityLabel("Updates to install")
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Update All") {
+                    dismiss()
+                    confirm()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }
 

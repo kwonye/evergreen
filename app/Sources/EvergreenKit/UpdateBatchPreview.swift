@@ -1,31 +1,42 @@
 import Foundation
 
 /// A snapshot of the exact targets shown when the user opens the Update All confirmation.
-public struct UpdateBatchPreview: Sendable {
+public struct UpdateBatchPreview: Identifiable, Sendable {
+    public struct Row: Identifiable, Sendable, Equatable {
+        public let id: UpdateItem.ID
+        public let name: String
+        public let location: String?
+        public let isOutsideSearch: Bool
+    }
+
+    public let id = UUID()
     public let targets: [UpdateItem]
-    public let previewNames: [String]
-    public let additionalCount: Int
-    public let outsideSearchCount: Int
+    public let rows: [Row]
 
     /// Pass nil when there is no search filter, or the visible item IDs when opening the confirmation.
     public init(targets: [UpdateItem], visibleIDs: Set<String>?) {
         self.targets = targets
-        previewNames = targets.prefix(4).map(\.name)
-        additionalCount = targets.count - previewNames.count
-        outsideSearchCount = visibleIDs.map { visible in
-            targets.count { !visible.contains($0.id) }
-        } ?? 0
+        let pathsByName = Dictionary(grouping: targets.filter { $0.path != nil }) { $0.name.localizedLowercase }
+            .mapValues { $0.compactMap(\.path) }
+        rows = targets.map { target in
+            let location = target.path.flatMap { path in
+                Self.distinguishingLocation(for: path, among: pathsByName[target.name.localizedLowercase] ?? [])
+            }
+            return Row(id: target.id, name: target.name, location: location,
+                       isOutsideSearch: visibleIDs?.contains(target.id) == false)
+        }
     }
 
-    public var summary: String {
-        guard !previewNames.isEmpty else { return "" }
-        var names = previewNames
-        if additionalCount > 0 { names.append("\(additionalCount) more") }
-        let included = "Includes \(ListFormatter.localizedString(byJoining: names))."
-        switch outsideSearchCount {
-        case 0: return included
-        case 1: return included + " One update is outside the current search and is still included."
-        default: return included + " \(outsideSearchCount) updates are outside the current search and are still included."
+    private static func distinguishingLocation(for path: String, among paths: [String]) -> String? {
+        let peers = paths.filter { $0 != path }.map { ($0 as NSString).pathComponents }
+        guard !peers.isEmpty else { return nil }
+        let components = (path as NSString).pathComponents
+        for length in components.indices.dropFirst() {
+            let suffix = components.suffix(length)
+            if peers.allSatisfy({ $0.suffix(length) != suffix }) {
+                return "…/" + suffix.joined(separator: "/")
+            }
         }
+        return (path as NSString).abbreviatingWithTildeInPath
     }
 }
