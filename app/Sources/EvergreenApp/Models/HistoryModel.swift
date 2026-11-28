@@ -12,6 +12,8 @@ final class HistoryModel {
     private(set) var runs: [StoredRun] = []
     private(set) var state: LoadState = .idle
 
+    var requestedReview: RunReport?
+
     init(app: AppModel) {
         self.app = app
     }

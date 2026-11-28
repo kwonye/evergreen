@@ -28,6 +28,26 @@ import Testing
         #expect(!result.message.localizedCaseInsensitiveContains("scheduled"))
     }
 
+    @Test func reviewShortcutReplacesOlderSelectionOnlyWithMatchingLatest() throws {
+        let latest = try report("""
+        {"apply":true,"started_at":"2026-11-27T17:00:00Z","results":[
+          {"name":"Editor","status":"failed"},{"name":"Mail","status":"current"}]}
+        """)
+        let requested = try #require(status(latest).reviewReport)
+        var selection: HistorySelection? = .stored(URL(fileURLWithPath: "/fixture/older.json"))
+        selection = HistorySelection.reviewDestination(for: requested, latest: latest)
+        guard case .review(let selected) = selection else {
+            Issue.record("Expected the menu report to replace the archive selection")
+            return
+        }
+        let results = RunResultReview(results: selected.results)
+        #expect(results.visibleResults(.needsReview).map(\.name) == ["Editor"])
+        #expect(results.visibleResults(.all).map(\.name) == ["Editor", "Mail"])
+        let other = try report(#"{"apply":false,"started_at":"2026-11-27T17:00:00Z"}"#)
+        #expect(HistorySelection.reviewDestination(for: requested, latest: other) == nil)
+        #expect(HistorySelection.reviewDestination(for: requested, latest: nil) == nil)
+    }
+
     @Test func currentActivityAndMissedScheduleTakePrecedenceOverPastReport() throws {
         let applied = try report(#"{"apply":true,"started_at":"2026-11-27T17:00:00Z","results":[{"status":"deferred"}]}"#)
         #expect(status(applied, installing: true, checking: true, runningSchedule: true, missed: 4).message == "Installing update…")
@@ -46,6 +66,7 @@ import Testing
     ])
     func reportsWithoutAnActualDatedUpdateDoNotTriggerReview(_ json: String) throws {
         let result = status(try report(json))
+        #expect(result.reviewReport == nil)
         #expect(result.reviewMessage == nil)
         #expect(result.message == "Ready")
     }

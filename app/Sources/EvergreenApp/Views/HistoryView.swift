@@ -6,12 +6,8 @@ struct HistoryView: View {
     let stateDirectory: URL
     let reveal: () -> Void
 
-    private enum Item: Hashable {
-        case latest
-        case stored(URL)
-    }
-
-    @State private var selection: Item?
+    @State private var selection: HistorySelection?
+    @State private var reviewID = UUID()
     @State private var filter: HistoryJournal.Filter = .all
 
     var body: some View {
@@ -31,6 +27,17 @@ struct HistoryView: View {
                 }
             } else {
                 overview
+            }
+        }
+        .onChange(of: history.requestedReview, initial: true) {
+            guard let requested = history.requestedReview else { return }
+            selection = HistorySelection.reviewDestination(for: requested, latest: history.latest)
+            reviewID = UUID()
+            history.requestedReview = nil
+        }
+        .onChange(of: history.latest) {
+            if case .review(let requested) = selection, requested != history.latest {
+                selection = nil
             }
         }
         .navigationTitle("History")
@@ -125,8 +132,11 @@ struct HistoryView: View {
     }
 
     @ViewBuilder
-    private func detail(for item: Item) -> some View {
+    private func detail(for item: HistorySelection) -> some View {
         switch item {
+        case .review(let report):
+            ReportDetail(report: report, initialFilter: .needsReview)
+                .id(reviewID)
         case .latest:
             if let report = history.latest {
                 ReportDetail(report: report)
@@ -285,6 +295,7 @@ private struct JournalButtonStyle: ButtonStyle {
 
 private struct ReportDetail: View {
     let report: RunReport
+    var initialFilter: RunResultReview.Filter = .all
     @State private var showProtected = false
 
     var body: some View {
@@ -320,7 +331,7 @@ private struct ReportDetail: View {
                     ContentUnavailableView("Only Protected Apps", systemImage: "checkmark.shield",
                                            description: Text("Show protected apps to see the full report."))
                 } else {
-                    ResultsTable(results: results)
+                    ResultsTable(results: results, initialFilter: initialFilter)
                 }
             }
         }

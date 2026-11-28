@@ -2,6 +2,7 @@ import Foundation
 
 /// Presentation-only summary of current activity and the latest applied update report.
 public struct MenuBarRunStatus: Sendable {
+    public let reviewReport: RunReport?
     public let message: String
     public let reviewMessage: String?
 
@@ -15,6 +16,8 @@ public struct MenuBarRunStatus: Sendable {
         case 1: reviewMessage = "1 result needs review"
         case let count: reviewMessage = "\(count) results need review"
         }
+
+        reviewReport = reviewMessage == nil ? nil : applied
 
         if isInstalling {
             message = "Installing update…"
@@ -30,5 +33,15 @@ public struct MenuBarRunStatus: Sendable {
         } else {
             message = isReady ? "Ready" : "Starting…"
         }
+    }
+}
+
+public enum HistorySelection: Hashable {
+    case latest
+    case stored(URL)
+    case review(RunReport)
+
+    public static func reviewDestination(for requested: RunReport, latest: RunReport?) -> Self? {
+        requested == latest ? .review(requested) : nil
     }
 }

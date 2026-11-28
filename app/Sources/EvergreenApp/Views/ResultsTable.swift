@@ -10,6 +10,11 @@ struct ResultsTable: View {
     @State private var sortOrder: [KeyPathComparator<RunResult>] = []
     @State private var reviewFilter: RunResultReview.Filter = .all
 
+    init(results: [RunResult], initialFilter: RunResultReview.Filter = .all) {
+        self.results = results
+        _reviewFilter = State(initialValue: initialFilter)
+    }
+
     var body: some View {
         let review = RunResultReview(results: results)
         let distinguishers = review.labels

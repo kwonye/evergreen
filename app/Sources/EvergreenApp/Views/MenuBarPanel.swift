@@ -59,6 +59,7 @@ struct MenuBarPanel: View {
                 }
                 action(reviewMessage == nil ? "History" : "Review in History",
                        icon: reviewMessage == nil ? "clock.arrow.circlepath" : "exclamationmark.circle") {
+                    model.history.requestedReview = runStatus.reviewReport
                     showWindow(.history)
                 }
                 .accessibilityValue(reviewMessage.map { "Last update run: \($0)" } ?? "")
