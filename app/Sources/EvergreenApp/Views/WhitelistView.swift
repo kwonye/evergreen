@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 struct WhitelistView: View {
     let config: ConfigModel
     let inventory: InventoryModel
-    let revealConfig: () -> Void
     let addRequest: Int
 
     @Environment(\.undoManager) private var undoManager
@@ -60,21 +59,17 @@ struct WhitelistView: View {
     private var content: some View {
         if let error = config.loadError {
             ContentUnavailableView {
-                Label("Configuration Can’t Be Read", systemImage: "doc.badge.exclamationmark")
+                Label("Can’t Open Saved Settings", systemImage: "doc.badge.exclamationmark")
             } description: {
-                Text(error + "\n\n" + config.store.url.path).textSelection(.enabled)
+                Text("\(error) See General › Advanced in Settings for details.")
             } actions: {
-                HStack {
-                    Button("Reveal in Finder", action: revealConfig)
-                    Button("Reload") { config.reload() }
-                }
-                .fixedSize()
+                Button("Reload") { config.reload() }
             }
         } else if config.entries.isEmpty {
             ContentUnavailableView {
                 Label("No Whitelisted Apps", systemImage: "checkmark.shield")
             } description: {
-                Text("Whitelisted apps are never quit, updated or relaunched by Evergreen. Add exact bundle IDs or patterns such as com.jetbrains.*")
+                Text("Add an app you want Evergreen to leave alone. Evergreen won’t quit, update or relaunch whitelisted apps.")
             } actions: {
                 HStack {
                     Button("Add Running App…") { sheet = .runningApp }
@@ -99,7 +94,7 @@ struct WhitelistView: View {
                             }
                     }
                 } footer: {
-                    Text("Entries are exact bundle IDs or case-sensitive shell-style patterns (*, ?, [...]). Saved to \(config.store.url.path).")
+                    Text("Evergreen leaves all apps on this list alone.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)

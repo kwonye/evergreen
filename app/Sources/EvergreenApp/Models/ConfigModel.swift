@@ -11,9 +11,12 @@ final class ConfigModel {
 
     private(set) var entries: [WhitelistEntry] = []
     private(set) var settings = EngineSettings()
-    /// Set when the file cannot be parsed; all edits are refused until it is fixed.
-    private(set) var loadError: String?
-    /// Last failed edit (shown as an alert).
+    /// Set when settings cannot be read; edits are refused until they can be loaded again.
+    private var loadIssue: ConfigFeedback?
+    private var saveDiagnostic: String?
+    var loadError: String? { loadIssue?.message }
+    var diagnostic: String? { loadIssue?.diagnostic ?? saveDiagnostic }
+    /// Plain-language failed edit message (shown as an alert).
     var actionError: String?
 
     init(store: ConfigStore, app: AppModel) {
@@ -29,9 +32,9 @@ final class ConfigModel {
             let document = try store.load()
             entries = try document.whitelistEntries()
             settings = try document.settings()
-            loadError = nil
+            loadIssue = nil
         } catch {
-            loadError = error.localizedDescription
+            loadIssue = ConfigFeedback.loadFailure(error)
         }
     }
 
@@ -99,19 +102,23 @@ final class ConfigModel {
             let document = try store.update(change)
             entries = try document.whitelistEntries()
             settings = try document.settings()
-            loadError = nil
+            loadIssue = nil
+            saveDiagnostic = nil
             // The engine reports `whitelisted` per app; refresh so badges reflect the new config.
             Task { await app.inventory.refresh() }
             return true
-        } catch let error as ConfigError {
-            // A parse failure means the file changed underneath us; surface it and stop editing.
-            switch error {
-            case .invalidJSON, .notAnObject, .unexpectedType: loadError = error.localizedDescription
-            case .invalidSettings: break
-            }
-            actionError = error.localizedDescription
         } catch {
-            actionError = error.localizedDescription
+            // A parse failure means the file changed underneath us; refuse further edits.
+            if let configError = error as? ConfigError {
+                switch configError {
+                case .invalidJSON, .notAnObject, .unexpectedType:
+                    loadIssue = ConfigFeedback.loadFailure(error)
+                case .invalidSettings: break
+                }
+            }
+            let issue = ConfigFeedback.saveFailure(error)
+            actionError = issue.message
+            saveDiagnostic = issue.diagnostic
         }
         return false
     }

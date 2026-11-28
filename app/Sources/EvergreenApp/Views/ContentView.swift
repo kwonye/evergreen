@@ -82,8 +82,7 @@ struct ContentView: View {
             case .brew:
                 UpdatesView(model: model.updates, config: model.config, scope: .brew)
             case .whitelist:
-                WhitelistView(config: model.config, inventory: model.inventory,
-                              revealConfig: model.revealConfigInFinder, addRequest: model.whitelistAddRequest)
+                WhitelistView(config: model.config, inventory: model.inventory, addRequest: model.whitelistAddRequest)
             case .history:
                 HistoryView(history: model.history, stateDirectory: model.stateDirectory,
                             reveal: model.revealStateDirectoryInFinder)
@@ -110,7 +109,7 @@ private struct EngineStatusFooter: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .help(help)
+        .help(text)
         .accessibilityElement(children: .combine)
     }
 
@@ -135,7 +134,4 @@ private struct EngineStatusFooter: View {
         }
     }
 
-    private var help: String {
-        model.scheduler.error ?? "State: \(model.stateDirectory.path)"
-    }
 }

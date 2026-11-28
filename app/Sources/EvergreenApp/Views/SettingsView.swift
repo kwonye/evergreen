@@ -50,11 +50,10 @@ private struct BehaviorSettingsView: View {
                 Section {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                    HStack {
-                        Button("Reveal in Finder", action: model.revealConfigInFinder)
-                        Button("Reload") { config.reload(); draft = config.settings }
-                    }
+                    Text("See General › Advanced in Settings for details.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Reload") { config.reload(); draft = config.settings }
                 }
             }
             if schedule {
@@ -91,17 +90,6 @@ private struct BehaviorSettingsView: View {
                 }
             }
             Section {
-                LabeledContent("Config file") {
-                    HStack {
-                        Text(config.store.url.path)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(config.store.url.path)
-                            .textSelection(.enabled)
-                        Button("Reveal in Finder", action: model.revealConfigInFinder)
-                    }
-                }
                 HStack {
                     if saved && !isDirty {
                         Label("Saved", systemImage: "checkmark").foregroundStyle(.green).font(.callout)
@@ -113,10 +101,6 @@ private struct BehaviorSettingsView: View {
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(!isDirty || !problems.isEmpty || !config.canEdit)
                 }
-            } footer: {
-                Text(verbatim: "\(AppInfo.displayName) saves these settings to your configuration file.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
@@ -146,7 +130,7 @@ private struct BehaviorSettingsView: View {
             if enablingSchedule { Task { await ScheduleNotifications.requestPermission() } }
         } else {
             // Shown here rather than in the main window's whitelist alert.
-            saveError = config.actionError ?? "Unknown error"
+            saveError = config.actionError ?? "Your changes weren’t saved. Reload and try again."
             config.actionError = nil
         }
     }
@@ -315,32 +299,50 @@ private struct GeneralSettingsView: View {
                 Text("With the Dock icon hidden, open \(AppInfo.displayName) from the menu bar.")
             }
             Section {
-                PathField(title: "State folder", prompt: "Default",
-                          path: $draftStateFolder)
-            } header: {
-                Text("Local State")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: "The state folder holds reports, the daily gate and the run lock. Default: \(HistoryStore.defaultStateDirectory.path). Use the same folder as your scheduled job so History and the daily gate agree.")
-                }
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            Section {
-                HStack {
-                    if model.scheduler.isBusy {
-                        Text("Available when the current run finishes.").font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("Advanced") {
+                    LabeledContent("Configuration file") {
+                        HStack {
+                            Text(model.config.store.url.path)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(model.config.store.url.path)
+                                .textSelection(.enabled)
+                            Button("Show in Finder", action: model.revealConfigInFinder)
+                        }
                     }
-                    Spacer()
-                    Button("Apply State Folder") {
-                        model.stateDirectoryPath = draftStateFolder
-                        Task { await model.bootstrap() }
+                    if let diagnostic = model.config.diagnostic {
+                        LabeledContent("Last settings error") {
+                            Text(diagnostic).textSelection(.enabled)
+                        }
                     }
+                    if let diagnostic = model.scheduler.error {
+                        LabeledContent("Schedule diagnostic") {
+                            Text(diagnostic).textSelection(.enabled)
+                        }
+                    }
+                    PathField(title: "Report and run-state folder", prompt: "Default", path: $draftStateFolder)
+                    Text("Default: \(HistoryStore.defaultStateDirectory.path)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Text("If you run Evergreen from a scheduled job, use the same folder there so run history stays in sync.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        if model.scheduler.isBusy {
+                            Text("Available when the current run finishes.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Apply Folder") {
+                            model.stateDirectoryPath = draftStateFolder
+                            Task { await model.bootstrap() }
+                        }
                         .disabled(model.engineState == .loading || model.scheduler.isBusy || model.updates.isBusy
                                   || draftStateFolder == model.stateDirectoryPath)
+                    }
                 }
             }
         }
