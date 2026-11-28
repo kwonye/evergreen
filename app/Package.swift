@@ -25,6 +25,7 @@ let package = Package(
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
         .executableTarget(name: "EvergreenStoreInstaller", dependencies: ["EvergreenKit"]),
         .testTarget(name: "EvergreenKitTests", dependencies: ["EvergreenKit", "EvergreenArchive"]),
+        .testTarget(name: "EvergreenAppTests", dependencies: ["EvergreenApp", "EvergreenKit"]),
     ],
     swiftLanguageModes: [.v6]
 )

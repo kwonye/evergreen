@@ -326,14 +326,32 @@ private struct ReportDetail: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                let results = report.results.filter { showProtected || !$0.isProtected }
-                if results.isEmpty && !report.results.isEmpty {
+                switch ReportResultsPresentation(report: report, showProtected: showProtected) {
+                case .noAppResults:
+                    ContentUnavailableView("No App Results", systemImage: "tray",
+                                           description: Text("Evergreen didn’t record any app outcomes for this run."))
+                case .protectedOnly:
                     ContentUnavailableView("Only Protected Apps", systemImage: "checkmark.shield",
                                            description: Text("Show protected apps to see the full report."))
-                } else {
+                case .table(let results):
                     ResultsTable(results: results, initialFilter: initialFilter)
                 }
             }
+        }
+    }
+}
+
+enum ReportResultsPresentation: Equatable {
+    case noAppResults
+    case protectedOnly
+    case table([RunResult])
+
+    init(report: RunReport, showProtected: Bool) {
+        if report.results.isEmpty, report.apply, report.status == nil, report.startedDate != nil {
+            self = .noAppResults
+        } else {
+            let results = report.results.filter { showProtected || !$0.isProtected }
+            self = results.isEmpty && !report.results.isEmpty ? .protectedOnly : .table(results)
         }
     }
 }
