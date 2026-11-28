@@ -9,11 +9,17 @@ struct MenuBarPanel: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let runStatus = MenuBarRunStatus(isInstalling: model.updates.installingID != nil,
+                                         isChecking: model.updates.isChecking,
+                                         isRunningSchedule: model.scheduler.isBusy,
+                                         missedUpdateCount: model.scheduler.missed?.updateCount,
+                                         latestReport: model.history.latest, isReady: model.isEngineReady)
+        let reviewMessage = runStatus.reviewMessage
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Label(AppInfo.displayName, systemImage: "tree.fill")
                     .font(.headline)
-                Text(status)
+                Text(runStatus.message)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -41,8 +47,12 @@ struct MenuBarPanel: View {
                     }
                 }
                 .accessibilityIdentifier("menuBar.checkForUpdates")
-                action("History", icon: "clock.arrow.circlepath") { showWindow(.history) }
-                    .accessibilityIdentifier("menuBar.history")
+                action(reviewMessage == nil ? "History" : "Review in History",
+                       icon: reviewMessage == nil ? "clock.arrow.circlepath" : "exclamationmark.circle") {
+                    showWindow(.history)
+                }
+                .accessibilityValue(reviewMessage.map { "Last update run: \($0)" } ?? "")
+                .accessibilityIdentifier("menuBar.history")
             }
             Divider()
             VStack(alignment: .leading, spacing: 4) {
@@ -62,7 +72,11 @@ struct MenuBarPanel: View {
         }
         .padding(14)
         .frame(width: 260)
-        .task { await model.startIfNeeded() }
+        .task {
+            let wasReady = model.isEngineReady
+            await model.startIfNeeded()
+            if wasReady && !model.isApplying { await model.history.refresh() }
+        }
     }
 
     private func unavailableReason(_ reason: String) -> some View {
@@ -70,17 +84,6 @@ struct MenuBarPanel: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var status: String {
-        if model.updates.installingID != nil { return "Installing update…" }
-        if model.updates.isChecking { return "Checking for updates…" }
-        if model.scheduler.isBusy { return "Running scheduled updates…" }
-        if let missed = model.scheduler.missed { return "Scheduled update missed · \(missed.updateCount) ready" }
-        if let latest = model.history.latest, let date = latest.startedDate {
-            return "Last run \(date.formatted(date: .abbreviated, time: .shortened))"
-        }
-        return model.isEngineReady ? "Ready" : "Starting…"
     }
 
     private func action(_ title: String, icon: String, perform: @escaping () -> Void) -> some View {
