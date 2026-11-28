@@ -59,7 +59,7 @@ private struct BehaviorSettingsView: View {
             if schedule {
                 ScheduleFields(draft: $draft, hasHomebrew: model.hasHomebrew)
                 Section {
-                    Toggle("Run in background when \(AppInfo.displayName) is closed", isOn: Binding(
+                    Toggle(ScheduleSetupCopy.backgroundToggleTitle(appName: AppInfo.displayName), isOn: Binding(
                         get: { model.backgroundUpdates.isRegistered },
                         set: { enabled in
                             do { try model.backgroundUpdates.setRegistered(enabled) }
@@ -68,7 +68,7 @@ private struct BehaviorSettingsView: View {
                     ))
                     .disabled(!model.backgroundUpdates.isAvailable)
                     if model.backgroundUpdates.needsApproval {
-                        Button("Approve in Login Items", action: model.backgroundUpdates.openLoginItemsSettings)
+                        Button(ScheduleSetupCopy.approvalTitle, action: model.backgroundUpdates.openLoginItemsSettings)
                     }
                     Button("Missed Run Notifications…") {
                         Task { await ScheduleNotifications.requestPermission(openSettingsIfDenied: true) }

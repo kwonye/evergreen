@@ -96,7 +96,7 @@ struct SetupView: View {
                         choice("Restart apps that are already up to date", detail: "Leave this off to keep current apps running.",
                                icon: "arrow.clockwise", value: $draft.restartCurrent)
                     case .routine:
-                        choice("Run scheduled updates", detail: "Evergreen checks at the time you choose while it’s running.",
+                        choice("Run scheduled updates", detail: "Updates can start during the 30 minutes after the time you choose.",
                                icon: "calendar", value: $draft.automaticRuns)
                         if draft.automaticRuns {
                             DisclosureGroup(isExpanded: $editingSchedule) {
@@ -111,9 +111,14 @@ struct SetupView: View {
                                 }
                             }
                             .padding(.leading, 36)
+                            Text(backgroundScheduleNote)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, 36)
                         }
                         Divider()
-                        choice("Open \(AppInfo.displayName) at login", detail: "Start automatically when you sign in to your Mac.",
+                        choice("Open \(AppInfo.displayName) at login", detail: "This is separate from running updates while the app is closed.",
                                icon: "power", value: $startAtLogin)
                             .disabled(!model.loginItem.isAvailable)
                             .accessibilityIdentifier("setup.startAtLogin")
@@ -158,6 +163,12 @@ struct SetupView: View {
         .frame(width: 550, height: 505)
         .interactiveDismissDisabled()
         .accessibilityIdentifier("setup.sheet")
+    }
+
+    private var backgroundScheduleNote: String {
+        let background = model.backgroundUpdates
+        return ScheduleSetupCopy.backgroundNote(appName: AppInfo.displayName, isAvailable: background.isAvailable,
+                                                isEnabled: background.isEnabled, needsApproval: background.needsApproval)
     }
 
     private var scheduleSummary: String {
