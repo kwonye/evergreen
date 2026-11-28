@@ -20,7 +20,7 @@ Open Evergreen to start guided setup. It walks through App Store updates, when t
 
 Evergreen can install compatible Sparkle and Electron releases, including ZIP-only Electron releases, and supports Google Chrome’s updater and Microsoft AutoUpdate. When Homebrew is installed, **Brew** lists updates to formulae and casks. System updates open **System Settings**. For eligible Mac App Store apps, you can opt in to installation in **Settings → Updates**. macOS may ask for administrator approval. Leave Docker Desktop updates off if you can’t interrupt its workloads.
 
-In the menu bar, the Evergreen icon shows what’s running, when the last run started, or whether an update window was missed. From there, you can **Check for Updates**, open **History** or **Settings…**, or select **Run Updates Now** when a missed run is available. **Quit Evergreen** is disabled while updates are being applied. Show or hide the icon in **Settings → General**.
+In the menu bar, the Evergreen icon shows what’s running, when the last run started, or whether an update window was missed. From there, you can **Check for Other App Updates**, open **History** or **Settings…**, or select **Run Updates Now** when a missed run is available. **Quit Evergreen** is disabled while updates are being applied. Show or hide the icon in **Settings → General**.
 
 ## Choose when apps can restart
 
@@ -32,7 +32,7 @@ Evergreen asks apps to quit normally. It never force-quits, dismisses save dialo
 
 ## More help
 
-- **Update Evergreen itself:** In a release build, choose **Evergreen → Check for Evergreen Updates…**, or opt in to automatic installation under **Settings → General → Evergreen Updates**.
+- **Update Evergreen itself:** In a release build, choose **Check for Evergreen Updates…** from the menu bar icon or the **Evergreen** menu. Go to **Settings → General → Evergreen Updates** to turn on automatic checks and, if you want, automatic installation. These controls update Evergreen itself; schedules for your other apps are separate.
 - **Use a script or an external scheduler, or migrate from Daybreak:** See the [command-line guide](docs/cli.md).
 - **Diagnose an update:** See [troubleshooting](docs/troubleshooting.md). When reporting an issue, include your macOS and Evergreen versions and what you saw. Keep private paths and reports out of public issues.
 
