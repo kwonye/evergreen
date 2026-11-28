@@ -12,6 +12,7 @@ struct HistoryView: View {
     }
 
     @State private var selection: Item?
+    @State private var filter: HistoryJournal.Filter = .all
 
     var body: some View {
         Group {
@@ -52,31 +53,45 @@ struct HistoryView: View {
 
     @ViewBuilder
     private var overview: some View {
-        let latest = history.latest.flatMap { $0.isNeverRun ? nil : $0 }
-        if latest == nil && history.runs.isEmpty && history.state.errorMessage == nil {
-            if history.latest == nil {
-                LoadingView(message: "Loading runs…")
-            } else {
+        let journal = HistoryJournal(latest: history.latest, runs: history.runs)
+        let error = history.state.errorMessage
+        if journal.isEmpty && error == nil {
+            if history.state == .loaded {
                 ContentUnavailableView("No Runs Yet", systemImage: "clock.arrow.circlepath",
                                        description: Text("Reports appear here after the first update or scheduled run."))
+            } else {
+                LoadingView(message: "Loading runs…")
             }
         } else {
+            let visible = filter == .all ? journal
+                : HistoryJournal(latest: history.latest, runs: history.runs, filter: filter)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    if let latest {
+                    if !journal.isEmpty {
+                        Picker("Show runs", selection: $filter) {
+                            Text("All Runs").tag(HistoryJournal.Filter.all)
+                            Text("Needs Review").tag(HistoryJournal.Filter.needsReview)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 260)
+                    }
+                    if let latest = visible.latest {
                         Button { selection = .latest } label: {
                             FeaturedRun(report: latest)
                         }
                         .buttonStyle(JournalButtonStyle())
-                    } else if let message = history.state.errorMessage {
-                        ErrorStateView(title: "Couldn’t Load the Latest Report", message: message) {
+                    } else if let error {
+                        ErrorStateView(title: "Couldn’t Load the Latest Report", message: error) {
                             Task { await history.refresh() }
                         }
                     }
+                    if filter == .needsReview && visible.isEmpty && error == nil {
+                        ContentUnavailableView("Nothing Needs Review", systemImage: "checkmark.circle",
+                                               description: Text("None of your recent runs needs your attention."))
+                    }
 
-                    let duplicate = latest.flatMap { report in history.runs.first { $0.report == report }?.id }
-                    let earlier = history.runs.filter { $0.id != duplicate }
-                    ForEach(archiveMonths(earlier), id: \.month) { section in
+                    ForEach(archiveMonths(visible.earlier), id: \.month) { section in
                         LazyVStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 12) {
                                 Text(section.month?.formatted(.dateTime.month(.wide).year()) ?? "Undated runs")
