@@ -33,7 +33,8 @@ import Testing
         let shown = ScheduleSetupCopy.backgroundFooter(appName: "Evergreen Dev", dockIconHidden: false)
         let hidden = ScheduleSetupCopy.backgroundFooter(appName: "Evergreen Dev", dockIconHidden: true)
         for footer in [shown, hidden] {
-            #expect(footer.contains("even when Evergreen Dev is closed"))
+            #expect(footer.contains("When enabled, background updates can run while you’re signed in, even when Evergreen Dev is closed"))
+            #expect(!footer.contains("Background updates run"))
             #expect(footer.contains("Start at Login in General only opens Evergreen Dev at your next sign-in"))
         }
         #expect(shown.contains("You can hide the menu bar icon"))

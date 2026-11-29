@@ -9,7 +9,7 @@ public enum ScheduleSetupCopy {
     /// Footer for the Schedule tab's background section. Separates Start at Login (General) from
     /// background updates, and reflects that the menu bar icon is required while the Dock icon is hidden.
     public static func backgroundFooter(appName: String, dockIconHidden: Bool) -> String {
-        let base = "Background updates run while you’re signed in, even when \(appName) is closed. "
+        let base = "When enabled, background updates can run while you’re signed in, even when \(appName) is closed. "
             + "Start at Login in General only opens \(appName) at your next sign-in."
         return base + (dockIconHidden
             ? " The menu bar icon stays on while the Dock icon is hidden."
