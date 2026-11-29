@@ -29,9 +29,21 @@ final class UpdatesModel {
     private(set) var installingScope: Scope?
     private var batchProgress: (current: Int, total: Int)?
     private(set) var checkedAt: Date?
-    var error: String?
-    private(set) var offerAppStoreOnError = false
-    private(set) var offerHistoryOnError = false
+    /// The alert on screen. Its actions belong to this one message, so dismissing the alert
+    /// or showing another message can't carry them over.
+    private struct PresentedError {
+        var message: String
+        var offersAppStore = false
+        var offersHistory = false
+    }
+
+    private var presentedError: PresentedError?
+    var error: String? {
+        get { presentedError?.message }
+        set { presentedError = newValue.map { PresentedError(message: $0) } }
+    }
+    var offerAppStoreOnError: Bool { presentedError?.offersAppStore == true }
+    var offerHistoryOnError: Bool { presentedError?.offersHistory == true }
 
     init(app: AppModel) { self.app = app }
 
@@ -114,7 +126,6 @@ final class UpdatesModel {
         guard !isChecking, installingID == nil, !app.scheduler.isBusy, let client = app.client else { return nil }
         if automatic, recentCheck?.allowsAutomaticCheck(at: Date()) == false { return nil }
         isChecking = true
-        offerAppStoreOnError = false
         error = nil
         // A check belongs to the app, so leaving the pane doesn't cancel it.
         return Task { await performCheck(client, reuseInventory: reuseInventory) }
@@ -168,14 +179,14 @@ final class UpdatesModel {
         installingScope = Scope.brew.includes(first) ? .brew : .software
         installingID = first.id
         error = nil
-        offerAppStoreOnError = false
-        offerHistoryOnError = false
         defer {
             installingID = nil
             installingScope = nil
             batchProgress = nil
         }
         var messages: [String] = []
+        var offersAppStore = false
+        var offersHistory = false
         for (index, item) in targets.enumerated() {
             installingID = item.id
             if asBatch { batchProgress = (index + 1, targets.count) }
@@ -186,20 +197,22 @@ final class UpdatesModel {
                 break
             } catch {
                 messages.append("\(item.name)\n\(error.localizedDescription)")
-                offerAppStoreOnError = offerAppStoreOnError || item.isMacAppStoreApp
+                offersAppStore = offersAppStore || item.isMacAppStoreApp
                 // A batch can't point to one app's History, so only a single install offers it.
-                offerHistoryOnError = !asBatch && (error as? UpdateInstallFailure)?.recommendsHistory == true
+                offersHistory = !asBatch && (error as? UpdateInstallFailure)?.recommendsHistory == true
             }
         }
         await app.history.refresh()
         await app.inventory.refresh()
-        if !messages.isEmpty { error = messages.joined(separator: "\n\n") }
+        if !messages.isEmpty {
+            presentedError = PresentedError(message: messages.joined(separator: "\n\n"),
+                                            offersAppStore: offersAppStore, offersHistory: offersHistory)
+        }
     }
 
     /// Dismisses the alert and opens the existing History overview without selecting a report.
     func showHistory() {
         error = nil
-        offerHistoryOnError = false
         app.selection = .history
     }
 
@@ -255,7 +268,6 @@ final class UpdatesModel {
 
     func openAppStore() {
         if let url = URL(string: "macappstore://showUpdatesPage"), NSWorkspace.shared.open(url) { return }
-        offerAppStoreOnError = false
         error = "Evergreen couldn’t open App Store Updates."
     }
 

@@ -89,6 +89,47 @@ struct UpdateInstallFailureTests {
         #expect(app.history.requestedReview == nil)
     }
 
+    /// The alert's OK button and the failures that follow an install only set or clear the message.
+    @Test func dismissingTheAlertDoesNotCarryItsActionsToALaterError() async {
+        let app = appModel()
+        let updates = app.updates
+        app.selection = .updates
+        await updates.performInstall([item("Sketchpad", store: true)], asBatch: false) { _ in throw typed(.installing) }
+        #expect(updates.offerHistoryOnError)
+        #expect(updates.offerAppStoreOnError)
+
+        updates.error = nil
+        #expect(!updates.offerHistoryOnError)
+        #expect(!updates.offerAppStoreOnError)
+
+        for unrelated in ["The check couldn’t finish. Try again.", "Evergreen couldn’t open App Store Updates."] {
+            updates.error = unrelated
+            #expect(updates.error == unrelated)
+            #expect(!updates.offerHistoryOnError)
+            #expect(!updates.offerAppStoreOnError)
+            updates.error = nil
+        }
+        #expect(app.selection == .updates)
+    }
+
+    @Test func anotherErrorReplacesAnAlertThatIsStillShowingWithoutItsActions() async {
+        let app = appModel()
+        let updates = app.updates
+        await updates.performInstall([item("Sketchpad", store: true)], asBatch: false) { _ in throw typed(.verifying) }
+        #expect(updates.offerHistoryOnError)
+        #expect(updates.offerAppStoreOnError)
+
+        updates.error = "Evergreen couldn’t open App Store Updates."
+        #expect(!updates.offerHistoryOnError)
+        #expect(!updates.offerAppStoreOnError)
+
+        await updates.performInstall([item("Sketchpad")], asBatch: false) { _ in throw typed(.installing) }
+        #expect(updates.offerHistoryOnError)
+        await updates.performInstall([item("Sketchpad")], asBatch: false) { _ in throw CancellationError() }
+        #expect(updates.error == nil)
+        #expect(!updates.offerHistoryOnError)
+    }
+
     @Test func cancellationStaysSilentForASingleInstall() async {
         let app = appModel()
         let updates = app.updates
