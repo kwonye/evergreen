@@ -50,6 +50,8 @@ import Testing
         #expect(filtered.rows.map(\.location) == unfiltered.rows.map(\.location))
         #expect(filtered.rows.map(\.isOutsideSearch) == [false, true, false])
         #expect(unfiltered.rows.allSatisfy { !$0.isOutsideSearch })
+        #expect(filtered.outsideSearchCount == 1)
+        #expect(unfiltered.outsideSearchCount == 0)
     }
 
     @Test func duplicateHomebrewNamesShowTheirKindsAndKeepApprovedIDsInOrder() throws {
@@ -76,10 +78,12 @@ import Testing
         let preview = UpdateBatchPreview(targets: targets, visibleIDs: [])
         #expect(preview.targets == targets)
         #expect(preview.rows.map(\.isOutsideSearch) == [true, true])
+        #expect(preview.outsideSearchCount == 2)
     }
 
     @Test func emptyBatchHasNoRows() {
         let preview = UpdateBatchPreview(targets: [], visibleIDs: [])
         #expect(preview.rows.isEmpty)
+        #expect(preview.outsideSearchCount == 0)
     }
 }

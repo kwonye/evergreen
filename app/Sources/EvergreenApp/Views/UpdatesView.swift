@@ -81,6 +81,7 @@ struct UpdatesView: View {
             UpdateBatchReview(
                 title: batchTitle(count: preview.targets.count),
                 warning: batchWarning(for: preview.targets),
+                searchNotice: batchSearchNotice(outsideCount: preview.outsideSearchCount),
                 rows: preview.rows,
                 confirm: { Task { await model.installAll(preview.targets, in: scope) } }
             )
@@ -132,6 +133,12 @@ struct UpdatesView: View {
     private func batchTitle(count: Int) -> String {
         let item = isBrew ? "package" : "app"
         return count == 1 ? "Update 1 \(item)?" : "Update \(count) \(item)s?"
+    }
+
+    private func batchSearchNotice(outsideCount: Int) -> String? {
+        guard outsideCount > 0 else { return nil }
+        let item = isBrew ? "package" : "app"
+        return "Includes \(outsideCount) \(outsideCount == 1 ? item : item + "s") outside the current search."
     }
 
     private func batchWarning(for targets: [UpdateItem]) -> String {
@@ -275,6 +282,7 @@ struct UpdatesView: View {
 private struct UpdateBatchReview: View {
     let title: String
     let warning: String
+    let searchNotice: String?
     let rows: [UpdateBatchPreview.Row]
     let confirm: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -287,6 +295,11 @@ private struct UpdateBatchReview: View {
             Text(warning)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let searchNotice {
+                Text(searchNotice)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("updateBatchReview.searchNotice")
+            }
             List(rows) { row in
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {

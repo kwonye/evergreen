@@ -14,6 +14,9 @@ public struct UpdateBatchPreview: Identifiable, Sendable {
     public let targets: [UpdateItem]
     public let rows: [Row]
 
+    /// How many captured targets the active search hides, so the review can say so before the list.
+    public var outsideSearchCount: Int { rows.count { $0.isOutsideSearch } }
+
     /// Pass nil when there is no search filter, or the visible item IDs when opening the confirmation.
     public init(targets: [UpdateItem], visibleIDs: Set<String>?) {
         self.targets = targets
