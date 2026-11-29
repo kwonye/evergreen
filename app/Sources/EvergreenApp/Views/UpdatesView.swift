@@ -24,17 +24,28 @@ struct UpdatesView: View {
         return Set(groups.flatMap { $0.values.filter { $0.count > 1 }.flatMap { $0.compactMap(\.path) } })
     }
 
-    private var visible: [UpdateItem] {
-        scopedItems.filter {
-            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
-                || ($0.bundleID?.localizedCaseInsensitiveContains(search) ?? false)
-                || ($0.path?.localizedCaseInsensitiveContains(search) ?? false)
-        }
+    private struct ResultSection: Identifiable {
+        let title: String
+        let rows: [UpdateRowPresentation]
+        let headerAction: (title: String, run: () -> Void)?
+
+        var id: String { title }
+    }
+
+    private func results(_ title: String, items: [UpdateItem],
+                         headerAction: (title: String, run: () -> Void)? = nil) -> ResultSection {
+        let rows = items.map {
+            UpdateRowPresentation(item: $0, hasHeaderAction: headerAction != nil,
+                                  isInstalling: model.installingID == $0.id)
+        }.filter { $0.matches(search) }
+        return ResultSection(title: title, rows: rows, headerAction: headerAction)
     }
 
     var body: some View {
+        let sections = isBrew ? brewSections : softwareSections
+        let hasResults = sections.contains { !$0.rows.isEmpty }
         VStack(spacing: 0) {
-            header
+            header(sections: sections)
             Divider()
             if let error = model.state.errorMessage {
                 ErrorStateView(title: isBrew ? "Couldn’t Load Brew" : "Couldn’t Load Updates", message: error) {
@@ -42,21 +53,21 @@ struct UpdatesView: View {
                 }
             } else if (model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
                 LoadingView(message: isBrew ? "Finding Homebrew packages…" : "Finding apps…")
-            } else if visible.isEmpty && !search.isEmpty {
+            } else if !hasResults && !search.isEmpty {
                 ContentUnavailableView.search(text: search)
-            } else if isBrew && visible.isEmpty {
+            } else if isBrew && !hasResults {
                 ContentUnavailableView("No Homebrew Packages", systemImage: "shippingbox",
                                        description: Text("Installed formulae and casks appear here."))
             } else {
                 List {
-                    if isBrew { brewSections } else { softwareSections }
+                    ForEach(sections) { section($0) }
                 }
                 .listStyle(.inset)
                 .accessibilityIdentifier("\(accessibilityPrefix).list")
             }
         }
         .navigationTitle(title)
-        .searchable(text: $search, placement: .toolbar, prompt: isBrew ? "Find packages" : "Find software")
+        .searchable(text: $search, placement: .toolbar, prompt: isBrew ? "Package name, status, or action" : "App name, status, or action")
         .onAppear(perform: refreshRunningApps)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification))
@@ -84,32 +95,35 @@ struct UpdatesView: View {
         }
     }
 
-    @ViewBuilder
-    private var brewSections: some View {
-        section("Updates available", items: visible.filter { $0.status == .available || $0.status == .newerRelease })
-        section("Pinned and excluded", items: visible.filter { $0.status == .excluded })
-        section("Other packages", items: visible.filter {
-            $0.status != .available && $0.status != .newerRelease && $0.status != .excluded && $0.status != .current
-        })
-        section("Up to date", items: visible.filter { $0.status == .current })
+    private var brewSections: [ResultSection] {
+        let items = scopedItems
+        return [
+            results("Updates available", items: items.filter { $0.status == .available || $0.status == .newerRelease }),
+            results("Pinned and excluded", items: items.filter { $0.status == .excluded }),
+            results("Other packages", items: items.filter {
+                $0.status != .available && $0.status != .newerRelease && $0.status != .excluded && $0.status != .current
+            }),
+            results("Up to date", items: items.filter { $0.status == .current }),
+        ]
     }
 
-    @ViewBuilder
-    private var softwareSections: some View {
-        let items = visible.filter { !$0.isMacAppStoreApp }
-        let storeApps = visible.filter(\.isMacAppStoreApp)
-        section("Updates available", items: items.filter { $0.path != nil && $0.status == .available })
-        section("Newer releases", items: items.filter { $0.status == .newerRelease })
-        section("System", items: items.filter { $0.path == nil },
-                headerAction: ("Open System Settings", model.openSystemSettings))
-        section("Mac App Store", items: storeApps.filter { $0.status == .available }
-                + storeApps.filter { $0.status == .newerRelease }
-                + storeApps.filter { $0.status != .available && $0.status != .newerRelease },
-                headerAction: ("Open App Store Updates", model.openAppStore))
-        section("Other apps", items: items.filter {
-            $0.path != nil && $0.status != .available && $0.status != .newerRelease && $0.status != .current
-        })
-        section("Up to date", items: items.filter { $0.path != nil && $0.status == .current })
+    private var softwareSections: [ResultSection] {
+        let items = scopedItems.filter { !$0.isMacAppStoreApp }
+        let storeApps = scopedItems.filter(\.isMacAppStoreApp)
+        return [
+            results("Updates available", items: items.filter { $0.path != nil && $0.status == .available }),
+            results("Newer releases", items: items.filter { $0.status == .newerRelease }),
+            results("System", items: items.filter { $0.path == nil },
+                    headerAction: ("Open System Settings", model.openSystemSettings)),
+            results("Mac App Store", items: storeApps.filter { $0.status == .available }
+                    + storeApps.filter { $0.status == .newerRelease }
+                    + storeApps.filter { $0.status != .available && $0.status != .newerRelease },
+                    headerAction: ("Open App Store Updates", model.openAppStore)),
+            results("Other apps", items: items.filter {
+                $0.path != nil && $0.status != .available && $0.status != .newerRelease && $0.status != .current
+            }),
+            results("Up to date", items: items.filter { $0.path != nil && $0.status == .current }),
+        ]
     }
 
     private func batchTitle(count: Int) -> String {
@@ -128,7 +142,7 @@ struct UpdatesView: View {
             ? message + " macOS may ask for administrator approval." : message
     }
 
-    private var header: some View {
+    private func header(sections: [ResultSection]) -> some View {
         HStack(alignment: .center, spacing: 16) {
             Image(systemName: isBrew ? "shippingbox.fill" : "arrow.down.app.fill")
                 .font(.system(size: 28, weight: .medium))
@@ -167,8 +181,8 @@ struct UpdatesView: View {
             Button("Update All…") {
                 let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
                 guard !targets.isEmpty else { return }
-                batchConfirmation = UpdateBatchPreview(targets: targets,
-                                                       visibleIDs: search.isEmpty ? nil : Set(visible.map(\.id)))
+                let visibleIDs = search.isEmpty ? nil : Set(sections.flatMap { $0.rows.map(\.item.id) })
+                batchConfirmation = UpdateBatchPreview(targets: targets, visibleIDs: visibleIDs)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -228,18 +242,18 @@ struct UpdatesView: View {
     }
 
     @ViewBuilder
-    private func section(_ title: String, items: [UpdateItem],
-                         headerAction: (title: String, run: () -> Void)? = nil) -> some View {
-        if !items.isEmpty || (headerAction != nil && search.isEmpty) {
+    private func section(_ result: ResultSection) -> some View {
+        if !result.rows.isEmpty || (result.headerAction != nil && search.isEmpty) {
             let copies = duplicatePaths
-            UpdateSection(title: title, hasRows: !items.isEmpty, expandsAutomatically: !search.isEmpty || items.contains {
-                $0.status == .available || $0.status == .newerRelease
-            }, headerAction: headerAction) {
-                ForEach(items) { item in
+            UpdateSection(title: result.title, hasRows: !result.rows.isEmpty,
+                          defaults: UpdateSectionExpansion.Defaults(search: search, hasUpdates: result.rows.contains {
+                              $0.item.status == .available || $0.item.status == .newerRelease
+                          }), headerAction: result.headerAction) {
+                ForEach(result.rows, id: \.item.id) { presentation in
+                    let item = presentation.item
                     let current = withLiveRunningStatus(item)
-                    UpdateListRow(item: current, location: item.path.flatMap { copies.contains($0) ? $0 : nil },
-                                  showsAction: headerAction == nil || item.action == .install,
-                                  isInstalling: model.installingID == item.id,
+                    UpdateListRow(presentation: presentation, isRunning: current.isRunning,
+                                  location: item.path.flatMap { copies.contains($0) ? $0 : nil },
                                   canInstall: model.canCheck, activate: {
                         if current.action == .install {
                             Task { await model.install(current) }
@@ -316,21 +330,21 @@ private struct UpdateBatchReview: View {
 private struct UpdateSection<Rows: View>: View {
     let title: String
     let hasRows: Bool
-    let expandsAutomatically: Bool
+    let defaults: UpdateSectionExpansion.Defaults
     let headerAction: (title: String, run: () -> Void)?
     @ViewBuilder let rows: () -> Rows
-    @State private var expansionOverride: Bool?
+    @State private var expansion = UpdateSectionExpansion()
 
-    private var isExpanded: Bool { expansionOverride ?? expandsAutomatically }
+    private var isExpanded: Bool { expansion.isExpanded(defaults) }
 
     var body: some View {
-        Section(isExpanded: Binding(get: { isExpanded }, set: { expansionOverride = $0 })) {
+        Section(isExpanded: Binding(get: { isExpanded }, set: { expansion.override = $0 })) {
             rows()
         } header: {
             HStack {
                 if hasRows {
                     Button {
-                        expansionOverride = !isExpanded
+                        expansion.override = !isExpanded
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -354,18 +368,21 @@ private struct UpdateSection<Rows: View>: View {
                         .controlSize(.small)
                 }
             }
-            .onChange(of: expandsAutomatically) { expansionOverride = nil }
+        }
+        .onChange(of: defaults) { old, new in
+            expansion.defaultsChanged(from: old, to: new)
         }
     }
 }
 
 private struct UpdateListRow: View {
-    let item: UpdateItem
+    let presentation: UpdateRowPresentation
+    let isRunning: Bool
     let location: String?
-    let showsAction: Bool
-    let isInstalling: Bool
     let canInstall: Bool
     let activate: () -> Void
+
+    private var item: UpdateItem { presentation.item }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -382,7 +399,7 @@ private struct UpdateListRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(item.name).font(.body.weight(.medium))
-                    if item.path != nil && item.isRunning {
+                    if item.path != nil && isRunning {
                         TagBadge(title: "Running", symbol: "circle.fill", tint: .green)
                     }
                 }
@@ -420,7 +437,7 @@ private struct UpdateListRow: View {
     private var status: some View {
         HStack(spacing: 6) {
             Group {
-                if isInstalling {
+                if presentation.isInstalling {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: statusSymbol)
@@ -428,31 +445,27 @@ private struct UpdateListRow: View {
             }
             .frame(width: 16)
             .accessibilityHidden(true)
-            Text(isInstalling ? "Updating…" : statusTitle)
+            Text(presentation.statusTitle)
                 .lineLimit(1)
         }
         .font(.callout)
-        .foregroundStyle(isInstalling ? .secondary : statusColor)
+        .foregroundStyle(presentation.isInstalling ? .secondary : statusColor)
     }
 
     @ViewBuilder
     private var primaryAction: some View {
-        if showsAction, let action = item.action, !isInstalling {
+        if let title = presentation.actionTitle {
             Button(action: activate) {
-                Text(actionTitle(action))
+                Text(title)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(action == .install && !canInstall)
-            .accessibilityLabel("\(actionTitle(action)) for \(item.name)")
+            .disabled(item.action == .install && !canInstall)
+            .accessibilityLabel("\(title) for \(item.name)")
         } else {
             Color.clear.frame(height: 0).accessibilityHidden(true)
         }
-    }
-
-    private func actionTitle(_ action: UpdateItem.Action) -> String {
-        action == .openApp && item.status == .checkInApp ? "Check in App" : action.title
     }
 
     private var versions: String {
@@ -462,20 +475,6 @@ private struct UpdateListRow: View {
             return "\(installed) → \(item.offeredVersion)"
         }
         return installed
-    }
-
-    private var statusTitle: String {
-        switch item.status {
-        case .readyToCheck: "Ready to check"
-        case .available: "Update available"
-        case .current: item.isMacAppStoreApp ? "Latest listed" : "Up to date"
-        case .newerRelease: "Newer release"
-        case .checkInApp: "Unknown"
-        case .openUpdater: item.isMacAppStoreApp ? "In App Store" : item.action == .install ? "Check and update" : "Check needed"
-        case .excluded: "Excluded"
-        case .inconclusive: "Check needed"
-        case .failed: "Check failed"
-        }
     }
 
     private var statusSymbol: String {
