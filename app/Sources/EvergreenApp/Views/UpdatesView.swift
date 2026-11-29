@@ -89,6 +89,9 @@ struct UpdatesView: View {
             if model.offerAppStoreOnError {
                 Button("Open App Store", action: model.openAppStore)
             }
+            if model.offerHistoryOnError {
+                Button("Show History", action: model.showHistory)
+            }
             Button("OK") { model.error = nil }
         } message: {
             Text(model.error ?? "")

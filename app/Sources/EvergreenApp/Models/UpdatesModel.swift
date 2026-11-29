@@ -31,6 +31,7 @@ final class UpdatesModel {
     private(set) var checkedAt: Date?
     var error: String?
     private(set) var offerAppStoreOnError = false
+    private(set) var offerHistoryOnError = false
 
     init(app: AppModel) { self.app = app }
 
@@ -158,10 +159,17 @@ final class UpdatesModel {
 
     private func install(_ targets: [UpdateItem], asBatch: Bool) async {
         guard canCheck, let first = targets.first, first.action == .install, let client = app.client else { return }
+        await performInstall(targets, asBatch: asBatch) { try await client.installUpdate($0) }
+    }
+
+    func performInstall(_ targets: [UpdateItem], asBatch: Bool,
+                        using installer: (UpdateItem) async throws -> UpdateItem) async {
+        guard let first = targets.first else { return }
         installingScope = Scope.brew.includes(first) ? .brew : .software
         installingID = first.id
         error = nil
         offerAppStoreOnError = false
+        offerHistoryOnError = false
         defer {
             installingID = nil
             installingScope = nil
@@ -172,19 +180,27 @@ final class UpdatesModel {
             installingID = item.id
             if asBatch { batchProgress = (index + 1, targets.count) }
             do {
-                replace(try await client.installUpdate(item))
+                replace(try await installer(item))
             } catch is CancellationError {
                 if asBatch { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             } catch {
-                let message = error.localizedDescription
-                messages.append(asBatch ? "\(item.name)\n\(message)" : message)
+                messages.append("\(item.name)\n\(error.localizedDescription)")
                 offerAppStoreOnError = offerAppStoreOnError || item.isMacAppStoreApp
+                // A batch can't point to one app's History, so only a single install offers it.
+                offerHistoryOnError = !asBatch && (error as? UpdateInstallFailure)?.recommendsHistory == true
             }
         }
         await app.history.refresh()
         await app.inventory.refresh()
         if !messages.isEmpty { error = messages.joined(separator: "\n\n") }
+    }
+
+    /// Dismisses the alert and opens the existing History overview without selecting a report.
+    func showHistory() {
+        error = nil
+        offerHistoryOnError = false
+        app.selection = .history
     }
 
     func open(_ item: UpdateItem) {

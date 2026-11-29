@@ -1,6 +1,14 @@
 import Darwin
 import Foundation
 
+/// An app install that failed after its report was saved. `recommendsHistory` is true only when the
+/// message already sends the person to History. Errors from before the report was saved stay untyped.
+public struct UpdateInstallFailure: LocalizedError, Equatable, Sendable {
+    public let message: String
+    public let recommendsHistory: Bool
+    public var errorDescription: String? { message }
+}
+
 public struct UpdateItem: Identifiable, Sendable, Equatable {
     public enum Status: String, Codable, Sendable, Equatable {
         case readyToCheck, available, current, newerRelease, checkInApp, openUpdater, excluded, inconclusive, failed
@@ -339,7 +347,8 @@ struct UpdateCatalog: Sendable {
                 }
                 return result
             default:
-                throw EngineFailure(Self.installFailureMessage(for: outcome))
+                // The report is already saved here, so History has this attempt.
+                throw Self.installFailure(for: outcome)
             }
         }
     }
@@ -579,6 +588,11 @@ struct UpdateCatalog: Sendable {
         } catch {
             return AppOutcome(app: app, status: .failed, detail: error.localizedDescription)
         }
+    }
+
+    static func installFailure(for outcome: AppOutcome) -> UpdateInstallFailure {
+        UpdateInstallFailure(message: installFailureMessage(for: outcome),
+                             recommendsHistory: outcome.status != .deferred && outcome.status != .uncertain)
     }
 
     static func installFailureMessage(for outcome: AppOutcome) -> String {
