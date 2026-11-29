@@ -76,7 +76,8 @@ private struct BehaviorSettingsView: View {
                 } header: {
                     Text("Background and Reminders")
                 } footer: {
-                    Text("Background updates run while you’re signed in. The menu bar can be hidden.")
+                    Text(ScheduleSetupCopy.backgroundFooter(appName: AppInfo.displayName,
+                                                            dockIconHidden: model.hideDockIcon))
                 }
             } else {
                 UpdateBehaviorFields(draft: $draft)

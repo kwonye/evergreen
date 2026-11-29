@@ -6,6 +6,16 @@ public enum ScheduleSetupCopy {
 
     public static let approvalTitle = "Approve in Login Items"
 
+    /// Footer for the Schedule tab's background section. Separates Start at Login (General) from
+    /// background updates, and reflects that the menu bar icon is required while the Dock icon is hidden.
+    public static func backgroundFooter(appName: String, dockIconHidden: Bool) -> String {
+        let base = "Background updates run while you’re signed in, even when \(appName) is closed. "
+            + "Start at Login in General only opens \(appName) at your next sign-in."
+        return base + (dockIconHidden
+            ? " The menu bar icon stays on while the Dock icon is hidden."
+            : " You can hide the menu bar icon in General.")
+    }
+
     public static func backgroundNote(appName: String, isAvailable: Bool,
                                       isEnabled: Bool, needsApproval: Bool) -> String {
         guard isAvailable else {

@@ -28,4 +28,17 @@ import Testing
         #expect(unavailable.contains("Keep Evergreen Dev open"))
         #expect(!unavailable.contains("Settings"))
     }
+
+    @Test func footerKeepsStartAtLoginSeparateFromBackgroundUpdatesInBothDockModes() {
+        let shown = ScheduleSetupCopy.backgroundFooter(appName: "Evergreen Dev", dockIconHidden: false)
+        let hidden = ScheduleSetupCopy.backgroundFooter(appName: "Evergreen Dev", dockIconHidden: true)
+        for footer in [shown, hidden] {
+            #expect(footer.contains("even when Evergreen Dev is closed"))
+            #expect(footer.contains("Start at Login in General only opens Evergreen Dev at your next sign-in"))
+        }
+        #expect(shown.contains("You can hide the menu bar icon"))
+        #expect(!shown.contains("stays on"))
+        #expect(hidden.contains("The menu bar icon stays on while the Dock icon is hidden"))
+        #expect(!hidden.contains("can hide"))
+    }
 }
