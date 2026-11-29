@@ -49,8 +49,8 @@ struct ResultsTable: View {
                     .lineLimit(2)
                     .frame(height: rowHeight, alignment: .leading)
                     .foregroundStyle(.secondary)
-                    .help(detailText(result))
-                    .accessibilityHint(detailText(result).isEmpty ? "" : "Select the row to read the full explanation below the table.")
+                    .help(ResultDetail.text(for: result))
+                    .accessibilityHint(ResultDetail.text(for: result).isEmpty ? "" : "Select the row to read the full explanation below the table.")
             }
             .width(min: 120)
         }
@@ -71,47 +71,82 @@ struct ResultsTable: View {
                     .disabled(result.bundleID.isEmpty)
                 Button("Copy App Path") { copy(result.path) }
                     .disabled(result.path.isEmpty)
-                Button("Copy Detail") { copy(detailText(result)) }
-                    .disabled(detailText(result).isEmpty)
+                Button("Copy Detail") { copy(ResultDetail.text(for: result)) }
+                    .disabled(ResultDetail.text(for: result).isEmpty)
             }
         }
     }
 
     @ViewBuilder
     private func selectedDetail(rows: [RunResult], labels: [RunResult.ID: String]) -> some View {
-        if let selected = rows.first(where: { $0.id == selection }), !detailText(selected).isEmpty {
-            let name = selected.historyDisplayName
-            let heading = labels[selected.id].map { "\(name), \($0)" } ?? name
-            VStack(alignment: .leading, spacing: 0) {
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(heading)
-                            .font(.headline)
-                            .accessibilityAddTraits(.isHeader)
-                        Text(detailText(selected)).font(.callout).textSelection(.enabled)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                }
-                .frame(maxHeight: 110)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            .background(.background)
+        if let detail = ResultDetail(selection: selection, rows: rows, labels: labels) {
+            ResultDetailPane(detail: detail, copy: copy)
         }
-    }
-
-    private func detailText(_ result: RunResult) -> String {
-        [result.detail, result.verification.isEmpty ? "" : "Verification: \(result.verification)"]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
     }
 
     private func copy(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
     }
+}
+
+/// The explanation shown for the selected row: its heading and the one text payload that
+/// both the detail pane and the context menu copy.
+struct ResultDetail: Equatable {
+    let heading: String
+    let text: String
+
+    /// `nil` when nothing is selected, the selection is not among `rows`, or the row has nothing to explain.
+    init?(selection: RunResult.ID?, rows: [RunResult], labels: [RunResult.ID: String]) {
+        guard let selected = rows.first(where: { $0.id == selection }) else { return nil }
+        let text = Self.text(for: selected)
+        guard !text.isEmpty else { return nil }
+        let name = selected.historyDisplayName
+        self.heading = labels[selected.id].map { "\(name), \($0)" } ?? name
+        self.text = text
+    }
+
+    static func text(for result: RunResult) -> String {
+        [result.detail, result.verification.isEmpty ? "" : "Verification: \(result.verification)"]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+}
+
+struct ResultDetailPane: View {
+    let detail: ResultDetail
+    let copy: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(detail.heading)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                Button("Copy Detail", action: copyDetail)
+                    .controlSize(.small)
+                    .accessibilityLabel("Copy Detail, \(detail.heading)")
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            ScrollView {
+                Text(detail.text)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+            .frame(maxHeight: 110)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .background(.background)
+    }
+
+    func copyDetail() { copy(detail.text) }
 }
 
 private struct ResultFilterBar: View {
