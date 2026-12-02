@@ -2,7 +2,7 @@
 
 ## macOS blocked Evergreen from modifying an app
 
-In Evergreen, open **Settings → Updates → App Management**. Click **Open App Management** to open **System Settings → Privacy & Security → App Management**. Drag the Evergreen icon from Evergreen into the list and turn on its switch. You can also use the **+** button in System Settings to select Evergreen. Follow any macOS prompt, then retry the update.
+In Evergreen, open **Settings → Updates → App Management**. Click **Open App Management…** to open **System Settings → Privacy & Security → App Management**. Drag the Evergreen icon from Evergreen into the list and turn on its switch. You can also use the **+** button in System Settings to select Evergreen. Follow any macOS prompt, then retry the update.
 
 ## Strict signature verification rejects Finder/resource metadata
 
