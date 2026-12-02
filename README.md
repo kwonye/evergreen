@@ -16,7 +16,7 @@ Open Evergreen to start guided setup. It walks through App Store updates, when t
 
 Press **⌘5** to open **Apps**, or **⌘6** to open **Brew** when Homebrew is available. In either pane, use the toolbar search field to find an app or package by name, status, or action.
 
-1. Open **Apps** to check installed apps. Evergreen checks on launch, and **Check for Updates** refreshes the results. Checking never closes apps or installs anything.
+1. Open **Apps** to check installed apps. Evergreen checks on launch, and you can refresh the results with **Check for Updates** at the top of **Apps**, next to **Update All…**. If the button is dimmed, wait for Evergreen to finish starting up, loading results, checking for updates, installing an update, or handling a scheduled run. Checking never closes apps or installs anything.
 2. Choose an update to install it, or confirm **Update All…** to install eligible updates one at a time. See the results in **History**, which stays on your Mac.
 3. A **Newer release** with an **Update** button can be installed from Evergreen. Other releases link to the app or its release page.
 
