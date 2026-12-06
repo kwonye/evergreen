@@ -20,9 +20,9 @@ public struct AppInfo: Sendable, Equatable {
     }()
 
     public static var displayName: String { isDevelopmentBuild ? "Evergreen Dev" : "Evergreen" }
+    public static var bundleIdentifier: String { isDevelopmentBuild ? developmentBundleID : InventoryApp.ownBundleID }
     public static var scheduleAgentPlist: String {
-        let bundleID = isDevelopmentBuild ? developmentBundleID : InventoryApp.ownBundleID
-        return bundleID + ".schedule.plist"
+        bundleIdentifier + ".schedule.plist"
     }
 
     public let shortVersion: String

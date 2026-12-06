@@ -6,7 +6,9 @@ import UserNotifications
 @main
 enum EvergreenEntryPoint {
     @MainActor static func main() {
-        guard CommandLine.arguments.contains("--schedule-agent") else { return EvergreenApp.main() }
+        guard CommandLine.arguments.contains("--schedule-agent") else {
+            return AppInstance.run { EvergreenApp.main() }
+        }
         NSApplication.shared.setActivationPolicy(.prohibited)
         let path = UserDefaults.standard.string(forKey: AppModel.DefaultsKey.stateDirectory) ?? ""
         let options = LaunchOptions(arguments: CommandLine.arguments)
