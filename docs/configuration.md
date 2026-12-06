@@ -45,7 +45,7 @@ Only set Docker's flag true after accepting container/VM/Kubernetes interruption
 
 Sparkle CLI is optional and not installed by Evergreen. Build it from the official Sparkle project per its documentation using a distinct bundle identifier. Merely containing Sparkle does not mean a host's custom updater delegates/feed can be reproduced externally. Evergreen uses the bundle’s public feed when available. For ChatGPT, which selects its feed in code, Evergreen uses the published feed for the installed architecture for both checking and installation.
 
-Chrome auto-discovers the existing user updater under `~/Library/Application Support/Google/GoogleUpdater/Current/`. Only one helper is selected; product and existence-checker path must match. You may configure an absolute `executable` for a supported user-scope helper; the corresponding updater must already exist. Do not point this at a system-scope helper.
+Apps registered with the user-scope Google Updater under `~/Library/Application Support/Google/GoogleUpdater/Current/` are discovered automatically from their registration tickets. Only one helper is selected; product and existence-checker path must match. You may configure an absolute `executable` for a supported user-scope helper; the corresponding updater must already exist. Do not point this at a system-scope helper.
 
 Explicit backend names: `sparkle`, `homebrew`, `app-store`, `docker`, `google`, `command`, `restart-only`. Homebrew's optional `cask` must match the already-managed path; it cannot adopt an unmanaged app.
 
@@ -61,7 +61,7 @@ CLI invocations using `--due` use the same scope and cadence regardless of the d
 
 ## Electron update feeds
 
-Evergreen reads public GitHub and generic HTTPS feeds from Electron apps’ bundled `app-update.yml`. It can install ZIPs and disk images when the feed identifies a compatible release and supplies a checksum.
+Evergreen reads public GitHub, generic HTTPS, and S3-compatible HTTPS feeds from Electron apps’ bundled `app-update.yml`, as well as VS Code-compatible `Contents/Resources/app/product.json` manifests. It can install ZIPs and disk images when the feed identifies a compatible release and supplies a checksum. When a bundled manifest is unavailable, Evergreen falls back to public catalog matching unless the app’s channel explicitly opts out.
 
 For an app that configures its updater at runtime, map its bundle ID to the exact HTTPS manifest URL in `electron_update_feeds`. This supports electron-builder YAML, including custom channel manifests, and Squirrel.Mac JSON entries that provide a release version and SHA-256 digest.
 

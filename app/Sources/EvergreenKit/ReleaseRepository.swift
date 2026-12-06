@@ -25,6 +25,12 @@ public struct ReleaseRepository: Sendable, Equatable {
         self.name = name
     }
 
+    /// Built-in associations for apps that publish releases on GitHub without a discoverable manifest.
+    static let knownRepositories: [String: String] = [
+        "com.github.GitHubClient": "desktop/desktop",
+        "net.mullvad.vpn": "mullvad/mullvadvpn-app",
+    ]
+
     public var releasesURL: URL { URL(string: "https://github.com/\(name)/releases")! }
 
     struct Asset: Decodable, Sendable {
@@ -42,7 +48,26 @@ public struct ReleaseRepository: Sendable, Equatable {
     }
 
     func latestStableRelease() async throws -> Release? {
-        let endpoint = URL(string: "https://api.github.com/repos/\(name)/releases/latest")!
+        if let latest = try await fetchJSON(path: "releases/latest", as: Release.self) {
+            if !latest.draft && !latest.prerelease && Self.isParseableVersion(latest.tag_name) {
+                return latest
+            }
+            // Monorepos may publish platform-prefixed tags (e.g. android/...) as /releases/latest.
+            if let recent = try await fetchJSON(path: "releases?per_page=10", as: [Release].self),
+               let matched = Self.selectLatestRelease(from: recent) {
+                return matched
+            }
+            return latest.draft || latest.prerelease ? nil : latest
+        }
+        return nil
+    }
+
+    static func selectLatestRelease(from releases: [Release]) -> Release? {
+        releases.first { !$0.draft && !$0.prerelease && isParseableVersion($0.tag_name) }
+    }
+
+    private func fetchJSON<T: Decodable>(path: String, as type: T.Type) async throws -> T? {
+        let endpoint = URL(string: "https://api.github.com/repos/\(name)/\(path)")!
         var request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -54,25 +79,30 @@ public struct ReleaseRepository: Sendable, Equatable {
         guard response.statusCode == 200 else {
             throw EngineFailure("GitHub returned HTTP \(response.statusCode).")
         }
-        let release = try JSONDecoder().decode(Release.self, from: data)
-        return release.draft || release.prerelease ? nil : release
+        return try JSONDecoder().decode(T.self, from: data)
     }
 
-    func latestRelease() async throws -> PublishedRelease? {
-        try await latestStableRelease().map(publishedRelease)
+    func latestRelease(architecture: String = ReleaseArtifact.nativeArchitecture) async throws -> PublishedRelease? {
+        try await latestStableRelease().map { publishedRelease($0, architecture: architecture) }
     }
 
-    func publishedRelease(from data: Data) throws -> PublishedRelease? {
+    func publishedRelease(from data: Data, architecture: String = ReleaseArtifact.nativeArchitecture) throws -> PublishedRelease? {
         let release = try JSONDecoder().decode(Release.self, from: data)
         guard !release.draft, !release.prerelease else { return nil }
-        return publishedRelease(release)
+        return publishedRelease(release, architecture: architecture)
     }
 
-    private func publishedRelease(_ release: Release) -> PublishedRelease {
-        let images = release.assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
-        let candidates = images.isEmpty ? release.assets.filter { $0.name.lowercased().hasSuffix(".zip") } : images
-        let artifact = candidates.count == 1 ? candidates.first.flatMap { downloadArtifact($0, in: release) } : nil
-        return PublishedRelease(version: release.tag_name, artifact: artifact)
+    func publishedRelease(_ release: Release, architecture: String = ReleaseArtifact.nativeArchitecture) -> PublishedRelease {
+        let selection = ReleaseArtifact.selectMacCandidate(from: release.assets, architecture: architecture, filename: \.name)
+        let artifact = selection.selected.flatMap { downloadArtifact($0, in: release) }
+        let version: String
+        if release.tag_name.hasPrefix("release-") {
+            let trimmed = String(release.tag_name.dropFirst("release-".count))
+            version = Self.isParseableVersion(trimmed) ? trimmed : release.tag_name
+        } else {
+            version = release.tag_name
+        }
+        return PublishedRelease(version: version, artifact: artifact)
     }
 
     func assetURL(_ asset: Asset, in release: Release) -> URL? {
@@ -90,14 +120,35 @@ public struct ReleaseRepository: Sendable, Equatable {
         return ReleaseArtifact(url: assetURL(asset, in: release), sha256: String(digest.dropFirst(7)), size: size)
     }
 
+    static func isParseableVersion(_ value: String) -> Bool {
+        value.wholeMatch(of: /[0-9]+/) != nil || ReleaseVersion(value) != nil
+    }
+
+    static func compareNumeric(_ first: String, _ second: String) -> ComparisonResult? {
+        guard first.wholeMatch(of: /[0-9]+(\.[0-9]+)*/) != nil,
+              second.wholeMatch(of: /[0-9]+(\.[0-9]+)*/) != nil else { return nil }
+        let lhs = first.split(separator: ".")
+        let rhs = second.split(separator: ".")
+        for index in 0..<max(lhs.count, rhs.count) {
+            let l = index < lhs.count ? String(lhs[index]) : "0"
+            let r = index < rhs.count ? String(rhs[index]) : "0"
+            let order = l.compare(r, options: .numeric)
+            if order != .orderedSame { return order }
+        }
+        return .orderedSame
+    }
+
     static func compare(_ tag: String, installed: String) -> ComparisonResult? {
         if tag.wholeMatch(of: /[0-9]+/) != nil, installed.wholeMatch(of: /[0-9]+/) != nil,
            let offer = UInt64(tag), let local = UInt64(installed) {
             return offer == local ? .orderedSame : (offer < local ? .orderedAscending : .orderedDescending)
         }
         guard let offer = ReleaseVersion(tag), let local = ReleaseVersion(installed) else { return nil }
-        if offer.core != local.core {
-            return offer.core.lexicographicallyPrecedes(local.core) ? .orderedAscending : .orderedDescending
+        let count = max(offer.core.count, local.core.count)
+        for index in 0..<count {
+            let l = index < offer.core.count ? offer.core[index] : 0
+            let r = index < local.core.count ? local.core[index] : 0
+            if l != r { return l < r ? .orderedAscending : .orderedDescending }
         }
         if offer.prerelease == local.prerelease { return .orderedSame }
         if offer.prerelease.isEmpty { return .orderedDescending }
@@ -117,9 +168,16 @@ public struct ReleaseRepository: Sendable, Equatable {
         let prerelease: [Substring]
 
         init?(_ version: String) {
-            let value = version.first == "v" || version.first == "V" ? String(version.dropFirst()) : version
+            let value: String
+            if version.hasPrefix("release-") {
+                value = String(version.dropFirst("release-".count))
+            } else if version.first == "v" || version.first == "V" {
+                value = String(version.dropFirst())
+            } else {
+                value = version
+            }
             let digits: Substring
-            if value.wholeMatch(of: /[0-9]+(\.[0-9]+){1,3}/) != nil {
+            if value.wholeMatch(of: /[0-9]+(\.[0-9]+)+/) != nil {
                 digits = value[...]
                 prerelease = []
             } else {
@@ -133,7 +191,7 @@ public struct ReleaseRepository: Sendable, Equatable {
             let components = digits.split(separator: ".")
             let numbers = components.compactMap { Int($0) }
             guard components.count == numbers.count else { return nil }
-            core = numbers + Array(repeating: 0, count: 4 - numbers.count)
+            core = numbers
         }
     }
 }

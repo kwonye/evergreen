@@ -54,16 +54,67 @@ struct ReleaseArtifact: Sendable, Hashable {
         #endif
     }
 
+    static func preferredArchitecture(forAppAt path: String) -> String {
+        let supported = Bundle(path: path)?.executableArchitectures ?? []
+        return supported.contains(NSNumber(value: NSBundleExecutableArchitectureARM64))
+            && nativeArchitecture == "arm64" ? "arm64" : "x64"
+    }
+
     func matchesArchitecture(_ architecture: String) -> Bool {
         Self.matchesArchitecture(architecture, filename: url.lastPathComponent)
     }
 
     static func matchesArchitecture(_ architecture: String, filename: String) -> Bool {
+        matchesExactArchitecture(architecture, filename: filename) || isUniversalFilename(filename)
+    }
+
+    static func matchesExactArchitecture(_ architecture: String, filename: String) -> Bool {
         let stem = (filename as NSString).deletingPathExtension.lowercased()
         let marker = architecture == "arm64"
-            ? /(^|[._-])(arm64|aarch64|universal)($|[._-])/
-            : /(^|[._-])(x64|x86_64|amd64|intel64|universal)($|[._-])/
+            ? /(^|[._-])(arm64|aarch64)($|[._-])/
+            : /(^|[._-])(x64|x86_64|amd64|intel|intel64)($|[._-])/
         return stem.contains(marker)
+    }
+
+    static func isUniversalFilename(_ filename: String) -> Bool {
+        let stem = (filename as NSString).deletingPathExtension.lowercased()
+        return stem.contains(/(^|[._-])universal($|[._-])/)
+    }
+
+    static func isNonMacFilename(_ filename: String) -> Bool {
+        let stem = (filename as NSString).deletingPathExtension.lowercased()
+        return stem.contains(/(^|[._-])(win|win32|win64|windows|linux|ubuntu|debian|fedora|android|ios|freebsd)($|[._-])/)
+    }
+
+    /// Selects a single macOS archive for the target architecture, preferring `.dmg` over `.zip`
+    /// and native architecture builds over universal or unmarked builds.
+    static func selectMacCandidate<T>(
+        from items: [T],
+        architecture: String,
+        filename: (T) -> String,
+        isUsable: (T) -> Bool = { _ in true }
+    ) -> (selected: T?, hasCompatibleArchive: Bool) {
+        let other = architecture == "arm64" ? "x64" : "arm64"
+        let compatible = items.filter { item in
+            let name = filename(item)
+            guard !isNonMacFilename(name) else { return false }
+            if matchesExactArchitecture(architecture, filename: name) || isUniversalFilename(name) {
+                return true
+            }
+            return !matchesExactArchitecture(other, filename: name)
+        }
+        let archives = compatible.filter { Format(rawValue: (filename($0) as NSString).pathExtension.lowercased()) != nil }
+        for format in [Format.dmg, .zip] {
+            let ofFormat = archives.filter { (filename($0) as NSString).pathExtension.lowercased() == format.rawValue }
+            guard !ofFormat.isEmpty else { continue }
+            let exact = ofFormat.filter { matchesExactArchitecture(architecture, filename: filename($0)) }
+            let universal = ofFormat.filter { isUniversalFilename(filename($0)) }
+            let preferred = !exact.isEmpty ? exact : (!universal.isEmpty ? universal : ofFormat)
+            if preferred.count == 1, let chosen = preferred.first, isUsable(chosen) {
+                return (chosen, true)
+            }
+        }
+        return (nil, !archives.isEmpty)
     }
 
     /// Only the public cask catalog can explicitly declare an unpinned rolling archive.

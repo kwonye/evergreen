@@ -351,5 +351,210 @@ struct UpdateCatalogTests {
         #expect(ReleaseRepository.compare("1.2.3-beta.1", installed: "1.2.3") == .orderedAscending)
         #expect(ReleaseRepository.compare("1.2.3+build.2", installed: "1.2.3+build.1") == .orderedSame)
         #expect(ReleaseRepository.compare("1.2.3-beta.01", installed: "1.2.3-beta.1") == nil)
+        #expect(ReleaseRepository.compare("release-3.7.2", installed: "3.7.1") == .orderedDescending)
+        #expect(ReleaseRepository.compare("1.2.3.4.5", installed: "1.2.3.4.4") == .orderedDescending)
+    }
+
+    @Test func publicCaskResolvesHelperQuitIDsZapBundleIDsAndChannelVariants() throws {
+        let hash = String(repeating: "a", count: 64)
+        let rows: [[String: Any]] = [
+            [
+                "token": "chat", "version": "2.0", "deprecated": false, "disabled": false,
+                "url": "https://example.com/Chat.dmg", "sha256": hash,
+                "artifacts": [
+                    ["app": ["Chat.app"]],
+                    ["uninstall": [["quit": ["com.example.chat", "com.example.chat.helper.Renderer", "com.example.chat.helper-GPU"]]]],
+                ],
+            ],
+            [
+                "token": "notes", "version": "6.1,1791918634,984652b8", "deprecated": false, "disabled": false,
+                "url": "https://example.com/Notes.dmg", "sha256": hash,
+                "artifacts": [
+                    ["app": ["Notes.app"]],
+                    ["zap": [["trash": [
+                        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/md.notes.sfl*",
+                        "~/Library/Preferences/md.Notes.plist",
+                        "~/Library/Caches/md.notes.ShipIt",
+                        "~/Library/Saved Application State/md.notes.savedState",
+                    ]]]],
+                ],
+            ],
+            [
+                "token": "editor", "version": "3.0", "deprecated": false, "disabled": false,
+                "url": "https://example.com/Editor.dmg", "sha256": hash,
+                "artifacts": [["app": ["Editor.app"]], ["uninstall": [["quit": "com.example.editor"]]]],
+            ],
+            [
+                "token": "editor@beta", "version": "3.1-beta.1", "deprecated": false, "disabled": false,
+                "url": "https://example.com/EditorBeta.dmg", "sha256": hash,
+                "artifacts": [["app": ["Editor.app"]], ["uninstall": [["quit": "com.example.editor"]]]],
+            ],
+            [
+                "token": "browser", "version": "161.0", "deprecated": false, "disabled": false,
+                "artifacts": [["app": ["Browser.app"]], ["uninstall": [["quit": "org.example.browser"]]]],
+            ],
+            [
+                "token": "browser@esr", "version": "153.0", "deprecated": false, "disabled": false,
+                "artifacts": [["app": ["Browser.app"]], ["uninstall": [["quit": "org.example.browser"]]]],
+            ],
+        ]
+        let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: rows))
+        #expect(catalog.newerRelease(bundleID: "com.example.chat", appPath: "/Applications/Chat.app", installed: "1.0")?.version == "2.0")
+        #expect(catalog.newerRelease(bundleID: "md.Notes", appPath: "/Applications/Notes.app", installed: "6.0")?.version == "6.1")
+        #expect(catalog.newerRelease(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.5")?.version == "3.0")
+        #expect(catalog.newerRelease(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.9.0-beta.1") == nil)
+        #expect(catalog.newerRelease(bundleID: "org.example.browser", appPath: "/Applications/Browser.app", installed: "150.0") == nil)
+    }
+
+    @Test func homebrewVariationTagsSelectArchitectureWithoutFilenameHints() throws {
+        let armHash = String(repeating: "a", count: 64)
+        let intelHash = String(repeating: "b", count: 64)
+        let directoryArch: [String: Any] = [
+            "token": "hub", "version": "2.0", "deprecated": false, "disabled": false,
+            "url": "https://downloads.example.com/darwin-arm/Hub.dmg", "sha256": armHash,
+            "artifacts": [["app": ["Hub.app"]], ["uninstall": [["quit": "com.example.hub"]]]],
+            "variations": [
+                "sonoma": ["url": "https://downloads.example.com/darwin-x64/Hub.dmg", "sha256": intelHash],
+                "sequoia": ["url": "https://downloads.example.com/darwin-x64/Hub.dmg", "sha256": intelHash],
+            ],
+        ]
+        let missingIntelHash: [String: Any] = [
+            "token": "runner", "version": "2.0", "deprecated": false, "disabled": false,
+            "url": "https://downloads.example.com/darwin/arm64/Runner.dmg", "sha256": armHash,
+            "artifacts": [["app": ["Runner.app"]], ["uninstall": [["quit": "com.example.runner"]]]],
+            "variations": [
+                "sonoma": ["url": "https://downloads.example.com/darwin/x64/Runner.dmg"],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: [directoryArch, missingIntelHash])
+        let arm = try HomebrewCatalog(data: data, architecture: "arm64")
+        let intel = try HomebrewCatalog(data: data, architecture: "x64")
+        #expect(arm.newerRelease(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-arm/Hub.dmg")
+        #expect(intel.newerRelease(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-x64/Hub.dmg")
+        #expect(arm.newerRelease(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact?.checksum == .sha256(armHash))
+        #expect(intel.newerRelease(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact == nil)
+    }
+
+    @Test(arguments: ["arm64", "x64"])
+    func gitHubReleaseSelectsArchitectureAndSkipsNonVersionMonorepoTags(architecture: String) throws {
+        let repository = try #require(ReleaseRepository("owner/desktop"))
+        let digest = "sha256:" + String(repeating: "b", count: 64)
+        let names = [
+            "Desktop-arm64.zip", "Desktop-x64.zip", "Desktop-win-x64.zip", "Desktop-linux-arm64.zip",
+        ]
+        let assets = names.map { name in
+            ReleaseRepository.Asset(name: name, state: "uploaded",
+                                    browser_download_url: URL(string: "https://github.com/owner/desktop/releases/download/release-3.7.2/\(name)")!,
+                                    digest: digest)
+        }
+        let release = ReleaseRepository.Release(tag_name: "release-3.7.2", draft: false, prerelease: false, assets: assets)
+        let published = repository.publishedRelease(release, architecture: architecture)
+        #expect(published.version == "3.7.2")
+        #expect(published.artifact?.url.lastPathComponent == "Desktop-\(architecture).zip")
+
+        let monorepo = [
+            ReleaseRepository.Release(tag_name: "android/2026.13", draft: false, prerelease: false, assets: []),
+            ReleaseRepository.Release(tag_name: "2026.7", draft: false, prerelease: true, assets: []),
+            ReleaseRepository.Release(tag_name: "2026.6", draft: false, prerelease: false, assets: []),
+        ]
+        #expect(ReleaseRepository.selectLatestRelease(from: monorepo)?.tag_name == "2026.6")
+    }
+
+    @Test func electronS3FeedBuildsHTTPSManifestURLsSafely() throws {
+        let r2 = try #require(ElectronUpdateFeed(
+            config: "provider: s3\nbucket: app-updates\nendpoint: https://r2.example.com\npath: mac/stable\nchannel: beta\nacl: null",
+            architecture: "arm64"
+        ))
+        guard case .manifest(let r2URL) = r2.source else { Issue.record("Expected manifest URL"); return }
+        #expect(r2URL.absoluteString == "https://r2.example.com/app-updates/mac/stable/beta-mac.yml")
+
+        let aws = try #require(ElectronUpdateFeed(
+            config: "provider: s3\nbucket: vendor-releases\nregion: us-west-2",
+            architecture: "arm64"
+        ))
+        guard case .manifest(let awsURL) = aws.source else { Issue.record("Expected manifest URL"); return }
+        #expect(awsURL.absoluteString == "https://vendor-releases.s3.us-west-2.amazonaws.com/latest-mac.yml")
+
+        #expect(ElectronUpdateFeed(config: "provider: s3\nbucket: app-updates\nendpoint: http://r2.example.com", architecture: "arm64") == nil)
+        #expect(ElectronUpdateFeed(config: "provider: s3\nbucket: app-updates\npath: ../escape", architecture: "arm64") == nil)
+        #expect(ElectronUpdateFeed(config: "provider: s3\nbucket: INVALID_BUCKET", architecture: "arm64") == nil)
+    }
+
+    @Test func productJSONFeedDiscoversSignedUpdateEndpointAndParsesOffer() throws {
+        let commit = String(repeating: "a", count: 40)
+        let product = Data(#"{"updateUrl":"https://updates.example.com","quality":"stable","commit":"\#(commit)"}"#.utf8)
+        let arm = try #require(ProductJSONUpdateFeed(productJSON: product, architecture: "arm64"))
+        #expect(arm.endpoint.absoluteString == "https://updates.example.com/api/update/darwin-arm64/stable/\(commit)")
+        let intel = try #require(ProductJSONUpdateFeed(productJSON: product, architecture: "x64"))
+        #expect(intel.endpoint.absoluteString == "https://updates.example.com/api/update/darwin/stable/\(commit)")
+
+        let insecure = Data(#"{"updateUrl":"http://updates.example.com","quality":"stable","commit":"\#(commit)"}"#.utf8)
+        #expect(ProductJSONUpdateFeed(productJSON: insecure, architecture: "arm64") == nil)
+
+        let sha = String(repeating: "c", count: 64)
+        let response = Data(#"{"productVersion":"1.150.0","url":"https://updates.example.com/Code.zip","sha256hash":"\#(sha)"}"#.utf8)
+        let release = try #require(ProductJSONUpdateFeed.parseResponse(response))
+        #expect(release.version == "1.150.0")
+        #expect(release.artifact?.checksum == .sha256(sha))
+    }
+
+    @Test func releaseResolverFallsBackOnUnavailableAndStopsOnChannelMismatch() async throws {
+        let repo = try #require(ReleaseRepository("owner/app"))
+        let sources: [ReleaseSource] = [.github(repo, explicit: false), .publicCatalog]
+        let fallback = try await ReleaseResolver.resolve(sources: sources) { source in
+            if case .publicCatalog = source { return .resolved(PublishedRelease(version: "2.0", artifact: nil)) }
+            return .unavailable
+        }
+        #expect(fallback?.source.isPublicCatalog == true)
+        #expect(fallback?.release.version == "2.0")
+
+        let stopped = try await ReleaseResolver.resolve(sources: [.vendor(.firefox), .publicCatalog]) { source in
+            if case .vendor = source { return .stopChannelMismatch }
+            Issue.record("Should not fall through after an explicit channel mismatch")
+            return .resolved(PublishedRelease(version: "99.0", artifact: nil))
+        }
+        #expect(stopped == nil)
+
+        await #expect(throws: EngineFailure("offline")) {
+            _ = try await ReleaseResolver.resolve(sources: sources) { source in
+                if case .publicCatalog = source { return .unavailable }
+                throw EngineFailure("offline")
+            }
+        }
+    }
+
+    @Test func googleTicketsDiscoversAllUniqueUserScopeApps() {
+        let output = """
+        <KSTicket:0x1
+        \tproductID=com.google.chrome
+        \tversion=158.0.1
+        \txc=<KSPathExistenceChecker:0x1 path=/Applications/Google Chrome.app>
+        >
+        <KSTicket:0x2
+        \tproductID=com.google.geminimacos
+        \tversion=1.147.6
+        \txc=<KSPathExistenceChecker:0x2 path=/Applications/Gemini.app>
+        >
+        <KSTicket:0x3
+        \tproductID={44fc7fe2-65ce-487c-93f4-edee46eeaaab}
+        \tversion=159.0
+        \txc=(null)
+        >
+        <KSTicket:0x4
+        \tproductID=com.google.duplicate
+        \tversion=1.0
+        \txc=<KSPathExistenceChecker:0x4 path=/Applications/Dup1.app>
+        >
+        <KSTicket:0x5
+        \tproductID=com.google.duplicate
+        \tversion=1.0
+        \txc=<KSPathExistenceChecker:0x5 path=/Applications/Dup2.app>
+        >
+        """
+        let tickets = BackendRegistry.googleTickets(in: output, resolvePath: { $0 })
+        #expect(tickets == [
+            "/Applications/Google Chrome.app": "com.google.chrome",
+            "/Applications/Gemini.app": "com.google.geminimacos",
+        ])
     }
 }

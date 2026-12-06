@@ -70,7 +70,10 @@ struct NativeEngine {
     private func appResults(platform: any ApplicationPlatform, config: EngineConfiguration, apply: Bool, due: Bool,
                             only: Set<String>, skip: [String], confirmed: [RunResult]?) async throws -> [AppOutcome] {
         let registry = BackendRegistry(process: process, config: config, includeBundledSparkle: due && apply)
-        let coordinator = UpdateCoordinator(platform: platform, config: config, backend: registry.backend)
+        let googleApps = due && apply ? registry.discoverGoogleApps() : [:]
+        let coordinator = UpdateCoordinator(platform: platform, config: config) {
+            try registry.backend(for: $0, googleApps: googleApps)
+        }
         let apps = try platform.inventory().filter { !due || registry.casks[$0.path] == nil }
         if let confirmed {
             let byIdentity = Dictionary(uniqueKeysWithValues: apps.map { ($0.identity, $0) })

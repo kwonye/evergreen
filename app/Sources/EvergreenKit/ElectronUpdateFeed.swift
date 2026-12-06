@@ -62,6 +62,31 @@ struct ElectronUpdateFeed: Sendable {
             guard let value = fields["url"], let url = URL(string: value), ReleaseArtifact.isHTTPS(url),
                   url.query == nil else { return nil }
             source = .manifest(url.appendingPathComponent("\(channel)-mac.yml"))
+        case "s3":
+            guard let bucket = fields["bucket"],
+                  bucket.wholeMatch(of: /[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/) != nil else { return nil }
+            var base: URL
+            if let endpoint = fields["endpoint"], !endpoint.isEmpty, endpoint != "null" {
+                guard let url = URL(string: endpoint), ReleaseArtifact.isHTTPS(url), url.query == nil else { return nil }
+                base = url.appendingPathComponent(bucket)
+            } else if let region = fields["region"], !region.isEmpty, region != "null" {
+                guard region.wholeMatch(of: /[a-z0-9-]+/) != nil,
+                      let url = URL(string: "https://\(bucket).s3.\(region).amazonaws.com") else { return nil }
+                base = url
+            } else {
+                guard let url = URL(string: "https://\(bucket).s3.amazonaws.com") else { return nil }
+                base = url
+            }
+            if let subPath = fields["path"], !subPath.isEmpty, subPath != "null" {
+                let segments = subPath.split(separator: "/").map(String.init)
+                guard segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("?") && !$0.contains("#") }) else {
+                    return nil
+                }
+                for segment in segments { base = base.appendingPathComponent(segment) }
+            }
+            let manifestURL = base.appendingPathComponent("\(channel)-mac.yml")
+            guard ReleaseArtifact.isHTTPS(manifestURL) else { return nil }
+            source = .manifest(manifestURL)
         default: return nil
         }
         self.init(source: source, channel: channel, architecture: architecture)
@@ -144,19 +169,16 @@ struct ElectronUpdateFeed: Sendable {
     }
 
     private func offer(version: String, files: [(url: URL, artifact: ReleaseArtifact?)]) -> PublishedRelease? {
-        let compatible = files.filter { file in
-            ReleaseArtifact.matchesArchitecture(architecture, filename: file.url.lastPathComponent)
-                || !["arm64", "x64"].contains { ReleaseArtifact.matchesArchitecture($0, filename: file.url.lastPathComponent) }
+        let selection = ReleaseArtifact.selectMacCandidate(
+            from: files,
+            architecture: architecture,
+            filename: { $0.url.lastPathComponent },
+            isUsable: { $0.artifact != nil }
+        )
+        if let artifact = selection.selected?.artifact {
+            return PublishedRelease(version: version, artifact: artifact)
         }
-        for format in [ReleaseArtifact.Format.dmg, .zip] {
-            let candidates = compatible.filter { $0.url.pathExtension.lowercased() == format.rawValue }
-            let exact = candidates.filter { ReleaseArtifact.matchesArchitecture(architecture, filename: $0.url.lastPathComponent) }
-            let preferred = exact.isEmpty ? candidates : exact
-            if preferred.count == 1, let artifact = preferred.first?.artifact {
-                return PublishedRelease(version: version, artifact: artifact)
-            }
-        }
-        guard compatible.contains(where: { ReleaseArtifact.Format(rawValue: $0.url.pathExtension.lowercased()) != nil }) else { return nil }
+        guard selection.hasCompatibleArchive else { return nil }
         return PublishedRelease(version: version, artifact: nil)
     }
 }

@@ -80,14 +80,15 @@ struct UpdateBackend: Sendable {
         case .microsoft:
             return UpdateCheck(state: .unknown)
         case .google:
+            let productID = identifier.isEmpty ? app.bundleID : identifier
             var contents = URL(fileURLWithPath: executable)
             for _ in 0..<5 { contents.deleteLastPathComponent() }
             guard isFile(executable), isFile(contents.appendingPathComponent("MacOS/GoogleUpdater").path) else {
                 throw EngineFailure("Existing user-scope Google updater/helper missing")
             }
-            let output = try process.checked([executable, "--print-tickets", "--productid", app.bundleID, "--user-store"], 60)
+            let output = try process.checked([executable, "--print-tickets", "--productid", productID, "--user-store"], 60)
             guard let product = Self.field(#"(?m)^\s*productID=(.+)$"#, in: output),
-                  product.trimmingCharacters(in: .whitespaces).lowercased() == app.bundleID.lowercased(),
+                  product.trimmingCharacters(in: .whitespaces).lowercased() == productID.lowercased(),
                   Self.field(#"(?m)^\s*xc=<[^\n]* path=(.*)>$"#, in: output) == app.path,
                   Self.field(#"(?m)^\s*version=(.+)$"#, in: output) != nil else {
                 throw EngineFailure("Google registration does not match this app path")
@@ -137,8 +138,9 @@ struct UpdateBackend: Sendable {
         case .docker:
             _ = try process.checked([executable, "desktop", "update", "--quiet"], 1200)
         case .google:
+            let productID = identifier.isEmpty ? app.bundleID : identifier
             _ = try check(app)
-            _ = try process.checked([executable, "--install", "--productid", app.bundleID, "--user-store"], 900)
+            _ = try process.checked([executable, "--install", "--productid", productID, "--user-store"], 900)
         case .microsoft:
             _ = try process.checked([executable, "--install", "--apps", identifier, "--wait", "840"], 900)
         case .command:
@@ -189,6 +191,12 @@ struct BackendRegistry: Sendable {
     let casks: [String: String]
     let includeBundledSparkle: Bool
 
+    static var defaultGoogleUpdater: String {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/Helpers/GoogleSoftwareUpdate.bundle/Contents/Helpers/ksadmin"
+        ).path
+    }
+
     private var sparkleCLI: String? {
         if let configured = config.sparkleCLI, !configured.isEmpty { return configured }
         guard includeBundledSparkle else { return nil }
@@ -205,7 +213,34 @@ struct BackendRegistry: Sendable {
         casks = brew.map { Self.installedCasks(brew: $0, process: includeBundledSparkle ? process : nil) } ?? [:]
     }
 
-    func backend(for app: ManagedApp) throws -> UpdateBackend {
+    func discoverGoogleApps() -> [String: String] {
+        guard isFile(Self.defaultGoogleUpdater),
+              let output = try? process.checked([Self.defaultGoogleUpdater, "--print-tickets", "--user-store"], 20)
+        else { return [:] }
+        return Self.googleTickets(in: output)
+    }
+
+    /// Parses user-scope Google Updater tickets into a unique canonical-path to product-ID map.
+    static func googleTickets(in output: String, resolvePath: (String) -> String? = canonicalPath) -> [String: String] {
+        var entries: [(path: String, productID: String)] = []
+        for block in output.components(separatedBy: "<KSTicket:").dropFirst() {
+            let body = block.components(separatedBy: "\n>").first ?? block
+            guard let rawProduct = UpdateBackend.field(#"(?m)^\s*productID=(.+)$"#, in: body)?
+                    .trimmingCharacters(in: .whitespaces),
+                  rawProduct.wholeMatch(of: /[A-Za-z0-9._-]+/) != nil,
+                  UpdateBackend.field(#"(?m)^\s*version=(.+)$"#, in: body) != nil,
+                  let rawPath = UpdateBackend.field(#"(?m)^\s*xc=<[^\n]* path=(.*)>$"#, in: body),
+                  !rawPath.isEmpty,
+                  let resolved = resolvePath(rawPath) else { continue }
+            entries.append((resolved, rawProduct))
+        }
+        let byProduct = Dictionary(grouping: entries, by: { $0.productID.lowercased() })
+        let uniqueProducts = byProduct.values.compactMap { $0.count == 1 ? $0.first : nil }
+        let byPath = Dictionary(grouping: uniqueProducts, by: \.path)
+        return byPath.compactMapValues { $0.count == 1 ? $0.first?.productID : nil }
+    }
+
+    func backend(for app: ManagedApp, googleApps: [String: String] = [:]) throws -> UpdateBackend {
         let spec = config.apps[app.bundleID] ?? [:]
         let kind = spec["backend"]?.stringValue
         let automatic = kind?.isEmpty != false
@@ -251,12 +286,16 @@ struct BackendRegistry: Sendable {
             }
             return UpdateBackend(kind: .docker, process: process, executable: app.path + "/Contents/Resources/bin/docker")
         }
-        if kind == "google" || (automatic && app.bundleID == "com.google.Chrome") {
-            guard app.bundleID == "com.google.Chrome" else { throw EngineFailure("Google adapter currently supports Chrome only") }
-            let defaultPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-                "Library/Application Support/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/Helpers/GoogleSoftwareUpdate.bundle/Contents/Helpers/ksadmin").path
-            let command = executable ?? defaultPath
-            if isFile(command) { return UpdateBackend(kind: .google, process: process, executable: command) }
+        let registeredGoogleProduct = googleApps[app.path].flatMap {
+            $0.lowercased() == app.bundleID.lowercased() ? $0 : nil
+        }
+        if kind == "google" || (automatic && (registeredGoogleProduct != nil
+                                              || (!includeBundledSparkle && app.bundleID == "com.google.Chrome"))) {
+            let command = executable ?? Self.defaultGoogleUpdater
+            if isFile(command) {
+                return UpdateBackend(kind: .google, process: process, executable: command,
+                                     identifier: registeredGoogleProduct ?? app.bundleID)
+            }
             if kind != nil { throw EngineFailure("Existing user-scope Google updater helper missing") }
         } else if let kind, kind != "restart-only" {
             throw EngineFailure("Unknown backend: \(kind)")

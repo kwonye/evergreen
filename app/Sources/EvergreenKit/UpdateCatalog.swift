@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// An app install that failed after its report was saved. `recommendsHistory` is true only when the
 /// message already sends the person to History. Errors from before the report was saved stay untyped.
@@ -53,9 +54,8 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
 struct UpdateCatalog: Sendable {
     private enum Route: Sendable {
         case backend(UpdateBackend)
-        case system, store, app, publicCatalog, github(ReleaseRepository)
-        case electron(ElectronUpdateFeed)
-        case vendor(VendorUpdateFeed)
+        case system, store, app
+        case releases([ReleaseSource])
         case microsoft(String)
     }
 
@@ -122,35 +122,36 @@ struct UpdateCatalog: Sendable {
         repositories[app.bundleID]?.stringValue.flatMap(ReleaseRepository.init)
     }
 
-    private func route(for app: ManagedApp, microsoft: [String: String]) throws -> Route {
+    private struct AppRegistries: Sendable {
+        let microsoft: [String: String]
+        let google: [String: String]
+    }
+
+    private func discoveredRegistries() -> AppRegistries {
+        AppRegistries(microsoft: microsoftApps(), google: registry.discoverGoogleApps())
+    }
+
+    private func route(for app: ManagedApp, registries: AppRegistries) throws -> Route {
         let spec = config.apps[app.bundleID] ?? [:]
         if let kind = spec["backend"]?.stringValue, !kind.isEmpty {
             if kind == "restart-only" {
-                return repository(for: app).map(Route.github) ?? .app
+                return repository(for: app).map { .releases([.github($0, explicit: true)]) } ?? .app
             }
             if kind == "app-store" { return .store }
             if kind == "docker", spec["allow_workload_interruption"]?.boolValue != true { return .app }
-            return try scopedBackend(for: app)
+            return try scopedBackend(for: app, googleApps: registries.google)
         }
         if app.metadata.hints.contains("app-store") { return .store }
-        if let appID = microsoft[app.path] { return .microsoft(appID) }
-        if let repository = repository(for: app) { return .github(repository) }
-        let route = try scopedBackend(for: app)
+        if let appID = registries.microsoft[app.path] { return .microsoft(appID) }
+        if let repository = repository(for: app) { return .releases([.github(repository, explicit: true)]) }
+        let route = try scopedBackend(for: app, googleApps: registries.google)
         guard case .app = route else { return route }
-        if let override = electronFeeds[app.bundleID] {
-            guard let url = override.stringValue, let feed = ElectronUpdateFeed(app: app, manifestURL: url) else { return .app }
-            return .electron(feed)
-        }
-        if let feed = ElectronUpdateFeed(app: app) { return .electron(feed) }
-        if let feed = VendorUpdateFeed(bundleID: app.bundleID) { return .vendor(feed) }
-        if app.bundleID == "net.mullvad.vpn", let repository = ReleaseRepository("mullvad/mullvadvpn-app") {
-            return .github(repository)
-        }
-        return .publicCatalog
+        let sources = ReleaseResolver.sources(for: app, repositories: repositories, electronFeeds: electronFeeds)
+        return sources.isEmpty ? .app : .releases(sources)
     }
 
-    private func scopedBackend(for app: ManagedApp) throws -> Route {
-        var backend = try registry.backend(for: app)
+    private func scopedBackend(for app: ManagedApp, googleApps: [String: String] = [:]) throws -> Route {
+        var backend = try registry.backend(for: app, googleApps: googleApps)
         if backend.kind == .restart { return .app }
         if backend.kind == .homebrew {
             guard registry.casks.values.count(where: { $0 == backend.identifier }) == 1 else { return .app }
@@ -159,7 +160,7 @@ struct UpdateCatalog: Sendable {
         return .backend(backend)
     }
 
-    private func item(for app: ManagedApp, microsoft: [String: String]) -> (UpdateItem, Route) {
+    private func item(for app: ManagedApp, registries: AppRegistries) -> (UpdateItem, Route) {
         var item = UpdateItem(name: app.name, bundleID: app.bundleID, path: app.path,
                               installedVersion: app.metadata.version.isEmpty ? app.metadata.build : app.metadata.version,
                               isRunning: !app.processes.isEmpty, isMacAppStoreApp: app.metadata.hints.contains("app-store"),
@@ -174,7 +175,7 @@ struct UpdateCatalog: Sendable {
             return (item, .app)
         }
         let route: Route
-        do { route = try self.route(for: app, microsoft: microsoft) }
+        do { route = try self.route(for: app, registries: registries) }
         catch {
             item.status = .failed
             item.detail = "This app’s configured updater couldn’t be used."
@@ -185,23 +186,28 @@ struct UpdateCatalog: Sendable {
         case .app:
             item.status = .checkInApp
             item.action = .openApp
-        case .publicCatalog, .electron, .vendor:
-            item.action = .openApp
+        case .releases(let sources):
+            if let primary = sources.first {
+                item.repository = primary.repository ?? item.repository
+                item.action = primary.defaultAction
+            } else {
+                item.status = .checkInApp
+                item.action = .openApp
+            }
         case .store:
             item.action = .openStore
-        case .github(let repository):
-            item.repository = repository
-            item.action = .openRelease(repository.releasesURL)
         case .backend(let backend) where backend.kind == .google:
-            item.action = .openLink(URL(string: "chrome://settings/help")!)
+            item.action = app.bundleID == "com.google.Chrome"
+                ? .openLink(URL(string: "chrome://settings/help")!)
+                : .openApp
         default: break
         }
         return (item, route)
     }
 
     func inventory() throws -> [UpdateItem] {
-        let microsoft = microsoftApps()
-        let apps = try platform.installedApps().map { item(for: $0, microsoft: microsoft).0 }
+        let registries = discoveredRegistries()
+        let apps = try platform.installedApps().map { item(for: $0, registries: registries).0 }
         let matched = Set(apps.compactMap(\.brewPackage))
         let packages = ((try? brewPackages?.installed()) ?? [:]).values.filter { !matched.contains($0.package) }
         return [system] + apps + packages.sorted { ($0.package.name, $0.package.kind.rawValue) < ($1.package.name, $1.package.kind.rawValue) }
@@ -209,9 +215,9 @@ struct UpdateCatalog: Sendable {
     }
 
     func scheduledCheckItems(scope: ScheduleScope) throws -> [UpdateItem] {
-        let microsoft = microsoftApps()
+        let registries = discoveredRegistries()
         let installed = try platform.installedApps()
-        let apps = installed.map { app in (app, item(for: app, microsoft: microsoft)) }
+        let apps = installed.map { app in (app, item(for: app, registries: registries)) }
         var rows = apps.compactMap { app, entry -> UpdateItem? in
             let (row, route) = entry
             if row.brewPackage != nil, scope != .apps, case .backend(let backend) = route, backend.kind == .homebrew {
@@ -219,7 +225,7 @@ struct UpdateCatalog: Sendable {
             }
             guard scope != .brew, row.brewPackage == nil, !row.isMacAppStoreApp else { return nil }
             switch route {
-            case .publicCatalog, .github, .electron, .vendor: return row
+            case .releases: return row
             case .backend where !app.processes.isEmpty:
                 return row
             default: return nil
@@ -241,49 +247,49 @@ struct UpdateCatalog: Sendable {
         }
         guard let path = target.path else { throw EngineFailure("This update needs to be opened in its updater.") }
         return try await state.withAsyncLock {
-            let microsoft = microsoftApps()
+            let registries = discoveredRegistries()
             guard let discovered = try platform.installedApps().first(where: { $0.path == path && $0.bundleID == target.bundleID }),
                   !discovered.isProtected, !config.whitelisted(discovered.bundleID), target.isRunning == !discovered.processes.isEmpty,
                   (discovered.metadata.version.isEmpty ? discovered.metadata.build : discovered.metadata.version) == target.installedVersion
             else { throw EngineFailure("This app changed. Check for updates again.") }
             let app = try fingerprinted(discovered)
-            let route = try route(for: app, microsoft: microsoft)
+            let route = try route(for: app, registries: registries)
             if case .store = route { return try await installStoreApp(app, target: target) }
             let backend: UpdateBackend
             let check: UpdateCheck
             var stagedRelease: StagedRelease?
             defer { stagedRelease?.cleanUp() }
             switch route {
-            case .publicCatalog, .github, .electron, .vendor:
+            case .releases(let sources):
                 guard target.status == .newerRelease || target.status == .available else {
                     throw EngineFailure("This app’s update action changed. Check again.")
                 }
-                var manual = item(for: app, microsoft: microsoft).0
+                var manual = item(for: app, registries: registries).0
                 manual.status = target.status
                 manual.offeredVersion = target.offeredVersion
-                let release: PublishedRelease?
-                switch route {
-                case .github(let repository):
-                    manual.detail = "View the release to update this app."
-                    release = try await repository.latestRelease()
-                case .electron(let feed):
-                    manual.detail = "Open the app to finish updating."
-                    release = try await feed.check()
-                case .vendor(let feed):
-                    manual.detail = "Open the app to finish updating."
-                    release = try await feed.release(for: app)
-                default:
-                    manual.detail = "Open the app to check for updates."
-                    guard let catalog = await HomebrewCatalog.fetch() else {
+                let catalogUnavailable = OSAllocatedUnfairLock(initialState: false)
+                let resolved = try await ReleaseResolver.resolve(
+                    sources: sources,
+                    for: app,
+                    installedVersion: target.installedVersion
+                ) {
+                    let catalog = await HomebrewCatalog.fetch()
+                    if catalog == nil { catalogUnavailable.withLock { $0 = true } }
+                    return catalog
+                }
+                guard let resolved else {
+                    if catalogUnavailable.withLock({ $0 }) {
                         throw EngineFailure("Couldn’t confirm the release. Try again.")
                     }
-                    release = catalog.newerRelease(
-                        bundleID: app.bundleID, appPath: app.path, installed: target.installedVersion
-                    )
+                    manual.detail = sources.first?.installFallbackDetail ?? "Open the app to check for updates."
+                    return manual
                 }
-                guard let release, release.version == target.offeredVersion else { return manual }
+                manual.repository = resolved.source.repository ?? manual.repository
+                manual.action = resolved.source.defaultAction
+                manual.detail = resolved.source.installFallbackDetail
+                guard resolved.release.version == target.offeredVersion else { return manual }
                 do {
-                    guard let staged = try await prepareRelease(release, for: app) else { return manual }
+                    guard let staged = try await prepareRelease(resolved.release, for: app) else { return manual }
                     stagedRelease = staged
                 } catch is UpdateRequiresApp {
                     manual.detail = "Evergreen couldn’t verify this update. " + manual.detail
@@ -384,33 +390,29 @@ struct UpdateCatalog: Sendable {
                 canonicalPath(app.path) == app.path
         }
         guard !eligible.isEmpty else { return [] }
-        let microsoft = microsoftApps()
-        let releases: [(app: ManagedApp, route: Route)] = eligible.compactMap {
-            guard let route = try? route(for: $0, microsoft: microsoft) else { return nil }
-            switch route {
-            case .publicCatalog, .github, .electron, .vendor: return ($0, route)
-            default: return nil
-            }
+        let registries = discoveredRegistries()
+        let releases: [(app: ManagedApp, sources: [ReleaseSource])] = eligible.compactMap {
+            guard let route = try? route(for: $0, registries: registries),
+                  case .releases(let sources) = route else { return nil }
+            return ($0, sources)
         }
         let publicCatalog: HomebrewCatalog?
-        if releases.contains(where: { if case .publicCatalog = $0.route { true } else { false } }) {
+        if releases.contains(where: { $0.sources.contains(where: \.isPublicCatalog) }) {
             publicCatalog = await HomebrewCatalog.fetch()
         } else {
             publicCatalog = nil
         }
         var outcomes: [AppOutcome] = []
-        for (app, route) in releases {
+        for (app, sources) in releases {
             try Task.checkCancellation()
             do {
-                let release: PublishedRelease?
-                switch route {
-                case .github(let repository): release = try await repository.latestRelease()
-                case .electron(let feed): release = try await feed.check()
-                case .vendor(let feed): release = try await feed.release(for: app)
-                default:
-                    release = publicCatalog?.newerRelease(bundleID: app.bundleID, appPath: app.path, installed: app.metadata.version)
-                }
-                guard let release, release.compare(to: app.metadata.version) == .orderedDescending
+                let installedVersion = app.metadata.version.isEmpty ? app.metadata.build : app.metadata.version
+                let resolved = try await ReleaseResolver.resolve(
+                    sources: sources,
+                    for: app,
+                    installedVersion: installedVersion
+                ) { publicCatalog }
+                guard let release = resolved?.release, release.compare(to: app.metadata.version) == .orderedDescending
                 else { continue }
                 let current = try fingerprinted(app)
                 guard let staged = try await prepareRelease(release, for: current) else {
@@ -726,21 +728,21 @@ struct UpdateCatalog: Sendable {
     }
 
     func check(_ items: [UpdateItem], progress: @Sendable (UpdateItem) async -> Void) async throws {
-        let microsoft = microsoftApps()
+        let registries = discoveredRegistries()
         let apps = try Dictionary(uniqueKeysWithValues: platform.installedApps().map { ($0.path, $0) })
         let discovered = Dictionary(items.compactMap { target -> (String, (app: ManagedApp, item: UpdateItem, route: Route))? in
             guard let path = target.path, let app = apps[path], target.bundleID == app.bundleID else { return nil }
-            let (row, route) = item(for: app, microsoft: microsoft)
+            let (row, route) = item(for: app, registries: registries)
             return (path, (app, row, route))
         }, uniquingKeysWith: { first, _ in first })
         let needsPublicCatalog = discovered.values.contains { candidate in
-            if case .publicCatalog = candidate.route { return true }
+            if case .releases(let sources) = candidate.route { return sources.contains(where: \.isPublicCatalog) }
             return false
         }
         let publicCatalog = needsPublicCatalog ? Task.detached(priority: .utility) { await HomebrewCatalog.fetch() } : nil
         let stores = discovered.values.map(\.item).filter { $0.action == .openStore }
         let store = stores.isEmpty ? nil : Task.detached(priority: .utility) { await storeResults(stores, apps: apps) }
-        let microsoftAvailable = apps.values.contains { microsoft[$0.path] != nil }
+        let microsoftAvailable = apps.values.contains { registries.microsoft[$0.path] != nil }
             ? Task.detached(priority: .utility) { microsoftUpdates() } : nil
         let brewOffers = items.contains { $0.brewPackage != nil }
             ? Task.detached(priority: .utility) { try? brewPackages?.outdated() } : nil
@@ -790,33 +792,43 @@ struct UpdateCatalog: Sendable {
         do {
             switch route {
             case .app, .system: break
-            case .electron, .vendor:
-                let published: PublishedRelease?
-                if case .electron(let feed) = route { published = try await feed.check() }
-                else if case .vendor(let feed) = route { published = try await feed.release(for: app) }
-                else { published = nil }
-                guard let release = published,
-                      let comparison = release.compare(to: item.installedVersion) else {
-                    item.status = .checkInApp
+            case .releases(let sources):
+                let resolved = try await ReleaseResolver.resolve(
+                    sources: sources,
+                    for: app,
+                    installedVersion: item.installedVersion
+                ) { await publicCatalog?.value }
+                guard let resolved else {
+                    if sources.count == 1, case .github(_, explicit: true) = sources[0] {
+                        item.status = .inconclusive
+                        item.detail = "No public stable release was found."
+                    } else {
+                        item.status = .checkInApp
+                    }
                     break
                 }
-                if comparison == .orderedDescending {
-                    if case .vendor(.firefox) = route { item.status = .newerRelease }
-                    else { item.status = .available }
+                let source = resolved.source
+                let release = resolved.release
+                item.repository = source.repository ?? item.repository
+                item.action = source.defaultAction
+                if let comparison = release.compare(to: item.installedVersion) {
+                    if comparison == .orderedDescending {
+                        item.status = source.updateStatus
+                        item.offeredVersion = release.version
+                        item.detail = source.checkDetail
+                        offerReleaseInstall(release, for: app, item: &item)
+                    } else {
+                        item.status = .current
+                        if case .github(_, explicit: true) = source {
+                            item.offeredVersion = release.version
+                        } else {
+                            item.action = nil
+                        }
+                    }
+                } else if case .github(_, explicit: true) = source {
                     item.offeredVersion = release.version
-                    item.detail = "Open the app to finish updating."
-                    offerReleaseInstall(release, for: app, item: &item)
-                } else {
-                    item.status = .current
-                    item.action = nil
-                }
-            case .publicCatalog:
-                if let release = await publicCatalog?.value?.newerRelease(bundleID: app.bundleID, appPath: app.path,
-                                                                          installed: item.installedVersion) {
-                    item.status = .newerRelease
-                    item.offeredVersion = release.version
-                    item.detail = "Open the app to check whether this version is available."
-                    offerReleaseInstall(release, for: app, item: &item)
+                    item.status = .inconclusive
+                    item.detail = "The published version uses a different format."
                 } else {
                     item.status = .checkInApp
                 }
@@ -876,20 +888,6 @@ struct UpdateCatalog: Sendable {
                 item.status = microsoft[id] != nil ? .available : .current
                 item.offeredVersion = microsoft[id] ?? ""
                 item.action = item.status == .available ? .install : nil
-            case .github(let repository):
-                guard let release = try await repository.latestRelease() else {
-                    item.status = .inconclusive
-                    item.detail = "No public stable release was found."
-                    break
-                }
-                item.offeredVersion = release.version
-                if let comparison = release.compare(to: item.installedVersion) {
-                    item.status = comparison == .orderedDescending ? .newerRelease : .current
-                    if item.status == .newerRelease { offerReleaseInstall(release, for: app, item: &item) }
-                } else {
-                    item.status = .inconclusive
-                    item.detail = "The published version uses a different format."
-                }
             }
         } catch is CancellationError {
             throw CancellationError()

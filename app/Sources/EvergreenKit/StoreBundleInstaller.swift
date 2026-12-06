@@ -102,22 +102,9 @@ public enum StoreBundleInstaller {
     }
 
     static func versionIncreases(oldVersion: String, oldBuild: String, newVersion: String, newBuild: String) -> Bool {
-        func numeric(_ first: String, _ second: String) -> ComparisonResult? {
-            guard first.wholeMatch(of: /[0-9]+(\.[0-9]+)*/) != nil,
-                  second.wholeMatch(of: /[0-9]+(\.[0-9]+)*/) != nil else { return nil }
-            let lhs = first.split(separator: ".")
-            let rhs = second.split(separator: ".")
-            for index in 0..<max(lhs.count, rhs.count) {
-                let l = index < lhs.count ? String(lhs[index]) : "0"
-                let r = index < rhs.count ? String(rhs[index]) : "0"
-                let order = l.compare(r, options: .numeric)
-                if order != .orderedSame { return order }
-            }
-            return .orderedSame
-        }
-        switch numeric(newVersion, oldVersion) {
+        switch ReleaseRepository.compareNumeric(newVersion, oldVersion) {
         case .orderedDescending: return true
-        case .orderedSame: return numeric(newBuild, oldBuild) == .orderedDescending
+        case .orderedSame: return ReleaseRepository.compareNumeric(newBuild, oldBuild) == .orderedDescending
         default: return false
         }
     }
