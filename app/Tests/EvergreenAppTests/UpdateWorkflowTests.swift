@@ -19,14 +19,14 @@ struct UpdateWorkflowTests {
 
     private func brewItem(_ name: String, version: String = "1.0", offered: String = "1.1") -> UpdateItem {
         UpdateItem(name: name, bundleID: nil, path: nil,
-                   brewPackage: BrewPackage(name: name, kind: .formula),
+                   package: ManagedPackage(name: name, kind: .formula),
                    installedVersion: version, isRunning: false, isMacAppStoreApp: false,
                    repository: nil, status: .available, action: .install, offeredVersion: offered)
     }
 
     private func updatedCopy(_ item: UpdateItem) -> UpdateItem {
         UpdateItem(name: item.name, bundleID: item.bundleID, path: item.path,
-                   brewPackage: item.brewPackage,
+                   package: item.package,
                    installedVersion: item.offeredVersion.isEmpty ? "2.0" : item.offeredVersion,
                    isRunning: item.isRunning, isMacAppStoreApp: item.isMacAppStoreApp,
                    repository: item.repository, status: .current, action: nil,
@@ -69,7 +69,7 @@ struct UpdateWorkflowTests {
         }
 
         let softwareRecent = updates.recentUpdates(in: .software)
-        let brewRecent = updates.recentUpdates(in: .brew)
+        let brewRecent = updates.recentUpdates(in: .packages)
         #expect(softwareRecent.count == 1)
         #expect(softwareRecent.first?.name == "Sketchpad")
         #expect(softwareRecent.first?.fromVersion == "1.2")
@@ -81,7 +81,7 @@ struct UpdateWorkflowTests {
 
         updates.clearRecentUpdates(in: .software)
         #expect(updates.recentUpdates(in: .software).isEmpty)
-        #expect(updates.recentUpdates(in: .brew).count == 1)
+        #expect(updates.recentUpdates(in: .packages).count == 1)
     }
 
     @Test func clickAheadQueueInstallsSequentiallyAndSupportsDequeue() async {
@@ -163,7 +163,7 @@ struct UpdateWorkflowTests {
     @Test func sidebarShortcutsFollowVisualOrder() {
         #expect(SidebarSection.all.shortcut == "1")
         #expect(SidebarSection.updates.shortcut == "2")
-        #expect(SidebarSection.brew.shortcut == "3")
+        #expect(SidebarSection.packages.shortcut == "3")
         #expect(SidebarSection.whitelist.shortcut == "4")
         #expect(SidebarSection.history.shortcut == "5")
     }

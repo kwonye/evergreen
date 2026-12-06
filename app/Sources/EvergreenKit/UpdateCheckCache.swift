@@ -24,7 +24,7 @@ public struct UpdateCheckCache: Codable, Sendable {
         return inventory.map { item in
             guard item.status == .readyToCheck, let cached = byID[item.id],
                   cached.version == item.installedVersion, cached.repository == item.repository?.name,
-                  cached.brewPackageID == item.brewPackage?.id else { return item }
+                  cached.packageID == item.package?.id else { return item }
             return cached.restore(into: item)
         }
     }
@@ -34,18 +34,23 @@ public struct UpdateCheckCache: Codable, Sendable {
         let id: String
         let version: String
         let repository: String?
-        let brewPackageID: String?
+        let packageID: String?
         let status: UpdateItem.Status
         let offeredVersion: String
         let detail: String
         let sourceLabel: String?
         let action: Action
 
+        /// `brewPackageID` predates other package managers; Homebrew IDs are unchanged.
+        enum CodingKeys: String, CodingKey {
+            case id, version, repository, packageID = "brewPackageID", status, offeredVersion, detail, sourceLabel, action
+        }
+
         init(_ item: UpdateItem) {
             id = item.id
             version = item.installedVersion
             repository = item.repository?.name
-            brewPackageID = item.brewPackage?.id
+            packageID = item.package?.id
             status = item.status
             offeredVersion = item.offeredVersion
             detail = item.detail
@@ -69,7 +74,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             case .original: break
             case .enableStoreUpdates: result.action = item.isMacAppStoreApp ? .enableStoreUpdates : item.action
             case .none: result.action = nil
-            case .install: result.action = item.path != nil || item.brewCanUpgrade ? .install : item.action
+            case .install: result.action = item.path != nil || item.packageCanUpgrade ? .install : item.action
             case .openApp: result.action = item.path == nil ? item.action : .openApp
             }
             return result

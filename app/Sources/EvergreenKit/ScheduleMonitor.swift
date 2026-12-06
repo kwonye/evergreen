@@ -27,7 +27,7 @@ extension EngineClient {
         let config = try EngineConfiguration(url: configURL)
         let state = NativeState(directory: stateDirectory)
         let now = Date()
-        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasHomebrew,
+        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasPackageManagers,
               let slot = try state.latestScheduleSlot(at: now, config: config) else { return false }
         if now.timeIntervalSince(slot) < ScheduleReminder.window { return true }
         guard let previous = try state.scheduleReminder(), previous.scheduledAt == slot, previous.scope == config.scheduleScope else {
@@ -39,7 +39,7 @@ extension EngineClient {
     public func pendingSchedule() throws -> ScheduleReminder? {
         let config = try EngineConfiguration(url: configURL)
         let state = NativeState(directory: stateDirectory)
-        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasHomebrew,
+        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasPackageManagers,
               let previous = try state.scheduleReminder(), previous.updateCount > 0,
               previous.scope == config.scheduleScope,
               try state.latestScheduleSlot(at: Date(), config: config) == previous.scheduledAt else { return nil }
@@ -66,7 +66,7 @@ extension EngineClient {
         let config = try EngineConfiguration(url: configURL)
         let state = NativeState(directory: stateDirectory)
         let now = clock()
-        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasHomebrew,
+        guard config.automaticRuns, config.scheduleScope != .brew || Self.hasPackageManagers,
               let slot = try state.latestScheduleSlot(at: now, config: config) else { return ScheduleTick() }
 
         if now.timeIntervalSince(slot) < ScheduleReminder.window {

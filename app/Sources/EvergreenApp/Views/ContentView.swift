@@ -88,7 +88,7 @@ struct ContentView: View {
         switch model.selection ?? model.defaultUpdatesSection {
         case .all: true
         case .updates: reminder.scope != .brew
-        case .brew: reminder.scope != .apps
+        case .packages: reminder.scope != .apps
         default: false
         }
     }
@@ -97,7 +97,7 @@ struct ContentView: View {
         switch section {
         case .all: model.updates.updateCount(in: .all)
         case .updates: model.updates.updateCount(in: .software)
-        case .brew: model.updates.updateCount(in: .brew)
+        case .packages: model.updates.updateCount(in: .packages)
         case .whitelist: model.config.entries.count
         default: 0
         }
@@ -112,13 +112,13 @@ struct ContentView: View {
             switch model.selection ?? model.defaultUpdatesSection {
             case .all:
                 UpdatesView(model: model.updates, config: model.config, scope: .all,
-                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
+                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
             case .updates:
                 UpdatesView(model: model.updates, config: model.config, scope: .software,
-                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
-            case .brew:
-                UpdatesView(model: model.updates, config: model.config, scope: .brew,
-                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
+                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
+            case .packages:
+                UpdatesView(model: model.updates, config: model.config, scope: .packages,
+                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
             case .whitelist:
                 WhitelistView(config: model.config, inventory: model.inventory, addRequest: model.whitelistAddRequest)
             case .history:

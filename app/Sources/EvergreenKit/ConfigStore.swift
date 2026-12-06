@@ -52,14 +52,15 @@ public enum ScheduleCadence: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum ScheduleScope: String, CaseIterable, Identifiable, Sendable, Codable {
+    /// `brew` is kept in configuration files; it covers every package manager Evergreen supports.
     case apps, brew, both
     public var id: Self { self }
 
     public var title: String {
         switch self {
         case .apps: "Apps"
-        case .brew: "Brew"
-        case .both: "Apps and Brew"
+        case .brew: "Packages"
+        case .both: "Apps and Packages"
         }
     }
 }
@@ -211,8 +212,9 @@ public struct ConfigDocument: Sendable, Equatable {
             settings.cadence = cadence
         }
         if let value = root["schedule_scope"] {
-            guard let value = value.stringValue, let scope = ScheduleScope(rawValue: value) else {
-                throw ConfigError.unexpectedType(key: "schedule_scope", expected: "apps, brew, or both")
+            guard let value = value.stringValue,
+                  let scope = value == "packages" ? .brew : ScheduleScope(rawValue: value) else {
+                throw ConfigError.unexpectedType(key: "schedule_scope", expected: "apps, packages, or both")
             }
             settings.scheduleScope = scope
         }
@@ -243,12 +245,12 @@ public struct ConfigDocument: Sendable, Equatable {
     }
 
     /// Suggestions presented for confirmation on first setup. Explicit configuration takes precedence.
-    public func onboardingSettings(hasHomebrew: Bool, timezone: TimeZone = .current) throws -> EngineSettings {
+    public func onboardingSettings(hasPackageManagers: Bool, timezone: TimeZone = .current) throws -> EngineSettings {
         var draft = try settings()
         if root["restart_current"] == nil { draft.restartCurrent = false }
         if root["direct_app_store_updates"] == nil { draft.directAppStoreUpdates = true }
         if root["automatic_runs"] == nil { draft.automaticRuns = true }
-        if root["schedule_scope"] == nil { draft.scheduleScope = hasHomebrew ? .both : .apps }
+        if root["schedule_scope"] == nil { draft.scheduleScope = hasPackageManagers ? .both : .apps }
         if root["timezone"] == nil { draft.timezone = timezone.identifier }
         return draft
     }

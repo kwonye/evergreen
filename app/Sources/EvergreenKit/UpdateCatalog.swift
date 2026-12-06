@@ -74,9 +74,12 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     public let name: String
     public let bundleID: String?
     public let path: String?
-    public internal(set) var brewPackage: BrewPackage? = nil
-    var brewCanUpgrade = false
-    public var id: String { path ?? brewPackage?.id ?? "macos" }
+    /// The package behind this row: a global package, or the Homebrew cask that installed an app.
+    public internal(set) var package: ManagedPackage? = nil
+    var packageCanUpgrade = false
+    /// Why a package is left to the person, kept apart from `detail` so a check can show it again.
+    var packageNote = ""
+    public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
     public internal(set) var isRunning: Bool
     public let isMacAppStoreApp: Bool
@@ -106,7 +109,7 @@ struct UpdateCatalog: Sendable {
     private let platform: MacApplications
     private let process: UpdaterProcess
     private let registry: BackendRegistry
-    private var brewPackages: BrewPackages? { registry.brew.map { BrewPackages(executable: $0, process: process) } }
+    private var packageManagers: [any PackageManager] { PackageManagers.available(process: process, homebrew: registry.brew) }
     private let repositories: [String: JSONValue]
     private let electronFeeds: [String: JSONValue]
     private let state: NativeState
@@ -225,7 +228,7 @@ struct UpdateCatalog: Sendable {
                               repository: repository(for: app),
                               status: .readyToCheck, action: nil)
         if let name = registry.casks[app.path], !item.isMacAppStoreApp {
-            item.brewPackage = BrewPackage(name: name, kind: .cask)
+            item.package = ManagedPackage(name: name, kind: .cask)
         }
         if config.whitelisted(app.bundleID) {
             item.status = .excluded
@@ -276,10 +279,17 @@ struct UpdateCatalog: Sendable {
     func inventory() throws -> [UpdateItem] {
         let registries = discoveredRegistries()
         let apps = try platform.installedApps().map { item(for: $0, registries: registries).0 }
-        let matched = Set(apps.compactMap(\.brewPackage))
-        let packages = ((try? brewPackages?.installed()) ?? [:]).values.filter { !matched.contains($0.package) }
-        return [system] + apps + packages.sorted { ($0.package.name, $0.package.kind.rawValue) < ($1.package.name, $1.package.kind.rawValue) }
-            .map(packageItem)
+        let matched = Set(apps.compactMap(\.package))
+        let packages = PackageManagers.installed(packageManagers).values.filter { !matched.contains($0.package) }
+        return [system] + apps + Self.sorted(packages).map(packageItem)
+    }
+
+    private static func sorted(_ packages: some Collection<InstalledPackage>) -> [InstalledPackage] {
+        let order = Dictionary(uniqueKeysWithValues: PackageManagerID.allCases.enumerated().map { ($1, $0) })
+        return packages.sorted {
+            ($0.package.name.lowercased(), order[$0.package.manager] ?? 0, $0.package.kind.rawValue)
+                < ($1.package.name.lowercased(), order[$1.package.manager] ?? 0, $1.package.kind.rawValue)
+        }
     }
 
     func scheduledCheckItems(scope: ScheduleScope) throws -> [UpdateItem] {
@@ -288,10 +298,10 @@ struct UpdateCatalog: Sendable {
         let apps = installed.map { app in (app, item(for: app, registries: registries)) }
         var rows = apps.compactMap { app, entry -> UpdateItem? in
             let (row, route) = entry
-            if row.brewPackage != nil, scope != .apps, case .backend(let backend) = route, backend.kind == .homebrew {
+            if row.package != nil, scope != .apps, case .backend(let backend) = route, backend.kind == .homebrew {
                 return row
             }
-            guard scope != .brew, row.brewPackage == nil, !row.isMacAppStoreApp else { return nil }
+            guard scope != .brew, row.package == nil, !row.isMacAppStoreApp else { return nil }
             switch route {
             case .releases: return row
             case .backend where !app.processes.isEmpty:
@@ -299,9 +309,10 @@ struct UpdateCatalog: Sendable {
             default: return nil
             }
         }
-        if scope != .apps, let brew = brewPackages {
-            let matched = Set(apps.compactMap { $0.1.0.brewPackage })
-            rows += try brew.installed().values.filter { !matched.contains($0.package) }.map(packageItem)
+        if scope != .apps {
+            let matched = Set(apps.compactMap { $0.1.0.package })
+            rows += Self.sorted(PackageManagers.installed(packageManagers).values.filter { !matched.contains($0.package) })
+                .map(packageItem)
         }
         return rows
     }
@@ -311,10 +322,10 @@ struct UpdateCatalog: Sendable {
             throw EngineFailure("This update needs to be opened in its updater.")
         }
         progress?(InstallProgress(phase: .preparing))
-        if target.path == nil, let package = target.brewPackage {
+        if target.path == nil, let package = target.package {
             return try await state.withAsyncLock {
                 progress?(InstallProgress(phase: .installing))
-                return try installPackage(package, target: target)
+                return try await installPackage(package, target: target)
             }
         }
         guard let path = target.path else { throw EngineFailure("This update needs to be opened in its updater.") }
@@ -415,7 +426,7 @@ struct UpdateCatalog: Sendable {
             switch outcome.status {
             case .updated, .updatedAndRelaunched, .unchanged, .checkedAndRelaunched, .current:
                 result = UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
-                                    brewPackage: target.brewPackage,
+                                    package: target.package,
                                     installedVersion: outcome.after.isEmpty ? target.installedVersion : outcome.after,
                                     isRunning: target.isRunning, isMacAppStoreApp: target.isMacAppStoreApp,
                                     repository: target.repository,
@@ -507,60 +518,71 @@ struct UpdateCatalog: Sendable {
         return outcomes
     }
 
-    private func packageItem(_ installed: BrewPackages.Installed) -> UpdateItem {
-        UpdateItem(name: installed.package.name, bundleID: nil, path: nil, brewPackage: installed.package,
-                   brewCanUpgrade: installed.canUpgrade,
-                   installedVersion: installed.version, isRunning: false, isMacAppStoreApp: false,
-                   repository: nil, status: installed.pinned ? .excluded : .readyToCheck, action: nil,
-                   detail: installed.pinned ? "Pinned in Homebrew." : "",
-                   sourceLabel: installed.package.kind == .formula ? "Homebrew Formula" : "Homebrew Cask")
+    private func packageItem(_ installed: InstalledPackage) -> UpdateItem {
+        let package = installed.package
+        return UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
+                          packageCanUpgrade: installed.canUpgrade, packageNote: installed.note,
+                          installedVersion: installed.version, isRunning: false, isMacAppStoreApp: false,
+                          repository: nil, status: installed.pinned ? .excluded : .readyToCheck, action: nil,
+                          detail: installed.pinned ? package.manager.pinnedDetail : installed.note,
+                          sourceLabel: package.sourceLabel)
     }
 
-    private func packageResult(_ target: UpdateItem, offers: [String: BrewPackages.Offer]?,
+    private func packageManager(_ id: PackageManagerID) -> (any PackageManager)? {
+        packageManagers.first { $0.id == id }
+    }
+
+    private static func isInstallable(_ offer: PackageOffer, canUpgrade: Bool) -> Bool {
+        canUpgrade && offer.installable && !["HEAD", "latest"].contains(offer.version)
+    }
+
+    private func packageResult(_ target: UpdateItem, offers: [String: PackageOffer]?,
                                canUpgrade: Bool) -> UpdateItem {
         var item = target
-        guard let package = item.brewPackage, let offers else {
+        guard let package = item.package, let offers else {
             item.status = .failed
             item.action = nil
-            item.detail = "Couldn’t check Homebrew. Try again."
+            item.detail = "Couldn’t check \(item.package?.manager.title ?? "this package manager"). Try again."
             return item
         }
         if let offer = offers[package.offerID] {
-            let canInstall = canUpgrade && !["HEAD", "latest"].contains(offer.version)
+            let canInstall = Self.isInstallable(offer, canUpgrade: canUpgrade)
             item.status = offer.pinned ? .excluded : .available
             item.offeredVersion = offer.version
             item.action = !offer.pinned && canInstall ? .install : nil
-            item.detail = offer.pinned ? "Pinned in Homebrew." : canInstall ? "" : "Update this package in Terminal."
+            item.detail = offer.pinned ? package.manager.pinnedDetail
+                : canInstall ? "" : (target.packageNote.isEmpty ? "Update this package in Terminal." : target.packageNote)
         } else {
             item.status = .current
             item.action = nil
             item.offeredVersion = ""
-            item.detail = ""
+            item.detail = target.packageNote
         }
         return item
     }
 
-    private func installPackage(_ package: BrewPackage, target: UpdateItem) throws -> UpdateItem {
-        guard let brew = brewPackages, let before = try brew.installed()[package] else {
-            throw EngineFailure("This Homebrew package is no longer installed. Check for updates again.")
+    private func installPackage(_ package: ManagedPackage, target: UpdateItem) async throws -> UpdateItem {
+        guard let manager = packageManager(package.manager), let before = try manager.installed()[package] else {
+            throw EngineFailure("This package is no longer installed. Check for updates again.")
         }
         if before.pinned { return packageItem(before) }
-        let offers = try brew.outdated()
+        let offers = try await manager.outdated()
         guard let offer = offers[package.offerID] else { return packageResult(packageItem(before), offers: offers, canUpgrade: false) }
-        guard before.canUpgrade, !offer.pinned, !["HEAD", "latest"].contains(offer.version), before.version == target.installedVersion,
-              offer.version == target.offeredVersion else {
-            throw EngineFailure("This Homebrew package changed. Check for updates again.")
+        guard Self.isInstallable(offer, canUpgrade: before.canUpgrade), !offer.pinned,
+              before.version == target.installedVersion, offer.version == target.offeredVersion else {
+            throw EngineFailure("This package changed. Check for updates again.")
         }
         try Task.checkCancellation()
         let date = Date()
-        let (outcome, after) = upgradePackage(before, offer: offer, brew: brew)
+        let (outcome, after) = upgradePackage(before, offer: offer, manager: manager)
         try state.save(NativeState.json([
             "started_at": ISO8601DateFormatter().string(from: date), "apply": true,
             "timezone": config.timeZoneID, "results": [outcome.row],
         ]), at: date)
         guard let after else {
-            throw EngineFailure(outcome.status == .uncertain ? "The Homebrew upgrade timed out. Check its status before retrying."
-                                : "Couldn’t complete the Homebrew upgrade. See History for details.")
+            throw EngineFailure(outcome.status == .uncertain
+                                ? "The \(manager.id.title) update timed out. Check its status before retrying."
+                                : "Couldn’t complete the \(manager.id.title) update. See History for details.")
         }
         var result = packageItem(after)
         result.status = .current
@@ -568,18 +590,21 @@ struct UpdateCatalog: Sendable {
         return result
     }
 
-    private func upgradePackage(_ before: BrewPackages.Installed, offer: BrewPackages.Offer, brew: BrewPackages)
-        -> (AppOutcome, BrewPackages.Installed?) {
+    private func upgradePackage(_ before: InstalledPackage, offer: PackageOffer, manager: any PackageManager)
+        -> (AppOutcome, InstalledPackage?) {
         var outcome = AppOutcome(package: before.package, before: before.version)
         do {
-            try brew.upgrade(before.package)
-            guard let after = try brew.installed()[before.package], after.versions != before.versions,
-                  after.versions.contains(offer.version) else {
+            guard ManagedPackage.isValidVersion(offer.version) else {
+                throw EngineFailure("The offered version can’t be installed.")
+            }
+            try manager.upgrade(before.package, to: offer.version)
+            guard let after = try manager.installed()[before.package], after.versions != before.versions,
+                  manager.verifies(after, reached: offer.version) else {
                 throw EngineFailure("The installed package did not match the offered version.")
             }
             outcome.status = .updated
             outcome.after = after.version
-            outcome.verification = "Homebrew reports the offered version installed."
+            outcome.verification = "\(manager.id.title) reports the offered version installed."
             return (outcome, after)
         } catch {
             outcome.status = error is UpdaterTimeout ? .uncertain : .failed
@@ -588,14 +613,35 @@ struct UpdateCatalog: Sendable {
         }
     }
 
-    /// Called under the same run lock as the scheduled app updates.
-    func scheduledBrew(apply: Bool, only: Set<String>) throws -> [AppOutcome] {
-        guard let brew = brewPackages else {
-            return [AppOutcome(package: nil, status: .failed, detail: "Homebrew is unavailable.")]
+    /// Called under the same run lock as the scheduled app updates. Package managers run one after another.
+    func scheduledPackages(apply: Bool, only: Set<String>) async throws -> [AppOutcome] {
+        let managers = packageManagers
+        guard !managers.isEmpty else {
+            return [AppOutcome(package: nil, status: .failed, detail: "No package manager is available.")]
         }
-        let installed = try brew.installed()
-        let offers = try brew.outdated()
-        let apps = registry.casks.isEmpty ? [] : try platform.installedApps()
+        var results: [AppOutcome] = []
+        for manager in managers {
+            try Task.checkCancellation()
+            // `only` names apps. Homebrew casks can match one; other packages never do.
+            if !only.isEmpty && manager.id != .homebrew { continue }
+            do {
+                let installed = try manager.installed()
+                guard !installed.isEmpty else { continue }
+                let offers = try await manager.outdated()
+                results += try await scheduledPackages(installed, offers: offers, manager: manager, apply: apply, only: only)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                results.append(AppOutcome(package: nil, manager: manager.id, status: .failed, detail: error.localizedDescription))
+            }
+            if results.last?.status == .uncertain { break }
+        }
+        return results
+    }
+
+    private func scheduledPackages(_ installed: [ManagedPackage: InstalledPackage], offers: [String: PackageOffer],
+                                   manager: any PackageManager, apply: Bool, only: Set<String>) async throws -> [AppOutcome] {
+        let apps = manager.id != .homebrew || registry.casks.isEmpty ? [] : try platform.installedApps()
         let byCask = Dictionary(grouping: apps.compactMap { app in
             registry.casks[app.path].map { (name: $0, app: app) }
         }, by: \.name)
@@ -607,11 +653,11 @@ struct UpdateCatalog: Sendable {
             if !only.isEmpty && !caskApps.contains(where: { only.contains($0.app.bundleID) }) { continue }
             let outcome: AppOutcome
             if before.pinned || offer.pinned {
-                outcome = AppOutcome(package: package, before: before.version, status: .excluded, detail: "Pinned in Homebrew.")
+                outcome = AppOutcome(package: package, before: before.version, status: .excluded, detail: manager.id.pinnedDetail)
             } else if caskApps.count == 1, let app = caskApps.first?.app {
                 outcome = scheduledCask(app, apply: apply)
             } else {
-                outcome = scheduledPackage(before, offer: offer, brew: brew, apply: apply)
+                outcome = try await scheduledPackage(before, offer: offer, manager: manager, apply: apply)
             }
             results.append(outcome)
             if outcome.status == .uncertain { break }
@@ -619,24 +665,31 @@ struct UpdateCatalog: Sendable {
         return results
     }
 
-    private func scheduledPackage(_ before: BrewPackages.Installed, offer: BrewPackages.Offer,
-                                  brew: BrewPackages, apply: Bool) -> AppOutcome {
+    private func scheduledPackage(_ before: InstalledPackage, offer: PackageOffer,
+                                  manager: any PackageManager, apply: Bool) async throws -> AppOutcome {
         let package = before.package
-        guard before.canUpgrade, !["HEAD", "latest"].contains(offer.version) else {
+        guard Self.isInstallable(offer, canUpgrade: before.canUpgrade) else {
             return AppOutcome(package: package, before: before.version, status: .unsupported, detail: "Open Terminal to update this package.")
         }
         guard apply else {
             return AppOutcome(package: package, before: before.version, detail: "Update to \(offer.version).")
         }
         do {
-            guard let current = try brew.installed()[package], current.canUpgrade, !current.pinned,
-                  let currentOffer = try brew.outdated()[package.offerID], !currentOffer.pinned else {
+            try Task.checkCancellation()
+            guard let current = try manager.installed()[package], current.canUpgrade, !current.pinned else {
+                return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The update is no longer eligible.")
+            }
+            // Homebrew answers in one quick call, so its offer is confirmed again right before the upgrade.
+            let currentOffer = manager.id == .homebrew ? try await manager.outdated()[package.offerID] : offer
+            guard let currentOffer, !currentOffer.pinned else {
                 return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The update is no longer eligible.")
             }
             guard current.version == before.version, currentOffer.version == offer.version else {
                 return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The offered or installed version changed.")
             }
-            return upgradePackage(current, offer: currentOffer, brew: brew).0
+            return upgradePackage(current, offer: currentOffer, manager: manager).0
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             return AppOutcome(package: package, before: before.version, status: .failed, detail: error.localizedDescription)
         }
@@ -824,13 +877,16 @@ struct UpdateCatalog: Sendable {
         let store = stores.isEmpty ? nil : Task.detached(priority: .utility) { await storeResults(stores, apps: apps) }
         let microsoftAvailable = apps.values.contains { registries.microsoft[$0.path] != nil }
             ? Task.detached(priority: .utility) { microsoftUpdates() } : nil
-        let brewOffers = items.contains { $0.brewPackage != nil }
-            ? Task.detached(priority: .utility) { try? brewPackages?.outdated() } : nil
+        // Each package manager answers once for all of its packages.
+        let neededManagers = Set(items.compactMap { $0.package?.manager })
+        let packageOffers = Dictionary(uniqueKeysWithValues: packageManagers.filter { neededManagers.contains($0.id) }.map { manager in
+            (manager.id, Task.detached(priority: .utility) { try? await manager.outdated() })
+        })
         defer {
             store?.cancel()
             microsoftAvailable?.cancel()
             publicCatalog?.cancel()
-            brewOffers?.cancel()
+            packageOffers.values.forEach { $0.cancel() }
         }
         // Use bounded parallelism. Each app can run an independent network probe.
         for offset in stride(from: 0, to: items.count, by: 6) {
@@ -841,12 +897,14 @@ struct UpdateCatalog: Sendable {
                     if let path = target.path, let entry = discovered[path], target.bundleID == entry.app.bundleID {
                         group.addTask {
                             try await self.check(entry.item, app: entry.app, route: entry.route, store: store,
-                                                 microsoft: microsoftAvailable, publicCatalog: publicCatalog, brewOffers: brewOffers)
+                                                 microsoft: microsoftAvailable, publicCatalog: publicCatalog,
+                                                 brewOffers: packageOffers[.homebrew])
                         }
-                    } else if target.path == nil, target.brewPackage != nil {
+                    } else if target.path == nil, let package = target.package {
                         group.addTask {
                             guard target.status != .excluded else { return target }
-                            return self.packageResult(target, offers: await brewOffers?.value, canUpgrade: target.brewCanUpgrade)
+                            return self.packageResult(target, offers: await packageOffers[package.manager]?.value,
+                                                      canUpgrade: target.packageCanUpgrade)
                         }
                     } else if target.path == nil {
                         group.addTask { self.checkSystem() }
@@ -866,7 +924,7 @@ struct UpdateCatalog: Sendable {
     private func check(_ item: UpdateItem, app: ManagedApp, route: Route, store: Task<[String: StoreResult], Never>?,
                        microsoft: Task<[String: String]?, Never>?,
                        publicCatalog: Task<HomebrewCatalog?, Never>?,
-                       brewOffers: Task<[String: BrewPackages.Offer]?, Never>?) async throws -> UpdateItem {
+                       brewOffers: Task<[String: PackageOffer]?, Never>?) async throws -> UpdateItem {
         guard item.status == .readyToCheck else { return item }
         var item = item
         do {

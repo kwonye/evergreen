@@ -4,7 +4,7 @@ import Foundation
 import Observation
 
 enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
-    case all, updates, brew, whitelist, history
+    case all, updates, packages, whitelist, history
 
     var id: Self { self }
 
@@ -13,7 +13,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
         switch launchName.lowercased() {
         case "all", "allupdates", "everything", "universal": self = .all
         case "updates", "running", "apps", "runningapps": self = .updates
-        case "brew": self = .brew
+        case "packages", "brew", "homebrew": self = .packages
         case "whitelist": self = .whitelist
         case "history": self = .history
         default: return nil
@@ -24,7 +24,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .all: "All Updates"
         case .updates: "Apps"
-        case .brew: "Brew"
+        case .packages: "Packages"
         case .whitelist: "Whitelist"
         case .history: "History"
         }
@@ -34,7 +34,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .all: "arrow.down.circle"
         case .updates: "arrow.down.app"
-        case .brew: "shippingbox"
+        case .packages: "shippingbox"
         case .whitelist: "checklist"
         case .history: "clock.arrow.circlepath"
         }
@@ -44,7 +44,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .all: "1"
         case .updates: "2"
-        case .brew: "3"
+        case .packages: "3"
         case .whitelist: "4"
         case .history: "5"
         }
@@ -166,10 +166,13 @@ final class AppModel {
     }
 
     private(set) var engineState: EngineState = .loading
-    private(set) var hasHomebrew = EngineClient.hasHomebrew
-    var defaultUpdatesSection: SidebarSection { hasHomebrew ? .all : .updates }
+    /// Homebrew's usual location answers at once; `refreshPackageManagerAvailability()` then checks every manager
+    /// on the login shell's PATH.
+    private(set) var hasPackageManagers = EngineClient.hasHomebrewInStandardLocation
+    @ObservationIgnored private var requestedSelection: SidebarSection?
+    var defaultUpdatesSection: SidebarSection { hasPackageManagers ? .all : .updates }
     var sidebarSections: [SidebarSection] {
-        SidebarSection.allCases.filter { ($0 != .brew && $0 != .all) || hasHomebrew }
+        SidebarSection.allCases.filter { ($0 != .packages && $0 != .all) || hasPackageManagers }
     }
     private(set) var client: EngineClient?
 
@@ -212,15 +215,17 @@ final class AppModel {
         showMenuBar = menuBar
         stateDirectoryPath = defaults.string(forKey: DefaultsKey.stateDirectory) ?? ""
         var stored = defaults.string(forKey: DefaultsKey.selection).flatMap(SidebarSection.init(launchName:))
-        if hasHomebrew, launchOptions.snapshotDirectory == nil, !defaults.bool(forKey: DefaultsKey.migratedUniversalDefault) {
+        if hasPackageManagers, launchOptions.snapshotDirectory == nil, !defaults.bool(forKey: DefaultsKey.migratedUniversalDefault) {
             if stored == .updates || stored == nil {
                 stored = .all
                 defaults.set(SidebarSection.all.rawValue, forKey: DefaultsKey.selection)
             }
             defaults.set(true, forKey: DefaultsKey.migratedUniversalDefault)
         }
-        selection = launchOptions.pane.flatMap(SidebarSection.init(launchName:)) ?? stored ?? (hasHomebrew ? .all : .updates)
-        if (selection == .brew || selection == .all) && !hasHomebrew { selection = .updates }
+        selection = launchOptions.pane.flatMap(SidebarSection.init(launchName:)) ?? stored ?? (hasPackageManagers ? .all : .updates)
+        // Without Homebrew in its usual place, Packages and All Updates come back once the full check finds a manager.
+        requestedSelection = selection
+        if (selection == .packages || selection == .all) && !hasPackageManagers { selection = .updates }
     }
 
     private static func migrateDaybreakPreferences(_ defaults: UserDefaults) {
@@ -245,7 +250,7 @@ final class AppModel {
     func bootstrap() async {
         guard !scheduler.isBusy, !updates.isBusy else { return }
         engineState = .loading
-        refreshHomebrewAvailability()
+        await refreshPackageManagerAvailability()
         client = nil
         config.reload()
 
@@ -259,7 +264,7 @@ final class AppModel {
     /// ⌘R: refreshes whatever the selected pane shows.
     func refreshCurrentPane() async {
         switch selection ?? defaultUpdatesSection {
-        case .all, .updates, .brew: await updates.check()
+        case .all, .updates, .packages: await updates.check()
         case .history: await history.refresh()
         case .whitelist:
             config.reload()
@@ -267,9 +272,14 @@ final class AppModel {
         }
     }
 
-    func refreshHomebrewAvailability() {
-        hasHomebrew = EngineClient.hasHomebrew
-        if (selection == .brew || selection == .all) && !hasHomebrew { selection = .updates }
+    func refreshPackageManagerAvailability() async {
+        hasPackageManagers = await EngineClient.packageManagersAvailable()
+        if hasPackageManagers, let requestedSelection, selection == .updates,
+           requestedSelection == .packages || requestedSelection == .all {
+            selection = requestedSelection
+        }
+        requestedSelection = nil
+        if (selection == .packages || selection == .all) && !hasPackageManagers { selection = .updates }
     }
 
     func revealStateDirectoryInFinder() {

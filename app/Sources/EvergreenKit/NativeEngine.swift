@@ -54,7 +54,7 @@ struct NativeEngine {
             if scope != .apps {
                 do {
                     let catalog = try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory, process: process, skip: skip)
-                    results += try catalog.scheduledBrew(apply: apply, only: allowed)
+                    results += try await catalog.scheduledPackages(apply: apply, only: allowed)
                 } catch {
                     results.append(AppOutcome(package: nil, status: .failed, detail: error.localizedDescription))
                 }

@@ -130,12 +130,12 @@ import Testing
         #expect(document.root["quit_timeout_seconds"] == .int(60))
     }
 
-    @Test(arguments: [false, true]) func firstSetupOffersReviewableDefaults(hasHomebrew: Bool) throws {
+    @Test(arguments: [false, true]) func firstSetupOffersReviewableDefaults(hasPackageManagers: Bool) throws {
         var document = ConfigDocument()
         let original = try document.settings()
-        let draft = try document.onboardingSettings(hasHomebrew: hasHomebrew, timezone: .gmt)
+        let draft = try document.onboardingSettings(hasPackageManagers: hasPackageManagers, timezone: .gmt)
         #expect(!draft.restartCurrent && draft.directAppStoreUpdates && draft.automaticRuns)
-        #expect(draft.scheduleScope == (hasHomebrew ? .both : .apps))
+        #expect(draft.scheduleScope == (hasPackageManagers ? .both : .apps))
         #expect(draft.timezone == TimeZone.gmt.identifier)
         #expect(document.root.isEmpty)
         try document.applySettings(draft, original: original)
@@ -148,7 +148,7 @@ import Testing
             "restart_current": .bool(true), "schedule_scope": .string("apps"),
             "timezone": .string("Europe/Paris")
         ])
-        #expect(try document.onboardingSettings(hasHomebrew: true) == document.settings())
+        #expect(try document.onboardingSettings(hasPackageManagers: true) == document.settings())
     }
 
     @Test func invalidSettingsAreRejected() throws {

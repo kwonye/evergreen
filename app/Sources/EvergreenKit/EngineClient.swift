@@ -21,7 +21,21 @@ public struct RunOutcome: Sendable {
 
 /// Keeps blocking platform and updater work off the UI's main actor.
 public actor EngineClient {
-    public static var hasHomebrew: Bool { UpdaterProcess.forGUI().executable(named: "brew") != nil }
+    /// True when Homebrew, npm or another supported package manager is installed. The first call can wait
+    /// for the login shell's PATH, so the main actor uses `packageManagersAvailable()` instead.
+    public static var hasPackageManagers: Bool {
+        let process = UpdaterProcess.forGUI()
+        return PackageManagerID.allCases.contains { process.executable(named: $0.executableName) != nil }
+    }
+
+    public static func packageManagersAvailable() async -> Bool {
+        await Task.detached(priority: .userInitiated) { hasPackageManagers }.value
+    }
+
+    /// A quick answer from Homebrew's usual locations, for the first frame before `packageManagersAvailable()` returns.
+    public static var hasHomebrewInStandardLocation: Bool {
+        ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].contains { FileManager.default.isExecutableFile(atPath: $0) }
+    }
 
     public nonisolated let configURL: URL
     public nonisolated let stateDirectory: URL

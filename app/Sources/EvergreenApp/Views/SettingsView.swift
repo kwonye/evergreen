@@ -68,7 +68,7 @@ private struct BehaviorSettingsView: View {
                 }
             }
             if schedule {
-                ScheduleFields(draft: $draft, hasHomebrew: model.hasHomebrew)
+                ScheduleFields(draft: $draft, hasPackageManagers: model.hasPackageManagers)
                 Section {
                     Toggle(ScheduleSetupCopy.backgroundToggleTitle(appName: AppInfo.displayName), isOn: Binding(
                         get: { model.backgroundUpdates.isRegistered },

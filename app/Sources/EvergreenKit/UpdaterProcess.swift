@@ -22,11 +22,47 @@ struct UpdaterProcess: Sendable {
 
     static func forGUI() -> UpdaterProcess {
         var environment = inherited
-        let path = ([environment["PATH"] ?? defaultPath] + ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"])
-            .joined(separator: ":")
+        let path = guiSearchPath
         environment["PATH"] = path
         let configuredEnvironment = environment
         return UpdaterProcess(searchPath: path) { try Self.execute($0, $1, environment: configuredEnvironment) }
+    }
+
+    /// Apps opened from Finder get a minimal PATH. Package managers installed by nvm, Bun, Cargo and similar
+    /// tools are on the PATH a login shell builds, so that comes first, then this process's PATH and the
+    /// usual install locations in case the shell couldn't answer.
+    private static let guiSearchPath: String = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let standard = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+            + [".bun/bin", ".cargo/bin", ".local/bin", "Library/pnpm", ".volta/bin", "go/bin", ".composer/vendor/bin",
+               ".local/share/mise/shims", ".asdf/shims"].map { home + "/" + $0 }
+        let current = (inherited["PATH"] ?? defaultPath).components(separatedBy: ":")
+        return searchPath(shell: loginShellPath(), inherited: current, standard: standard)
+    }()
+
+    static func searchPath(shell: [String], inherited: [String], standard: [String]) -> String {
+        var seen = Set<String>()
+        return (shell + inherited + standard).filter { $0.hasPrefix("/") && seen.insert($0).inserted }.joined(separator: ":")
+    }
+
+    /// The PATH the person's login shell sets up, read between markers so shell start-up output can't leak in.
+    /// `EVERGREEN_RESOLVING_ENVIRONMENT` lets shell configuration skip slow or interactive steps.
+    private static func loginShellPath(timeout: TimeInterval = 10) -> [String] {
+        guard let entry = getpwuid(getuid()), let shellPointer = entry.pointee.pw_shell else { return [] }
+        let shell = String(cString: shellPointer)
+        guard shell.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: shell) else { return [] }
+        let marker = "__EVERGREEN_PATH__"
+        var environment = inherited
+        environment["EVERGREEN_RESOLVING_ENVIRONMENT"] = "1"
+        let command = "printf '%s%s%s' '\(marker)' \"$PATH\" '\(marker)'"
+        guard let result = try? execute([shell, "-i", "-l", "-c", command], timeout, environment: environment) else { return [] }
+        return pathComponents(between: marker, in: String(decoding: result.stdout, as: UTF8.self))
+    }
+
+    static func pathComponents(between marker: String, in output: String) -> [String] {
+        let parts = output.components(separatedBy: marker)
+        guard parts.count >= 3 else { return [] }
+        return parts[parts.count - 2].components(separatedBy: ":").filter { $0.hasPrefix("/") }
     }
 
     func checked(_ argv: [String], _ timeout: TimeInterval) throws -> String {

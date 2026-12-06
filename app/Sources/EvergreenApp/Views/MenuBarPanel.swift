@@ -12,8 +12,8 @@ struct MenuBarPanel: View {
         model.updates.updateCount(in: .software)
     }
 
-    private var pendingBrewUpdates: Int {
-        model.hasHomebrew ? model.updates.updateCount(in: .brew) : 0
+    private var pendingPackageUpdates: Int {
+        model.hasPackageManagers ? model.updates.updateCount(in: .packages) : 0
     }
 
     private var batchUpdateCount: Int {
@@ -27,7 +27,7 @@ struct MenuBarPanel: View {
                                          missedUpdateCount: model.scheduler.missed?.updateCount,
                                          latestReport: model.history.latest, isReady: model.isEngineReady)
         let reviewMessage = runStatus.reviewMessage
-        let totalPending = pendingAppUpdates + pendingBrewUpdates
+        let totalPending = pendingAppUpdates + pendingPackageUpdates
 
         VStack(alignment: .leading, spacing: 0) {
             // Pine header
@@ -80,15 +80,15 @@ struct MenuBarPanel: View {
                 }
                 .accessibilityIdentifier("menuBar.open")
 
-                if model.hasHomebrew && pendingBrewUpdates > 0 {
-                    menuRow("Brew Updates", icon: "shippingbox", badge: pendingBrewUpdates) {
-                        showWindow(.brew)
+                if model.hasPackageManagers && pendingPackageUpdates > 0 {
+                    menuRow("Package Updates", icon: "shippingbox", badge: pendingPackageUpdates) {
+                        showWindow(.packages)
                     }
                 }
 
                 if let missed = model.scheduler.missed {
                     menuRow("Run Updates Now", icon: "arrow.triangle.2.circlepath", accent: true) {
-                        showWindow(missed.scope == .brew ? .brew : (missed.scope == .both ? model.defaultUpdatesSection : .updates))
+                        showWindow(missed.scope == .brew ? .packages : (missed.scope == .both ? model.defaultUpdatesSection : .updates))
                         Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) }
                     }
                     .disabled(!model.updates.canCheck)

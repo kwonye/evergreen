@@ -53,7 +53,7 @@ Explicit backend names: `sparkle`, `homebrew`, `app-store`, `docker`, `google`, 
 
 The due gate uses the configured wall-clock `hour`, `minute`, and `timezone`. `schedule_cadence` accepts `daily`, `weekdays` (Monday through Friday), or `weekly`. For `weekly`, `schedule_weekday` uses 1 for Sunday through 7 for Saturday and defaults to Monday.
 
-`automatic_runs` opts in to scheduled updates. `schedule_scope` accepts `apps` (the default), `brew`, or `both`. Apps covers eligible running apps and verified releases for installed apps, including closed apps. Brew covers eligible installed Homebrew formulae and casks. Evergreen shows the Brew scope choices when it finds the Homebrew CLI.
+`automatic_runs` opts in to scheduled updates. `schedule_scope` accepts `apps` (the default), `packages` (also written `brew`, its earlier name), or `both`. Apps covers eligible running apps and verified releases for installed apps, including closed apps. Packages covers eligible Homebrew formulae and casks and globally installed npm, pnpm, Yarn, Bun, uv, pipx, Cargo, Go and Composer packages. Evergreen shows the Packages scope choices when it finds at least one of these package managers.
 
 In **Settings → Schedule**, enable **Run in background when Evergreen is closed** to register a macOS login-session agent. macOS may ask for approval in Login Items. The agent runs while the user is signed in, even after quitting Evergreen. Automatic runs start within 30 minutes of the scheduled time. After that, Evergreen checks for pending updates in the selected scope and offers **Run Updates Now** if it can apply any. Enable missed-run notifications to get the same action in Notification Center.
 

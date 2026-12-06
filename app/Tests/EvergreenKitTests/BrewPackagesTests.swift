@@ -20,16 +20,16 @@ struct BrewPackagesTests {
         }
         let brew = BrewPackages(executable: "/brew", process: process)
         let installed = try brew.installed()
-        let formula = try #require(BrewPackage(name: "example", kind: .formula))
-        let font = try #require(BrewPackage(name: "vendor/tools/example", kind: .cask))
-        let app = try #require(BrewPackage(name: "example-app", kind: .cask))
-        let installer = try #require(BrewPackage(name: "example-pkg", kind: .cask))
+        let formula = try #require(ManagedPackage(name: "example", kind: .formula))
+        let font = try #require(ManagedPackage(name: "vendor/tools/example", kind: .cask))
+        let app = try #require(ManagedPackage(name: "example-app", kind: .cask))
+        let installer = try #require(ManagedPackage(name: "example-pkg", kind: .cask))
         #expect(installed[formula]?.pinned == true)
         #expect(installed[font]?.canUpgrade == true)
         #expect(font.offerID == "brew:cask:example")
         #expect(installed[app]?.canUpgrade == false)
         #expect(installed[installer]?.canUpgrade == false)
-        #expect(BrewPackage(name: "--force", kind: .formula) == nil)
+        #expect(ManagedPackage(name: "--force", kind: .formula) == nil)
     }
 
     @Test(arguments: [true, false])
@@ -62,8 +62,8 @@ struct BrewPackagesTests {
             }
             return ProcessOutput(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
         }
-        let package = try #require(BrewPackage(name: "example", kind: .formula))
-        let item = UpdateItem(name: package.name, bundleID: nil, path: nil, brewPackage: package,
+        let package = try #require(ManagedPackage(name: "example", kind: .formula))
+        let item = UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
                               installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false, repository: nil,
                               status: .available, action: .install, offeredVersion: "2.0")
         let catalog = try UpdateCatalog(configURL: config, stateDirectory: state, process: runner)

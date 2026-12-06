@@ -27,7 +27,7 @@ struct UpdateRowPresentation {
     }
 
     func matches(_ search: String) -> Bool {
-        search.isEmpty || [item.name, item.bundleID, item.path, statusTitle, actionTitle]
+        search.isEmpty || [item.name, item.bundleID, item.path, item.package?.manager.title, statusTitle, actionTitle]
             .compactMap { $0 }
             .contains { $0.localizedCaseInsensitiveContains(search) }
     }
@@ -52,4 +52,9 @@ struct UpdateSectionExpansion {
             override = nil
         }
     }
+}
+
+extension ManagedPackage {
+    /// Casks are apps; everything else installs command-line tools.
+    var symbolName: String { kind == .cask ? "shippingbox" : "terminal" }
 }

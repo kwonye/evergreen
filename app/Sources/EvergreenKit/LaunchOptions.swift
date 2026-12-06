@@ -1,7 +1,7 @@
 import Foundation
 
 /// Launch arguments used for screenshots/QA. None of them can apply updates:
-///   --pane updates|brew|whitelist|history      initial sidebar item
+///   --pane all|apps|packages|whitelist|history   initial sidebar item
 ///   --appearance light|dark                force an appearance
 ///   --settings [general|behavior|schedule]  open the Settings window on a tab
 ///   --config PATH                         use a separate configuration file

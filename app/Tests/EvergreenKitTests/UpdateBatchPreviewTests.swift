@@ -55,11 +55,11 @@ import Testing
     }
 
     @Test func duplicateHomebrewNamesShowTheirKindsAndKeepApprovedIDsInOrder() throws {
-        let cask = try #require(BrewPackage(name: "shared-name", kind: .cask))
-        let formula = try #require(BrewPackage(name: "shared-name", kind: .formula))
-        let unique = try #require(BrewPackage(name: "unique-name", kind: .formula))
+        let cask = try #require(ManagedPackage(name: "shared-name", kind: .cask))
+        let formula = try #require(ManagedPackage(name: "shared-name", kind: .formula))
+        let unique = try #require(ManagedPackage(name: "unique-name", kind: .formula))
         let targets = [cask, unique, formula].map { package in
-            UpdateItem(name: package.name, bundleID: nil, path: nil, brewPackage: package,
+            UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
                        installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false,
                        repository: nil, status: .available, action: .install)
         }

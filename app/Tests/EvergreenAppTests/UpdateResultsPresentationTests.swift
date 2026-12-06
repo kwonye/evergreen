@@ -25,8 +25,8 @@ struct UpdateResultsPresentationTests {
     }
 
     @Test func searchesBrewStatusesAndVisibleActions() throws {
-        let package = try #require(BrewPackage(name: "pencil", kind: .formula))
-        var item = UpdateItem(name: package.name, bundleID: nil, path: nil, brewPackage: package,
+        let package = try #require(ManagedPackage(name: "pencil", kind: .formula))
+        var item = UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
                               installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false,
                               repository: nil, status: .newerRelease, action: .install)
         let newer = UpdateRowPresentation(item: item, hasHeaderAction: false, isInstalling: false)

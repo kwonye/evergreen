@@ -36,7 +36,7 @@ struct SetupView: View {
         self.model = model
         let settings = model.config.settings
         let firstSetup = !model.hasCompletedSetup
-        let suggested = firstSetup ? try? model.config.store.load().onboardingSettings(hasHomebrew: model.hasHomebrew) : nil
+        let suggested = firstSetup ? try? model.config.store.load().onboardingSettings(hasPackageManagers: model.hasPackageManagers) : nil
         _draft = State(initialValue: suggested ?? settings)
         _original = State(initialValue: settings)
         _startAtLogin = State(initialValue: model.loginItem.isRegistered || (firstSetup && model.loginItem.isAvailable))
@@ -101,7 +101,7 @@ struct SetupView: View {
                         if draft.automaticRuns {
                             DisclosureGroup(isExpanded: $editingSchedule) {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    ScheduleTimingFields(draft: $draft, hasHomebrew: model.hasHomebrew)
+                                    ScheduleTimingFields(draft: $draft, hasPackageManagers: model.hasPackageManagers)
                                 }
                                 .padding(.top, 8)
                             } label: {
@@ -269,11 +269,11 @@ struct UpdateBehaviorFields: View {
 
 struct ScheduleFields: View {
     @Binding var draft: EngineSettings
-    let hasHomebrew: Bool
+    let hasPackageManagers: Bool
     var body: some View {
         Section {
             Toggle("Run scheduled updates", isOn: $draft.automaticRuns)
-            ScheduleTimingFields(draft: $draft, hasHomebrew: hasHomebrew)
+            ScheduleTimingFields(draft: $draft, hasPackageManagers: hasPackageManagers)
         } header: {
             Text("Schedule")
         } footer: {
@@ -285,7 +285,7 @@ struct ScheduleFields: View {
 
 private struct ScheduleTimingFields: View {
     @Binding var draft: EngineSettings
-    let hasHomebrew: Bool
+    let hasPackageManagers: Bool
     private let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
@@ -294,7 +294,7 @@ private struct ScheduleTimingFields: View {
 
     @ViewBuilder
     var body: some View {
-        if hasHomebrew {
+        if hasPackageManagers {
             Picker("Update", selection: $draft.scheduleScope) {
                 ForEach(ScheduleScope.allCases) {
                     Text($0.title).tag($0)

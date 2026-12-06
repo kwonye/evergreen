@@ -39,9 +39,18 @@ struct AppOutcome {
         self.detail = detail
     }
 
-    init(package: BrewPackage?, before: String = "", status: ResultStatus = .planned, detail: String = "") {
-        self.init(name: package?.name ?? "Homebrew", bundleID: package?.id ?? "homebrew", before: before,
-                  backend: "homebrew", status: status, detail: detail)
+    /// A package result, or with no package a result about the whole manager, such as a listing that failed.
+    init(package: ManagedPackage?, manager: PackageManagerID? = nil, before: String = "",
+         status: ResultStatus = .planned, detail: String = "") {
+        let manager: PackageManagerID? = package?.manager ?? manager
+        let backend: String = switch manager {
+        case nil: "packages"
+        case .homebrew?: "homebrew"
+        case let other?: other.rawValue
+        }
+        let name: String = package?.name ?? manager?.title ?? "Packages"
+        self.init(name: name, bundleID: package?.id ?? backend, before: before, backend: backend,
+                  status: status, detail: detail)
     }
 
     init(name: String, bundleID: String, before: String = "", backend: String = "",

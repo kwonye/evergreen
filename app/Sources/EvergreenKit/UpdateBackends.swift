@@ -127,7 +127,7 @@ struct UpdateBackend: Sendable {
             default: throw EngineFailure("Sparkle install exited \(result.exitCode); needs attention")
             }
         case .homebrew:
-            if interactiveInstallation, let package = BrewPackage(name: identifier, kind: .cask) {
+            if interactiveInstallation, let package = ManagedPackage(name: identifier, kind: .cask) {
                 try BrewPackages(executable: executable, process: process).upgrade(package)
             } else {
                 let flags = preventVendorQuit ? ["--no-quit"] : []
@@ -265,7 +265,7 @@ struct BackendRegistry: Sendable {
                   spec["cask"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }).map({ $0 == token }) ?? true else {
                 throw EngineFailure("Exact app path is not an installed Homebrew cask")
             }
-            guard BrewPackage(name: token, kind: .cask) != nil else {
+            guard ManagedPackage(name: token, kind: .cask) != nil else {
                 throw EngineFailure("Invalid Homebrew cask token")
             }
             return UpdateBackend(kind: .homebrew, process: process, executable: brew, identifier: token)

@@ -6,13 +6,13 @@ import Observation
 @Observable
 final class UpdatesModel {
     enum Scope: Equatable {
-        case all, software, brew
+        case all, software, packages
 
         func includes(_ item: UpdateItem) -> Bool {
             switch self {
             case .all: true
-            case .software: item.brewPackage == nil
-            case .brew: item.brewPackage != nil
+            case .software: item.package == nil
+            case .packages: item.package != nil
             }
         }
     }
@@ -27,8 +27,7 @@ final class UpdatesModel {
         let id: String
         let name: String
         let path: String?
-        let isBrew: Bool
-        let isFormula: Bool
+        let package: ManagedPackage?
         let fromVersion: String
         let toVersion: String
         let updatedAt: Date
@@ -99,22 +98,22 @@ final class UpdatesModel {
         items.filter { scope.includes($0) && ($0.status == .available || $0.status == .newerRelease) && $0.action == .install }
     }
     var allBatchCandidates: [UpdateItem] {
-        batchCandidates(in: .software) + (app.hasHomebrew ? batchCandidates(in: .brew) : [])
+        batchCandidates(in: .software) + (app.hasPackageManagers ? batchCandidates(in: .packages) : [])
     }
 
     func recentUpdates(in scope: Scope) -> [RecentUpdate] {
         switch scope {
         case .all: recentUpdates
-        case .software: recentUpdates.filter { !$0.isBrew }
-        case .brew: recentUpdates.filter(\.isBrew)
+        case .software: recentUpdates.filter { $0.package == nil }
+        case .packages: recentUpdates.filter { $0.package != nil }
         }
     }
 
     func clearRecentUpdates(in scope: Scope) {
         switch scope {
         case .all: recentUpdates.removeAll()
-        case .software: recentUpdates.removeAll { !$0.isBrew }
-        case .brew: recentUpdates.removeAll { $0.isBrew }
+        case .software: recentUpdates.removeAll { $0.package == nil }
+        case .packages: recentUpdates.removeAll { $0.package != nil }
         }
     }
 
@@ -159,7 +158,7 @@ final class UpdatesModel {
 
     private func reloadInventory(preserving previous: UpdateCheckCache? = nil) async {
         guard let client = app.client else { return }
-        app.refreshHomebrewAvailability()
+        await app.refreshPackageManagerAvailability()
         if let loading {
             await loading.value
             return
@@ -294,7 +293,7 @@ final class UpdatesModel {
     func performInstall(_ targets: [UpdateItem], asBatch: Bool,
                         using installer: (UpdateItem) async throws -> UpdateItem) async {
         guard let first = targets.first else { return }
-        installingScope = Scope.brew.includes(first) ? .brew : .software
+        installingScope = Scope.packages.includes(first) ? .packages : .software
         installingID = first.id
         installProgress = InstallProgress(phase: .preparing)
         isStoppingBatch = false
@@ -324,7 +323,7 @@ final class UpdatesModel {
                 break
             }
 
-            installingScope = Scope.brew.includes(item) ? .brew : .software
+            installingScope = Scope.packages.includes(item) ? .packages : .software
             installingID = item.id
             installProgress = InstallProgress(phase: .preparing)
             rowFailures.removeValue(forKey: item.id)
@@ -378,8 +377,7 @@ final class UpdatesModel {
             id: after.id,
             name: after.name,
             path: after.path,
-            isBrew: after.brewPackage != nil,
-            isFormula: after.brewPackage?.kind == .formula,
+            package: after.package,
             fromVersion: before.installedVersion,
             toVersion: after.installedVersion,
             updatedAt: Date()

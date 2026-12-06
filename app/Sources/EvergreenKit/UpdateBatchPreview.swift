@@ -26,10 +26,10 @@ public struct UpdateBatchPreview: Identifiable, Sendable {
             let location = target.path.flatMap { path in
                 Self.distinguishingLocation(for: path, among: peers.compactMap(\.path))
             }
-            let packageKindLabel = target.brewPackage.flatMap { package -> String? in
-                let otherKind: BrewPackage.Kind = package.kind == .formula ? .cask : .formula
-                guard peers.contains(where: { $0.brewPackage?.kind == otherKind }) else { return nil }
-                return package.kind == .formula ? "Formula" : "Cask"
+            // Same-named packages from different managers, or a formula and a cask, show where each comes from.
+            let packageKindLabel = target.package.flatMap { package -> String? in
+                guard peers.contains(where: { $0.package != nil && $0.package != package }) else { return nil }
+                return package.kindTitle
             }
             return Row(id: target.id, name: target.name, location: location, packageKindLabel: packageKindLabel,
                        isOutsideSearch: visibleIDs?.contains(target.id) == false)
