@@ -8,27 +8,53 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(model.sidebarSections, selection: $model.selection) { section in
-                Label(section.title, systemImage: section.symbol)
-                    .badge(badge(for: section))
-                    .help("\(section.title) (⌘\(String(section.shortcut)))")
+            List(selection: $model.selection) {
+                Section {
+                    ForEach(model.sidebarSections) { section in
+                        Label(section.title, systemImage: section.symbol)
+                            .badge(badge(for: section))
+                            .help("\(section.title) (⌘\(String(section.shortcut)))")
+                            .tag(section)
+                    }
+                }
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
-            .safeAreaInset(edge: .bottom) { EngineStatusFooter(model: model) }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 190, ideal: 214, max: 260)
+            .safeAreaInset(edge: .top, spacing: 0) { SidebarBrandHeader() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                EngineStatusFooter(model: model, openSettings: { openSettings() })
+            }
         } detail: {
             detail
-                .frame(minWidth: 600, minHeight: 420)
+                .frame(minWidth: 640, minHeight: 460)
+                .background(EvergreenTheme.canvasBackground)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if let missed = model.scheduler.missed, relevant(missed) {
-                        HStack {
-                            Label("Scheduled update missed", systemImage: "clock.badge.exclamationmark")
+                        HStack(spacing: 12) {
+                            Image(systemName: "clock.badge.exclamationmark")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Scheduled update missed")
+                                    .font(.callout.weight(.medium))
+                                Text("Ready to run pending updates now.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Button("Run Updates Now") { Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) } }
-                                .disabled(!model.updates.canCheck)
+                            Button("Run Updates Now") {
+                                Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(!model.updates.canCheck)
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.bar)
+                        .padding(.vertical, 10)
+                        .background(.orange.opacity(0.10))
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(.orange.opacity(0.22)).frame(height: 0.5)
+                        }
                     }
                 }
         }
@@ -91,34 +117,88 @@ struct ContentView: View {
     }
 }
 
+private struct SidebarBrandHeader: View {
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "tree.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(EvergreenTheme.heroGradient, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityHidden(true)
+            Text("Evergreen")
+                .font(.system(.headline, design: .serif))
+                .lineLimit(1)
+            if AppInfo.isDevelopmentBuild {
+                Text("DEV")
+                    .font(.system(size: 9, weight: .bold))
+                    .tracking(0.6)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .foregroundStyle(EvergreenTheme.accent)
+                    .background(EvergreenTheme.accent.opacity(0.14), in: Capsule())
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+}
+
 private struct EngineStatusFooter: View {
     let model: AppModel
+    let openSettings: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        let bar = HStack(spacing: 8) {
             Circle()
                 .fill(color)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(text)
-                .font(.caption)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Spacer()
+            Spacer(minLength: 4)
+            Button(action: openSettings) {
+                Image(systemName: "gearshape")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverRowHighlight(cornerRadius: 6)
+            .help("Settings (⌘,)")
+            .accessibilityLabel("Settings")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
+
+        Group {
+            if #available(macOS 26.0, *) {
+                bar
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+            } else {
+                VStack(spacing: 0) {
+                    Divider().opacity(0.6)
+                    bar
+                }
+            }
+        }
         .help(text)
-        .accessibilityElement(children: .combine)
     }
 
     private var color: Color {
         switch model.engineState {
         case .ready:
-            if model.scheduler.isBusy || model.updates.isBusy { .blue }
+            if model.scheduler.isBusy || model.updates.isBusy { EvergreenTheme.accent }
             else if model.scheduler.error != nil { .orange }
-            else { .green }
+            else { EvergreenTheme.accent }
         case .loading: .yellow
         }
     }
@@ -128,10 +208,9 @@ private struct EngineStatusFooter: View {
         case .ready:
             if model.updates.installingID != nil { return "Installing update…" }
             if model.updates.isChecking { return "Checking for updates…" }
-            if !model.scheduler.isBusy, model.scheduler.error != nil { return "Scheduled run needs attention" }
-            return model.scheduler.isBusy ? "Scheduled updates…" : "Engine ready"
+            if !model.scheduler.isBusy, model.scheduler.error != nil { return "Schedule needs attention" }
+            return model.scheduler.isBusy ? "Scheduled updates…" : "Ready"
         case .loading: return "Starting engine…"
         }
     }
-
 }

@@ -14,12 +14,17 @@ struct HistoryView: View {
         Group {
             if let selection {
                 VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        self.selection = nil
-                    } label: {
-                        Label("All Runs", systemImage: "chevron.backward")
+                    HStack(spacing: 10) {
+                        Button {
+                            self.selection = nil
+                        } label: {
+                            Label("All Runs", systemImage: "chevron.backward")
+                                .font(.callout.weight(.medium))
+                        }
+                        .floatingGlassButton(size: .small)
+                        Spacer()
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                     Divider()
                     detail(for: selection)
@@ -73,50 +78,61 @@ struct HistoryView: View {
             let visible = filter == .all ? journal
                 : HistoryJournal(latest: history.latest, runs: history.runs, filter: filter)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if !journal.isEmpty {
-                        Picker("Show runs", selection: $filter) {
-                            Text("All Runs").tag(HistoryJournal.Filter.all)
-                            Text("Needs Review").tag(HistoryJournal.Filter.needsReview)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 260)
-                    }
+                LazyVStack(alignment: .leading, spacing: 20) {
                     if let latest = visible.latest {
-                        Button { selection = .latest } label: {
-                            FeaturedRun(report: latest)
+                        FeaturedRun(report: latest, filter: $filter, hasRuns: !journal.isEmpty) {
+                            selection = .latest
                         }
-                        .buttonStyle(JournalButtonStyle())
-                    } else if let error {
-                        ErrorStateView(title: "Couldn’t Load the Latest Report", message: error) {
-                            Task { await history.refresh() }
+                    } else {
+                        if !journal.isEmpty {
+                            Picker("Show runs", selection: $filter) {
+                                Text("All Runs").tag(HistoryJournal.Filter.all)
+                                Text("Needs Review").tag(HistoryJournal.Filter.needsReview)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 260)
+                        }
+                        if let error {
+                            ErrorStateView(title: "Couldn’t Load the Latest Report", message: error) {
+                                Task { await history.refresh() }
+                            }
                         }
                     }
+
                     if filter == .needsReview && visible.isEmpty && error == nil {
-                        ContentUnavailableView("Nothing Needs Review", systemImage: "checkmark.circle",
-                                               description: Text("None of your recent runs needs your attention."))
+                        EvergreenCard {
+                            ContentUnavailableView("Nothing Needs Review", systemImage: "checkmark.circle",
+                                                   description: Text("None of your recent runs needs your attention."))
+                                .padding(.vertical, 40)
+                                .frame(maxWidth: .infinity)
+                        }
                     }
 
                     ForEach(archiveMonths(visible.earlier), id: \.month) { section in
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 12) {
-                                Text(section.month?.formatted(.dateTime.month(.wide).year()) ?? "Undated runs")
-                                    .font(.system(.title3, design: .serif))
-                                Rectangle().fill(.quaternary).frame(height: 1)
-                            }
-                            .padding(.bottom, 7)
-                            ForEach(section.runs) { run in
-                                Button { selection = .stored(run.url) } label: {
-                                    ArchiveRow(run: run)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(section.month?.formatted(.dateTime.month(.wide).year()) ?? "Undated runs")
+                                .font(.system(.title3, design: .serif))
+                                .padding(.horizontal, 4)
+                            EvergreenCard {
+                                ForEach(Array(section.runs.enumerated()), id: \.element.id) { index, run in
+                                    if index > 0 {
+                                        Rectangle()
+                                            .fill(EvergreenTheme.rowDivider)
+                                            .frame(height: 0.5)
+                                            .padding(.leading, 68)
+                                    }
+                                    Button { selection = .stored(run.url) } label: {
+                                        ArchiveRow(run: run)
+                                    }
+                                    .buttonStyle(JournalButtonStyle())
                                 }
-                                .buttonStyle(JournalButtonStyle())
                             }
                         }
                     }
                 }
-                .padding(28)
-                .frame(maxWidth: 880)
+                .padding(24)
+                .frame(maxWidth: EvergreenTheme.maxContentWidth)
                 .frame(maxWidth: .infinity)
             }
         }
@@ -161,48 +177,128 @@ struct HistoryView: View {
     }
 }
 
+private enum RunHeadline {
+    static func title(for report: RunReport) -> String {
+        let visible = report.results.filter { !$0.isProtected }
+        if visible.count == 1, let only = visible.first {
+            return only.historyDisplayName
+        }
+        let updated = visible.filter { $0.status == .updated || $0.status == .updatedAndRelaunched }
+        if updated.count == 1, let only = updated.first, visible.count <= 3 {
+            return only.historyDisplayName
+        }
+        if !updated.isEmpty && updated.count <= 2 {
+            return updated.map(\.historyDisplayName).joined(separator: ", ")
+        }
+        if !updated.isEmpty {
+            return "\(updated.prefix(2).map(\.historyDisplayName).joined(separator: ", ")) +\(updated.count - 2)"
+        }
+        return report.apply ? "Applied run" : "Preview"
+    }
+
+    static func detail(for report: RunReport) -> String? {
+        let visible = report.results.filter { !$0.isProtected }
+        if visible.count == 1, let only = visible.first {
+            if !only.versionChange.isEmpty {
+                return "\(only.status.title) · \(only.versionChange)"
+            }
+            return only.status.title
+        }
+        return nil
+    }
+}
+
 private struct FeaturedRun: View {
     let report: RunReport
+    @Binding var filter: HistoryJournal.Filter
+    let hasRuns: Bool
+    let openLatest: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Latest run")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.78))
-            Text(report.startedDate?.formatted(.dateTime.weekday(.wide).month(.wide).day()) ?? "Unknown date")
-                .font(.system(size: 34, weight: .regular, design: .serif))
-                .padding(.top, 6)
-            if let date = report.startedDate {
-                Text("\(date.formatted(.dateTime.year()))  ·  \(date.formatted(date: .omitted, time: .shortened))")
-                    .foregroundStyle(.white.opacity(0.8))
-                    .font(.subheadline)
+        VStack(alignment: .leading, spacing: 14) {
+            Button(action: openLatest) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("LATEST RUN")
+                                .font(.caption2.weight(.semibold))
+                                .tracking(1.0)
+                                .foregroundStyle(.white.opacity(0.68))
+                            Text(report.startedDate?.formatted(.dateTime.weekday(.wide).month(.wide).day()) ?? "Unknown date")
+                                .font(.system(size: 30, weight: .regular, design: .serif))
+                            if let date = report.startedDate {
+                                Text("\(date.formatted(.dateTime.year()))  ·  \(date.formatted(date: .omitted, time: .shortened))")
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .font(.subheadline)
+                            }
+                        }
+                        Spacer(minLength: 12)
+                        Group {
+                            let icon = Image(systemName: "arrow.up.forward")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .frame(width: 30, height: 30)
+                                .background(.white.opacity(0.14), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.75))
+                            if #available(macOS 26.0, *) {
+                                icon.glassEffect(.clear.interactive(), in: .circle)
+                            } else {
+                                icon
+                            }
+                        }
+                        .accessibilityHidden(true)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text(RunHeadline.title(for: report))
+                            .fontWeight(.semibold)
+                        Text("·")
+                            .foregroundStyle(.white.opacity(0.5))
+                        if let extra = RunHeadline.detail(for: report) {
+                            Text(extra)
+                                .foregroundStyle(.white.opacity(0.86))
+                                .monospacedDigit()
+                        } else {
+                            RunCounts(report: report)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .font(.callout)
+                    .padding(.top, 14)
+                }
+                .contentShape(Rectangle())
             }
-            HStack(spacing: 9) {
-                Text(report.apply ? "Applied run" : "Preview")
-                Text("·")
-                RunCounts(report: report)
-                Spacer()
-                Image(systemName: "arrow.up.forward")
-                    .font(.body.weight(.medium))
-                    .accessibilityHidden(true)
+            .buttonStyle(JournalButtonStyle())
+
+            if hasRuns {
+                EvergreenGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        HeroFilterChip(title: "All Runs", count: nil, isSelected: filter == .all) {
+                            filter = .all
+                        }
+                        HeroFilterChip(title: "Needs Review", count: nil, isSelected: filter == .needsReview) {
+                            filter = .needsReview
+                        }
+                    }
+                }
             }
-            .font(.callout.weight(.medium))
-            .padding(.top, 22)
         }
         .foregroundStyle(.white)
-        .padding(24)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
         .background {
             ZStack(alignment: .trailing) {
-                LinearGradient(colors: [Color(red: 0.07, green: 0.20, blue: 0.17),
-                                        Color(red: 0.15, green: 0.31, blue: 0.25)],
-                               startPoint: .leading, endPoint: .trailing)
+                EvergreenTheme.heroGradient
                 GrowthRings()
-                    .frame(maxWidth: 220)
-                    .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .center))
+                    .frame(maxWidth: 250)
+                    .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .trailing))
             }
+            .clipShape(RoundedRectangle(cornerRadius: EvergreenTheme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: EvergreenTheme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(EvergreenTheme.heroSpecularRim, lineWidth: 1)
+            )
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -222,7 +318,7 @@ struct GrowthRings: View {
                     if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
                 }
                 path.closeSubpath()
-                context.stroke(path, with: .color(.white.opacity(0.19)), lineWidth: ring.isMultiple(of: 4) ? 1.2 : 0.7)
+                context.stroke(path, with: .color(.white.opacity(0.18)), lineWidth: ring.isMultiple(of: 4) ? 1.2 : 0.7)
             }
         }
         .accessibilityHidden(true)
@@ -234,7 +330,12 @@ private struct RunCounts: View {
     let report: RunReport
 
     var body: some View {
-        Text("\(report.results.count) \(report.results.count == 1 ? "app" : "apps")")
+        let updated = report.results.count { $0.status == .updated || $0.status == .updatedAndRelaunched }
+        if updated > 0 {
+            Text("\(updated) updated")
+        } else {
+            Text("\(report.results.count) \(report.results.count == 1 ? "app" : "apps")")
+        }
         if report.attentionCount > 0 {
             Label("\(report.attentionCount) to review", systemImage: "exclamationmark.circle")
         }
@@ -245,40 +346,88 @@ private struct ArchiveRow: View {
     let run: StoredRun
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             if let date = run.date {
                 VStack(spacing: 0) {
                     Text(date.formatted(.dateTime.day()))
-                        .font(.system(size: 25, design: .serif))
-                    Text(date.formatted(.dateTime.weekday(.abbreviated)))
-                        .font(.caption2)
+                        .font(.system(size: 22, design: .serif))
+                    Text(date.formatted(.dateTime.weekday(.abbreviated)).uppercased())
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .frame(minWidth: 42)
+                .frame(width: 40)
                 .accessibilityLabel(date.formatted(date: .complete, time: .omitted))
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(run.report.map { $0.apply ? "Applied run" : "Preview" } ?? "Unreadable report")
-                    .font(.headline)
-                Text(run.date?.formatted(date: .omitted, time: .shortened) ?? run.url.lastPathComponent)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+
+            if let report = run.report,
+               let single = singleResult(in: report),
+               !single.bundleID.isEmpty {
+                BundleIconView(bundleID: single.bundleID, fallbackPath: single.path.isEmpty ? nil : single.path, size: 28)
             }
-            Spacer(minLength: 4)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(run.report.map(RunHeadline.title(for:)) ?? "Unreadable report")
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(run.date?.formatted(date: .omitted, time: .shortened) ?? run.url.lastPathComponent)
+                    if let report = run.report, let detail = RunHeadline.detail(for: report) {
+                        Text("·")
+                        Text(detail)
+                            .monospacedDigit()
+                    } else if let report = run.report {
+                        Text("·")
+                        Text(report.apply ? "Applied run" : "Preview")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
             if let report = run.report {
-                HStack(spacing: 12) { RunCounts(report: report) }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    if report.attentionCount > 0 {
+                        Label("\(report.attentionCount) to review", systemImage: "exclamationmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.orange.opacity(0.11), in: Capsule())
+                    } else if let single = singleResult(in: report),
+                              single.status == .updated || single.status == .updatedAndRelaunched {
+                        Label("Updated", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(EvergreenTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(EvergreenTheme.accent.opacity(0.12), in: Capsule())
+                    } else {
+                        Text("\(report.results.count) \(report.results.count == 1 ? "app" : "apps")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
             }
+
             Image(systemName: "chevron.forward")
                 .font(.caption2.bold())
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
         .contentShape(Rectangle())
+        .hoverRowHighlight()
         .accessibilityElement(children: .combine)
+    }
+
+    private func singleResult(in report: RunReport) -> RunResult? {
+        let visible = report.results.filter { !$0.isProtected }
+        return visible.count == 1 ? visible.first : nil
     }
 }
 
@@ -287,8 +436,7 @@ private struct JournalButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(.primary.opacity(configuration.isPressed ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 10))
-            .opacity(configuration.isPressed ? 0.82 : 1)
+            .opacity(configuration.isPressed ? 0.84 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
@@ -307,14 +455,14 @@ private struct ReportDetail: View {
                                    description: Text("The engine reported status “\(status)”."))
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(report.startedDate.map { $0.formatted(date: .complete, time: .shortened) } ?? "Unknown date")
                         .font(.system(.title2, design: .serif))
                     Text([report.apply ? "Applied run" : "Preview", report.timezone]
                         .compactMap { $0 }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    HStack(alignment: .top) {
+                    HStack(alignment: .center) {
                         ResultsSummary(report: report)
                         Spacer(minLength: 12)
                         if report.results.contains(where: \.isProtected) {
@@ -323,9 +471,11 @@ private struct ReportDetail: View {
                                 .fixedSize()
                         }
                     }
+                    .padding(.top, 2)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                Divider()
                 switch ReportResultsPresentation(report: report, showProtected: showProtected) {
                 case .noAppResults:
                     ContentUnavailableView("No App Results", systemImage: "tray",

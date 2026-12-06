@@ -8,6 +8,14 @@ struct MenuBarPanel: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
 
+    private var pendingAppUpdates: Int {
+        model.updates.updateCount(in: .software)
+    }
+
+    private var pendingBrewUpdates: Int {
+        model.hasHomebrew ? model.updates.updateCount(in: .brew) : 0
+    }
+
     var body: some View {
         let runStatus = MenuBarRunStatus(isInstalling: model.updates.installingID != nil,
                                          isChecking: model.updates.isChecking,
@@ -15,21 +23,58 @@ struct MenuBarPanel: View {
                                          missedUpdateCount: model.scheduler.missed?.updateCount,
                                          latestReport: model.history.latest, isReady: model.isEngineReady)
         let reviewMessage = runStatus.reviewMessage
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Label(AppInfo.displayName, systemImage: "tree.fill")
-                    .font(.headline)
+        let totalPending = pendingAppUpdates + pendingBrewUpdates
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Pine header
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Image(systemName: "tree.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text(AppInfo.displayName)
+                        .font(.system(.headline, design: .serif))
+                    Spacer()
+                    if totalPending > 0 {
+                        Text("\(totalPending) ready")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .foregroundStyle(Color(red: 0.05, green: 0.18, blue: 0.13))
+                            .background(.white.opacity(0.92), in: Capsule())
+                    }
+                }
                 Text(runStatus.message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.80))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 4) {
-                action("Open \(AppInfo.displayName)", icon: "macwindow") { showWindow() }
-                    .accessibilityIdentifier("menuBar.open")
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background {
+                ZStack(alignment: .trailing) {
+                    EvergreenTheme.heroGradient
+                    GrowthRings()
+                        .frame(width: 110)
+                        .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .trailing))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: pendingAppUpdates > 0 ? pendingAppUpdates : nil) {
+                    showWindow(.updates)
+                }
+                .accessibilityIdentifier("menuBar.open")
+
+                if model.hasHomebrew && pendingBrewUpdates > 0 {
+                    menuRow("Brew Updates", icon: "shippingbox", badge: pendingBrewUpdates) {
+                        showWindow(.brew)
+                    }
+                }
+
                 if let missed = model.scheduler.missed {
-                    action("Run Updates Now", icon: "arrow.triangle.2.circlepath") {
+                    menuRow("Run Updates Now", icon: "arrow.triangle.2.circlepath", accent: true) {
                         showWindow(missed.scope == .brew ? .brew : .updates)
                         Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) }
                     }
@@ -39,7 +84,8 @@ struct MenuBarPanel: View {
                         unavailableReason("Available when Evergreen is ready and no updates are running.")
                     }
                 }
-                action("Check for Other App Updates", icon: "arrow.down.app") {
+
+                menuRow("Check for Other App Updates", icon: "arrow.down.app") {
                     showWindow(.updates)
                     Task {
                         await model.startIfNeeded()
@@ -47,7 +93,8 @@ struct MenuBarPanel: View {
                     }
                 }
                 .accessibilityIdentifier("menuBar.checkForUpdates")
-                action(AppUpdater.checkTitle, icon: "arrow.clockwise") {
+
+                menuRow(AppUpdater.checkTitle, icon: "arrow.clockwise") {
                     dismiss()
                     NSApp.activate()
                     model.checkForEvergreenUpdates()
@@ -57,32 +104,40 @@ struct MenuBarPanel: View {
                 if let message = model.evergreenUpdateAvailabilityMessage {
                     unavailableReason(message)
                 }
-                action(reviewMessage == nil ? "History" : "Review in History",
-                       icon: reviewMessage == nil ? "clock.arrow.circlepath" : "exclamationmark.circle") {
+
+                menuRow(reviewMessage == nil ? "History" : "Review in History",
+                        icon: reviewMessage == nil ? "clock.arrow.circlepath" : "exclamationmark.circle",
+                        accent: reviewMessage != nil) {
                     model.history.requestedReview = runStatus.reviewReport
                     showWindow(.history)
                 }
                 .accessibilityValue(reviewMessage.map { "Last update run: \($0)" } ?? "")
                 .accessibilityIdentifier("menuBar.history")
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 4) {
-                action("Settings…", icon: "gearshape") {
+            .padding(6)
+
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 2) {
+                menuRow("Settings…", icon: "gearshape", shortcut: "⌘,") {
                     dismiss()
                     openSettings()
                     NSApp.activate()
                 }
                 .accessibilityIdentifier("menuBar.settings")
-                action("Quit \(AppInfo.displayName)", icon: "power") { NSApp.terminate(nil) }
-                    .disabled(model.isApplying)
-                    .accessibilityIdentifier("menuBar.quit")
+
+                menuRow("Quit \(AppInfo.displayName)", icon: "power", shortcut: "⌘Q") {
+                    NSApp.terminate(nil)
+                }
+                .disabled(model.isApplying)
+                .accessibilityIdentifier("menuBar.quit")
                 if model.isApplying {
                     unavailableReason("You can quit after the current update finishes.")
                 }
             }
+            .padding(6)
         }
-        .padding(14)
-        .frame(width: 260)
+        .frame(width: 280)
         .task {
             let wasReady = model.isEngineReady
             await model.startIfNeeded()
@@ -92,19 +147,16 @@ struct MenuBarPanel: View {
 
     private func unavailableReason(_ reason: String) -> some View {
         Text(reason)
-            .font(.caption)
+            .font(.caption2)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
     }
 
-    private func action(_ title: String, icon: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Label(title, systemImage: icon)
-                .labelStyle(.titleAndIcon)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 3)
-        }
-        .buttonStyle(.bordered)
+    private func menuRow(_ title: String, icon: String, badge: Int? = nil, shortcut: String? = nil,
+                         accent: Bool = false, perform: @escaping () -> Void) -> some View {
+        MenuBarActionRow(title: title, icon: icon, badge: badge, shortcut: shortcut, accent: accent, action: perform)
     }
 
     private func showWindow(_ section: SidebarSection? = nil) {
@@ -112,5 +164,55 @@ struct MenuBarPanel: View {
         dismiss()
         openWindow(id: "main")
         NSApp.activate()
+    }
+}
+
+private struct MenuBarActionRow: View {
+    let title: String
+    let icon: String
+    let badge: Int?
+    let shortcut: String?
+    let accent: Bool
+    let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.callout)
+                    .foregroundStyle(accent ? EvergreenTheme.accent : .secondary)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.callout)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if let badge {
+                    Text("\(badge)")
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(EvergreenTheme.accent)
+                        .background(EvergreenTheme.accent.opacity(0.14), in: Capsule())
+                } else if let shortcut {
+                    Text(shortcut)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered && isEnabled ? EvergreenTheme.rowHover : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : 0.45)
+        .onHover { isHovered = $0 }
     }
 }

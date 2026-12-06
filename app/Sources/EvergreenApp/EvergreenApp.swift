@@ -44,13 +44,14 @@ struct EvergreenApp: App {
         @Bindable var model = model
         Window(AppInfo.displayName, id: "main") {
             ContentView(model: model)
+                .tint(EvergreenTheme.accent)
                 .onAppear {
                     appDelegate.model = model
                     appDelegate.applyAppearance(model.launchOptions.appearance)
                     if model.hideDockIcon { model.applyDockPreference() }
                 }
         }
-        .defaultSize(width: 1100, height: 700)
+        .defaultSize(width: 1120, height: 740)
         .windowResizability(.contentMinSize)
         .commands {
             EvergreenCommands(model: model)
@@ -58,6 +59,7 @@ struct EvergreenApp: App {
 
         MenuBarExtra(isInserted: $model.showMenuBar) {
             MenuBarPanel(model: model)
+                .tint(EvergreenTheme.accent)
                 .onAppear {
                     appDelegate.model = model
                     appDelegate.applyAppearance(model.launchOptions.appearance)
@@ -72,6 +74,7 @@ struct EvergreenApp: App {
 
         Settings {
             SettingsView(model: model)
+                .tint(EvergreenTheme.accent)
         }
         .windowResizability(.contentSize)
     }

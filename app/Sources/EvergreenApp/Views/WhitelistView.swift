@@ -21,17 +21,18 @@ struct WhitelistView: View {
     var body: some View {
         content
             .navigationTitle("Whitelist")
-            .navigationSubtitle(config.entries.isEmpty ? "" : "\(config.entries.count) \(config.entries.count == 1 ? "entry" : "entries")")
             .toolbar {
                 ToolbarItemGroup {
                     addMenu
-                    Button {
-                        removeSelected()
-                    } label: {
-                        Label("Remove", systemImage: "minus")
+                    if !selection.isEmpty {
+                        Button {
+                            removeSelected()
+                        } label: {
+                            Label("Remove", systemImage: "minus")
+                        }
+                        .help("Remove the selected entries (⌫)")
+                        .disabled(!config.canEdit)
                     }
-                    .help("Remove the selected entries (⌫)")
-                    .disabled(selection.isEmpty || !config.canEdit)
                 }
             }
             .sheet(item: $sheet) { sheet in
@@ -65,44 +66,114 @@ struct WhitelistView: View {
             } actions: {
                 Button("Reload") { config.reload() }
             }
-        } else if config.entries.isEmpty {
-            ContentUnavailableView {
-                Label("No Whitelisted Apps", systemImage: "checkmark.shield")
-            } description: {
-                Text("Add an app you want Evergreen to leave alone. Evergreen won’t quit, update or relaunch whitelisted apps.")
-            } actions: {
-                HStack {
-                    Button("Add Running App…") { sheet = .runningApp }
-                        .disabled(inventory.candidatesForWhitelist.isEmpty)
-                    Button("Add Installed App…", action: chooseInstalledApp)
-                    Button("Add Pattern…") { sheet = .manual }
-                }
-                .fixedSize()
-            }
         } else {
-            List(selection: $selection) {
-                Section {
-                    ForEach(config.entries) { entry in
-                        WhitelistRow(entry: entry, matches: inventory.matches(for: entry.pattern))
-                            .tag(entry.pattern)
-                            .contextMenu {
-                                Button("Remove from Whitelist") { config.remove([entry.pattern], undoManager: undoManager) }
-                                Button("Copy") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(entry.pattern, forType: .string)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    EvergreenHeroBanner(
+                        eyebrow: "Protection",
+                        title: config.entries.isEmpty
+                            ? "Whitelist"
+                            : "\(config.entries.count) protected \(config.entries.count == 1 ? "rule" : "rules")",
+                        subtitle: "Apps and patterns listed here are never checked, quit, updated, or relaunched."
+                    ) {
+                        HStack(spacing: 10) {
+                            Button {
+                                sheet = .manual
+                            } label: {
+                                Label("Add Pattern…", systemImage: "asterisk")
+                            }
+                            .buttonStyle(HeroButtonStyle(prominent: false))
+                            .disabled(!config.canEdit)
+
+                            Button(action: chooseInstalledApp) {
+                                Label("Add App…", systemImage: "plus")
+                            }
+                            .buttonStyle(HeroButtonStyle(prominent: true))
+                            .disabled(!config.canEdit)
+                        }
+                    }
+
+                    if config.entries.isEmpty {
+                        EvergreenCard {
+                            VStack(spacing: 18) {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .font(.system(size: 34))
+                                    .foregroundStyle(EvergreenTheme.accent.opacity(0.85))
+                                    .accessibilityHidden(true)
+                                VStack(spacing: 5) {
+                                    Text("No Whitelisted Apps")
+                                        .font(.headline)
+                                    Text("Choose apps you want Evergreen to leave untouched during manual and scheduled runs.")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .frame(maxWidth: 420)
+                                }
+                                HStack(spacing: 10) {
+                                    Button {
+                                        sheet = .runningApp
+                                    } label: {
+                                        Label("Running App…", systemImage: "macwindow")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(inventory.candidatesForWhitelist.isEmpty || !config.canEdit)
+
+                                    Button(action: chooseInstalledApp) {
+                                        Label("Installed App…", systemImage: "folder")
+                                    }
+                                    .buttonStyle(RowPrimaryButtonStyle())
+                                    .disabled(!config.canEdit)
+
+                                    Button {
+                                        sheet = .manual
+                                    } label: {
+                                        Label("Bundle ID or Pattern…", systemImage: "asterisk")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(!config.canEdit)
                                 }
                             }
+                            .padding(.vertical, 44)
+                            .padding(.horizontal, 24)
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        EvergreenCard {
+                            ForEach(Array(config.entries.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(EvergreenTheme.rowDivider)
+                                        .frame(height: 0.5)
+                                        .padding(.leading, 62)
+                                }
+                                WhitelistRow(
+                                    entry: entry,
+                                    matches: inventory.matches(for: entry.pattern),
+                                    canEdit: config.canEdit,
+                                    remove: { config.remove([entry.pattern], undoManager: undoManager) }
+                                )
+                                .contextMenu {
+                                    Button("Remove from Whitelist") {
+                                        config.remove([entry.pattern], undoManager: undoManager)
+                                    }
+                                    .disabled(!config.canEdit)
+                                    Button("Copy") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(entry.pattern, forType: .string)
+                                    }
+                                }
+                            }
+                        }
+                        Text("Tip: Right-click any app in the Apps pane to add or remove it from your whitelist.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
                     }
-                } footer: {
-                    Text("Evergreen leaves all apps on this list alone.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
                 }
+                .padding(24)
+                .frame(maxWidth: EvergreenTheme.maxContentWidth)
+                .frame(maxWidth: .infinity)
             }
-            .listStyle(.inset(alternatesRowBackgrounds: true))
-            .onDeleteCommand(perform: removeSelected)
         }
     }
 
@@ -155,6 +226,9 @@ struct WhitelistView: View {
 private struct WhitelistRow: View {
     let entry: WhitelistEntry
     let matches: [InventoryApp]
+    let canEdit: Bool
+    let remove: () -> Void
+    @State private var isHovered = false
 
     private var isPattern: Bool { Whitelist.isGlob(entry.pattern) }
     private var installed: ResolvedApp? { IconStore.shared.app(forBundleID: entry.pattern) }
@@ -165,19 +239,32 @@ private struct WhitelistRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 14) {
             if isPattern {
-                Image(systemName: "asterisk.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.teal)
-                    .frame(width: 28, height: 28)
+                Image(systemName: "asterisk")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(EvergreenTheme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(EvergreenTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityHidden(true)
             } else {
-                AppIconView(path: matches.first?.path ?? installed?.url.path, size: 28)
+                ZStack(alignment: .bottomTrailing) {
+                    AppIconView(path: matches.first?.path ?? installed?.url.path, size: 34)
+                    if !matches.isEmpty {
+                        Circle()
+                            .fill(EvergreenTheme.accent)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(EvergreenTheme.canvasBackground, lineWidth: 1.5))
+                            .help("Running")
+                    }
+                }
+                .frame(width: 34, height: 34)
             }
             VStack(alignment: .leading, spacing: 2) {
                 if let displayName {
-                    Text(displayName).lineLimit(1)
+                    Text(displayName)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
                     Text(entry.pattern)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -195,21 +282,38 @@ private struct WhitelistRow: View {
                 }
             }
             .help(entry.pattern)
+
             Spacer(minLength: 8)
+
             if entry.source == .exclude {
                 TagBadge(title: "Legacy “exclude”", symbol: "clock", tint: .secondary)
                     .help("Listed under the legacy “exclude” key. Still honoured; removing it edits that key.")
             }
             if isPattern {
-                TagBadge(title: "Pattern", symbol: "asterisk", tint: .teal)
-            } else if !matches.isEmpty {
-                TagBadge(title: "Running", symbol: "circle.fill", tint: .green)
-            } else if installed == nil {
+                TagBadge(title: "Pattern", symbol: "asterisk", tint: EvergreenTheme.accent)
+            } else if installed == nil && matches.isEmpty {
                 TagBadge(title: "Not Found", symbol: "questionmark.app", tint: .secondary)
                     .help("No app with this bundle ID is running or registered with Launch Services.")
             }
+
+            if canEdit {
+                Button(action: remove) {
+                    Image(systemName: "trash")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0.45)
+                .help("Remove from Whitelist")
+                .accessibilityLabel("Remove \(displayName ?? entry.pattern) from Whitelist")
+            }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .background(isHovered ? EvergreenTheme.rowHover : .clear)
+        .onHover { isHovered = $0 }
         .accessibilityElement(children: .combine)
     }
 
