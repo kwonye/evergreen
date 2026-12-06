@@ -161,9 +161,27 @@ struct UpdateWorkflowTests {
     }
 
     @Test func sidebarShortcutsFollowVisualOrder() {
-        #expect(SidebarSection.updates.shortcut == "1")
-        #expect(SidebarSection.brew.shortcut == "2")
-        #expect(SidebarSection.whitelist.shortcut == "3")
-        #expect(SidebarSection.history.shortcut == "4")
+        #expect(SidebarSection.all.shortcut == "1")
+        #expect(SidebarSection.updates.shortcut == "2")
+        #expect(SidebarSection.brew.shortcut == "3")
+        #expect(SidebarSection.whitelist.shortcut == "4")
+        #expect(SidebarSection.history.shortcut == "5")
+    }
+
+    @Test func allScopeIncludesBothAppsAndBrew() async {
+        let app = appModel()
+        let updates = app.updates
+        let appTarget = appItem("Sketchpad", version: "1.2", offered: "1.3")
+        let brewTarget = brewItem("ripgrep", version: "14.0", offered: "14.1")
+
+        #expect(UpdatesModel.Scope.all.includes(appTarget))
+        #expect(UpdatesModel.Scope.all.includes(brewTarget))
+
+        await updates.performInstall([appTarget, brewTarget], asBatch: true) { item in
+            updatedCopy(item)
+        }
+        #expect(updates.recentUpdates(in: .all).count == 2)
+        updates.clearRecentUpdates(in: .all)
+        #expect(updates.recentUpdates(in: .all).isEmpty)
     }
 }

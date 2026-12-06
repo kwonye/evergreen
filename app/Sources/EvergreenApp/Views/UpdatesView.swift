@@ -18,7 +18,7 @@ struct UpdatesView: View {
     @State private var batchConfirmation: BatchReviewContext?
 
     private enum UpdatesFilter: String, Identifiable {
-        case all, updates, appStore, current, manual, formulae, casks
+        case all, updates, apps, brew, appStore, current, manual, formulae, casks
         var id: String { rawValue }
     }
 
@@ -31,10 +31,29 @@ struct UpdatesView: View {
         let initiallyIncludeSecondary: Bool
     }
 
+    private var isAll: Bool { scope == .all }
     private var isBrew: Bool { scope == .brew }
-    private var otherScope: UpdatesModel.Scope { isBrew ? .software : .brew }
-    private var title: String { isBrew ? "Brew" : "Apps" }
-    private var accessibilityPrefix: String { isBrew ? "brew" : "updates" }
+    private var otherScope: UpdatesModel.Scope? {
+        switch scope {
+        case .all: nil
+        case .software: .brew
+        case .brew: .software
+        }
+    }
+    private var title: String {
+        switch scope {
+        case .all: "All Updates"
+        case .software: "Apps"
+        case .brew: "Brew"
+        }
+    }
+    private var accessibilityPrefix: String {
+        switch scope {
+        case .all: "all"
+        case .software: "updates"
+        case .brew: "brew"
+        }
+    }
     private var scopedItems: [UpdateItem] { model.items.filter(scope.includes) }
 
     private var duplicatePaths: Set<String> {
@@ -79,7 +98,7 @@ struct UpdatesView: View {
     }
 
     var body: some View {
-        let sections = isBrew ? brewSections : softwareSections
+        let sections = isAll ? allSections : (isBrew ? brewSections : softwareSections)
         let visibleSections = sections.filter { !$0.rows.isEmpty || ($0.headerAction != nil && search.isEmpty && filter == .all) }
         let hasRows = sections.contains { !$0.rows.isEmpty }
         let recent = model.recentUpdates(in: scope)
@@ -90,7 +109,7 @@ struct UpdatesView: View {
                     Task { await model.check() }
                 }
             } else if (model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
-                LoadingView(message: isBrew ? "Finding Homebrew packages…" : "Finding apps…")
+                LoadingView(message: isAll ? "Finding apps and Homebrew packages…" : (isBrew ? "Finding Homebrew packages…" : "Finding apps…"))
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
@@ -134,7 +153,8 @@ struct UpdatesView: View {
             }
         }
         .navigationTitle(title)
-        .searchable(text: $search, placement: .toolbar, prompt: isBrew ? "Package name, status, or action" : "App name, status, or action")
+        .searchable(text: $search, placement: .toolbar,
+                    prompt: isAll ? "App, package, status, or action" : (isBrew ? "Package name, status, or action" : "App name, status, or action"))
         .onAppear {
             refreshRunningApps()
             consumeCombinedBatchRequest()
@@ -199,8 +219,20 @@ struct UpdatesView: View {
     private func openCombinedBatchReview() {
         guard model.canCheck else { return }
         refreshRunningApps()
+        if isAll {
+            let targets = model.batchCandidates(in: .all).map(withLiveRunningStatus)
+            guard !targets.isEmpty else { return }
+            batchConfirmation = BatchReviewContext(
+                primaryScope: .all,
+                primaryTargets: targets,
+                secondaryTargets: [],
+                visibleIDs: nil,
+                initiallyIncludeSecondary: false
+            )
+            return
+        }
         let primary = model.batchCandidates(in: scope).map(withLiveRunningStatus)
-        let secondary = hasHomebrew ? model.batchCandidates(in: otherScope).map(withLiveRunningStatus) : []
+        let secondary = (hasHomebrew ? otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } : nil) ?? []
         guard !primary.isEmpty || !secondary.isEmpty else { return }
         batchConfirmation = BatchReviewContext(
             primaryScope: scope,
@@ -215,11 +247,11 @@ struct UpdatesView: View {
 
     private func heroBanner(sections: [ResultSection]) -> some View {
         let batchCount = model.batchCandidates(in: scope).count
-        let isInstallingInScope = model.installingScope == scope
+        let isInstallingInScope = model.installingID != nil && (isAll || model.installingScope == scope)
         let fraction = isInstallingInScope ? model.installProgress?.fractionCompleted : nil
 
         return EvergreenHeroBanner(
-            eyebrow: isBrew ? "Homebrew" : "Applications & macOS",
+            eyebrow: isAll ? "Apps, Brew & macOS" : (isBrew ? "Homebrew" : "Applications & macOS"),
             title: summary,
             subtitle: heroSubtitle,
             titleAccessibilityID: "\(accessibilityPrefix).summary",
@@ -261,7 +293,7 @@ struct UpdatesView: View {
                     Button {
                         let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
                         guard !targets.isEmpty else { return }
-                        let secondary = hasHomebrew ? model.batchCandidates(in: otherScope).map(withLiveRunningStatus) : []
+                        let secondary = (hasHomebrew ? otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } : nil) ?? []
                         let visibleIDs = search.isEmpty ? nil : Set(sections.flatMap { $0.rows.map(\.item.id) })
                         batchConfirmation = BatchReviewContext(
                             primaryScope: scope,
@@ -291,7 +323,33 @@ struct UpdatesView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             EvergreenGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
-                    if isBrew {
+                    if isAll {
+                        let items = scopedItems
+                        let updates = model.updateCount(in: .all)
+                        let appCount = items.count { $0.brewPackage == nil }
+                        let brewCount = items.count { $0.brewPackage != nil }
+                        let store = items.count(where: \.isMacAppStoreApp)
+                        let current = items.count { $0.status == .current && ($0.path != nil || $0.brewPackage != nil) }
+                        let manual = items.count { isManualOrOther($0) || ($0.brewPackage != nil && $0.status == .excluded) }
+
+                        HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
+                        if updates > 0 {
+                            HeroFilterChip(title: "Updates", count: updates, isSelected: filter == .updates) { filter = .updates }
+                        }
+                        HeroFilterChip(title: "Apps", count: appCount, isSelected: filter == .apps) { filter = .apps }
+                        if brewCount > 0 {
+                            HeroFilterChip(title: "Brew", count: brewCount, isSelected: filter == .brew) { filter = .brew }
+                        }
+                        if store > 0 {
+                            HeroFilterChip(title: "App Store", count: store, isSelected: filter == .appStore) { filter = .appStore }
+                        }
+                        if current > 0 {
+                            HeroFilterChip(title: "Up to date", count: current, isSelected: filter == .current) { filter = .current }
+                        }
+                        if manual > 0 {
+                            HeroFilterChip(title: "Manual", count: manual, isSelected: filter == .manual) { filter = .manual }
+                        }
+                    } else if isBrew {
                         let items = scopedItems
                         let updates = items.count { $0.status == .available || $0.status == .newerRelease }
                         let formulae = items.count { $0.brewPackage?.kind == .formula }
@@ -336,7 +394,7 @@ struct UpdatesView: View {
     }
 
     private var heroSubtitle: String? {
-        if model.installingScope == scope, let installingID = model.installingID {
+        if (isAll || model.installingScope == scope), let installingID = model.installingID {
             let name = model.items.first(where: { $0.id == installingID })?.name
             let phase = model.installProgress?.summary ?? "Updating…"
             let stopNote = model.isStoppingBatch ? " · Stopping after current" : ""
@@ -348,16 +406,28 @@ struct UpdatesView: View {
             return (active == .brew ? "Brew update in progress · " : "App update in progress · ") + phase
         }
         if model.isChecking {
+            if isAll { return "Checking installed apps, Homebrew packages, and macOS…" }
             return isBrew ? "Checking installed formulae and casks…" : "Checking installed apps, catalogs, and macOS…"
         }
         if let checkedAt = model.checkedAt {
+            if isAll {
+                let apps = model.updateCount(in: .software)
+                let brew = model.updateCount(in: .brew)
+                if apps > 0 && brew > 0 {
+                    return "\(apps) \(apps == 1 ? "app" : "apps") · \(brew) Brew \(brew == 1 ? "package" : "packages") · Last checked \(checkedAt.relativeDescription)"
+                }
+            }
             return "Last checked \(checkedAt.relativeDescription)"
         }
+        if isAll { return "Check for updates to apps, Homebrew packages, and macOS." }
         return isBrew ? "Check for updates to Homebrew formulae and casks." : "Check for updates to apps and macOS."
     }
 
     private var summary: String {
         if let progress = model.batchProgress(in: scope) { return "Updating \(progress.current) of \(progress.total)…" }
+        if isAll, model.installingID != nil {
+            return model.installingScope == .brew ? "Updating package…" : "Updating app…"
+        }
         if model.installingScope == scope { return isBrew ? "Updating package…" : "Updating app…" }
         if model.isChecking { return "Checking for updates…" }
         if model.checkedAt != nil {
@@ -366,6 +436,7 @@ struct UpdatesView: View {
             if count > 1 { return "\(count) updates ready" }
             return isBrew ? "All packages are up to date" : "Everything is up to date"
         }
+        if isAll { return "All Updates" }
         return isBrew ? "Homebrew Updates" : "Software Updates"
     }
 
@@ -395,9 +466,91 @@ struct UpdatesView: View {
         return !isReadyToUpdate(item) && !isUpdaterCheck(item) && !isManualRelease(item) && item.status != .current
     }
 
+    private var allSections: [ResultSection] {
+        let software = scopedItems.filter { $0.brewPackage == nil }
+        let brew = scopedItems.filter { $0.brewPackage != nil }
+
+        let readyApps = software.filter(isReadyToUpdate).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let brewAvailable = brew.filter { $0.status == .available || $0.status == .newerRelease }
+        let updaters = software.filter(isUpdaterCheck)
+        let manualReleases = software.filter(isManualRelease)
+        let systemItems = software.filter { $0.path == nil }
+        let allStore = software.filter(\.isMacAppStoreApp)
+        let otherStore = allStore.filter { !isReadyToUpdate($0) }
+        let currentApps = software.filter { $0.path != nil && !$0.isMacAppStoreApp && $0.status == .current }
+        let brewCurrent = brew.filter { $0.status == .current }
+        let brewExcluded = brew.filter { $0.status == .excluded }
+        let brewOther = brew.filter {
+            $0.status != .available && $0.status != .newerRelease && $0.status != .excluded && $0.status != .current
+        }
+        let otherApps = software.filter { !$0.isMacAppStoreApp && isManualOrOther($0) }
+        let hasPending = !readyApps.isEmpty || !brewAvailable.isEmpty || !updaters.isEmpty || !manualReleases.isEmpty
+
+        switch filter {
+        case .updates:
+            return [
+                makeSection("Apps ready to update", items: readyApps, defaultExpanded: true, showSourceBadges: true),
+                makeSection("Brew updates available", items: brewAvailable, defaultExpanded: true),
+                makeSection("Check via app updater", subtitle: "Runs the vendor’s native updater",
+                            items: updaters, defaultExpanded: true),
+                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
+                makeSection("System", items: systemItems.filter { $0.status == .available }, defaultExpanded: true,
+                            headerAction: ("Open System Settings", model.openSystemSettings)),
+            ]
+        case .apps:
+            return makeSoftwareSections(from: software, filter: .all)
+        case .brew:
+            return makeBrewSections(from: brew, filter: .all)
+        case .appStore:
+            let sorted = allStore.filter { $0.status == .available || $0.status == .newerRelease }
+                + allStore.filter { $0.status != .available && $0.status != .newerRelease }
+            return [
+                makeSection("Mac App Store", items: sorted, defaultExpanded: true,
+                            headerAction: ("Open App Store", model.openAppStore)),
+            ]
+        case .current:
+            let allCurrentApps = software.filter { $0.path != nil && $0.status == .current }
+                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            return [
+                makeSection("Up to date · Apps", items: allCurrentApps, defaultExpanded: true, showSourceBadges: true),
+                makeSection("Up to date · Brew", items: brewCurrent, defaultExpanded: true),
+            ]
+        case .manual:
+            return [
+                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
+                makeSection("Check in app & other", items: software.filter(isManualOrOther), defaultExpanded: true, showSourceBadges: true),
+                makeSection("Pinned & other Brew", items: brewExcluded + brewOther, defaultExpanded: true),
+            ]
+        default:
+            var list: [ResultSection] = []
+            list.append(makeSection("Apps ready to update", items: readyApps, defaultExpanded: true, showSourceBadges: true))
+            list.append(makeSection("Brew updates available", items: brewAvailable, defaultExpanded: true))
+            if !updaters.isEmpty {
+                list.append(makeSection("Check via app updater", subtitle: "Runs each app’s built-in updater",
+                                        items: updaters, defaultExpanded: true))
+            }
+            if !manualReleases.isEmpty {
+                list.append(makeSection("Newer releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true))
+            }
+            list.append(makeSection("System", items: systemItems,
+                                    defaultExpanded: systemItems.contains { $0.status == .available } || !hasPending,
+                                    headerAction: ("Open System Settings", model.openSystemSettings)))
+            list.append(makeSection("Mac App Store", items: otherStore,
+                                    defaultExpanded: otherStore.contains { $0.status == .available } || !hasPending,
+                                    headerAction: ("Open App Store", model.openAppStore)))
+            list.append(makeSection("Up to date", items: currentApps + brewCurrent, defaultExpanded: !hasPending))
+            list.append(makeSection("Pinned & other", items: otherApps + brewExcluded + brewOther, defaultExpanded: !hasPending))
+            return list
+        }
+    }
+
     private var brewSections: [ResultSection] {
-        let base = scopedItems.filter { item in
-            switch filter {
+        makeBrewSections(from: scopedItems, filter: filter)
+    }
+
+    private func makeBrewSections(from items: [UpdateItem], filter activeFilter: UpdatesFilter) -> [ResultSection] {
+        let base = items.filter { item in
+            switch activeFilter {
             case .formulae: item.brewPackage?.kind == .formula
             case .casks: item.brewPackage?.kind == .cask
             default: true
@@ -411,7 +564,7 @@ struct UpdatesView: View {
         let current = base.filter { $0.status == .current }
         let hasUpdates = !available.isEmpty
 
-        switch filter {
+        switch activeFilter {
         case .updates:
             return [makeSection("Updates available", items: available, defaultExpanded: true)]
         case .current:
@@ -427,7 +580,10 @@ struct UpdatesView: View {
     }
 
     private var softwareSections: [ResultSection] {
-        let items = scopedItems
+        makeSoftwareSections(from: scopedItems, filter: filter)
+    }
+
+    private func makeSoftwareSections(from items: [UpdateItem], filter activeFilter: UpdatesFilter) -> [ResultSection] {
         let ready = items.filter(isReadyToUpdate).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let updaters = items.filter(isUpdaterCheck)
         let manualReleases = items.filter(isManualRelease)
@@ -438,7 +594,7 @@ struct UpdatesView: View {
         let otherApps = items.filter { !$0.isMacAppStoreApp && isManualOrOther($0) }
         let hasPending = !ready.isEmpty || !updaters.isEmpty || !manualReleases.isEmpty
 
-        switch filter {
+        switch activeFilter {
         case .updates:
             return [
                 makeSection("Ready to update", items: ready, defaultExpanded: true, showSourceBadges: true),
@@ -1280,6 +1436,10 @@ private struct UpdateBatchReview: View {
         activeTargets.count(where: \.isRunning)
     }
 
+    private var hasMixedActiveScopes: Bool {
+        activeTargets.contains { $0.brewPackage == nil } && activeTargets.contains { $0.brewPackage != nil }
+    }
+
     private var hasMixedScopes: Bool {
         let hasApps = selectedTargets.contains { $0.brewPackage == nil }
         let hasBrew = selectedTargets.contains { $0.brewPackage != nil }
@@ -1310,7 +1470,7 @@ private struct UpdateBatchReview: View {
 
     private var searchNotice: String? {
         guard preview.outsideSearchCount > 0 else { return nil }
-        let item = primaryScope == .brew ? "package" : "app"
+        let item = primaryScope == .all ? "item" : (primaryScope == .brew ? "package" : "app")
         let count = preview.outsideSearchCount
         return "Includes \(count) \(count == 1 ? item : item + "s") outside the current search."
     }
@@ -1426,7 +1586,7 @@ private struct UpdateBatchReview: View {
                                             Text(row.name)
                                                 .font(.callout.weight(.medium))
                                                 .foregroundStyle(.primary)
-                                            if includeSecondary && !secondaryTargets.isEmpty {
+                                            if hasMixedActiveScopes {
                                                 MicroBadge(title: target?.brewPackage != nil ? "Brew" : "App", tint: .secondary)
                                             }
                                         }

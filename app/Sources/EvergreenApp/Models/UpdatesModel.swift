@@ -6,10 +6,11 @@ import Observation
 @Observable
 final class UpdatesModel {
     enum Scope: Equatable {
-        case software, brew
+        case all, software, brew
 
         func includes(_ item: UpdateItem) -> Bool {
             switch self {
+            case .all: true
             case .software: item.brewPackage == nil
             case .brew: item.brewPackage != nil
             }
@@ -87,7 +88,7 @@ final class UpdatesModel {
     }
 
     func batchProgress(in scope: Scope) -> (current: Int, total: Int)? {
-        installingScope == scope ? batchProgress : nil
+        (scope == .all || installingScope == scope) ? batchProgress : nil
     }
     func updateCount(in scope: Scope) -> Int {
         items.count {
@@ -102,11 +103,19 @@ final class UpdatesModel {
     }
 
     func recentUpdates(in scope: Scope) -> [RecentUpdate] {
-        recentUpdates.filter { scope == .brew ? $0.isBrew : !$0.isBrew }
+        switch scope {
+        case .all: recentUpdates
+        case .software: recentUpdates.filter { !$0.isBrew }
+        case .brew: recentUpdates.filter(\.isBrew)
+        }
     }
 
     func clearRecentUpdates(in scope: Scope) {
-        recentUpdates.removeAll { scope == .brew ? $0.isBrew : !$0.isBrew }
+        switch scope {
+        case .all: recentUpdates.removeAll()
+        case .software: recentUpdates.removeAll { !$0.isBrew }
+        case .brew: recentUpdates.removeAll { $0.isBrew }
+        }
     }
 
     func dismissFailure(for id: String) {

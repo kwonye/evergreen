@@ -69,14 +69,14 @@ struct MenuBarPanel: View {
                 if batchUpdateCount > 0 {
                     menuRow("Update All…", icon: "arrow.down.circle.fill", badge: batchUpdateCount, accent: true) {
                         model.pendingCombinedBatch = true
-                        showWindow(pendingAppUpdates > 0 ? .updates : .brew)
+                        showWindow(model.defaultUpdatesSection)
                     }
                     .disabled(!model.updates.canCheck)
                     .accessibilityIdentifier("menuBar.updateAll")
                 }
 
-                menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: pendingAppUpdates > 0 ? pendingAppUpdates : nil) {
-                    showWindow(.updates)
+                menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: totalPending > 0 ? totalPending : nil) {
+                    showWindow(model.defaultUpdatesSection)
                 }
                 .accessibilityIdentifier("menuBar.open")
 
@@ -88,7 +88,7 @@ struct MenuBarPanel: View {
 
                 if let missed = model.scheduler.missed {
                     menuRow("Run Updates Now", icon: "arrow.triangle.2.circlepath", accent: true) {
-                        showWindow(missed.scope == .brew ? .brew : .updates)
+                        showWindow(missed.scope == .brew ? .brew : (missed.scope == .both ? model.defaultUpdatesSection : .updates))
                         Task { await model.scheduler.runMissedNow(expectedAt: missed.scheduledAt) }
                     }
                     .disabled(!model.updates.canCheck)

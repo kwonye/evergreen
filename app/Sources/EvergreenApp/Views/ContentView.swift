@@ -85,7 +85,8 @@ struct ContentView: View {
     }
 
     private func relevant(_ reminder: ScheduleReminder) -> Bool {
-        switch model.selection ?? .updates {
+        switch model.selection ?? model.defaultUpdatesSection {
+        case .all: true
         case .updates: reminder.scope != .brew
         case .brew: reminder.scope != .apps
         default: false
@@ -94,6 +95,7 @@ struct ContentView: View {
 
     private func badge(for section: SidebarSection) -> Int {
         switch section {
+        case .all: model.updates.updateCount(in: .all)
         case .updates: model.updates.updateCount(in: .software)
         case .brew: model.updates.updateCount(in: .brew)
         case .whitelist: model.config.entries.count
@@ -107,7 +109,10 @@ struct ContentView: View {
         case .loading:
             LoadingView(message: "Starting Evergreen…")
         default:
-            switch model.selection ?? .updates {
+            switch model.selection ?? model.defaultUpdatesSection {
+            case .all:
+                UpdatesView(model: model.updates, config: model.config, scope: .all,
+                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
             case .updates:
                 UpdatesView(model: model.updates, config: model.config, scope: .software,
                             hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)

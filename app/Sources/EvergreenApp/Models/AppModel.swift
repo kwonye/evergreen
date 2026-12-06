@@ -4,13 +4,14 @@ import Foundation
 import Observation
 
 enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
-    case updates, brew, whitelist, history
+    case all, updates, brew, whitelist, history
 
     var id: Self { self }
 
     /// Keeps older launch arguments and saved selections working.
     init?(launchName: String) {
         switch launchName.lowercased() {
+        case "all", "allupdates", "everything", "universal": self = .all
         case "updates", "running", "apps", "runningapps": self = .updates
         case "brew": self = .brew
         case "whitelist": self = .whitelist
@@ -21,6 +22,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
+        case .all: "All Updates"
         case .updates: "Apps"
         case .brew: "Brew"
         case .whitelist: "Whitelist"
@@ -30,6 +32,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
 
     var symbol: String {
         switch self {
+        case .all: "arrow.down.circle"
         case .updates: "arrow.down.app"
         case .brew: "shippingbox"
         case .whitelist: "checklist"
@@ -39,10 +42,11 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
 
     var shortcut: Character {
         switch self {
-        case .updates: "1"
-        case .brew: "2"
-        case .whitelist: "3"
-        case .history: "4"
+        case .all: "1"
+        case .updates: "2"
+        case .brew: "3"
+        case .whitelist: "4"
+        case .history: "5"
         }
     }
 }
@@ -73,6 +77,7 @@ final class AppModel {
         static let selection = "selectedPane"
         static let setupCompleted = "setupCompleted"
         static let setupPostponed = "setupPostponed"
+        static let migratedUniversalDefault = "migratedUniversalDefault"
     }
 
     /// Sidebar selection, persisted across launches (a `--pane` launch argument overrides it).
@@ -162,7 +167,10 @@ final class AppModel {
 
     private(set) var engineState: EngineState = .loading
     private(set) var hasHomebrew = EngineClient.hasHomebrew
-    var sidebarSections: [SidebarSection] { SidebarSection.allCases.filter { $0 != .brew || hasHomebrew } }
+    var defaultUpdatesSection: SidebarSection { hasHomebrew ? .all : .updates }
+    var sidebarSections: [SidebarSection] {
+        SidebarSection.allCases.filter { ($0 != .brew && $0 != .all) || hasHomebrew }
+    }
     private(set) var client: EngineClient?
 
     let configStore: ConfigStore
@@ -203,9 +211,16 @@ final class AppModel {
         hideDockIcon = hideDock
         showMenuBar = menuBar
         stateDirectoryPath = defaults.string(forKey: DefaultsKey.stateDirectory) ?? ""
-        let stored = defaults.string(forKey: DefaultsKey.selection).flatMap(SidebarSection.init(launchName:))
-        selection = launchOptions.pane.flatMap(SidebarSection.init(launchName:)) ?? stored ?? .updates
-        if selection == .brew && !hasHomebrew { selection = .updates }
+        var stored = defaults.string(forKey: DefaultsKey.selection).flatMap(SidebarSection.init(launchName:))
+        if hasHomebrew, launchOptions.snapshotDirectory == nil, !defaults.bool(forKey: DefaultsKey.migratedUniversalDefault) {
+            if stored == .updates || stored == nil {
+                stored = .all
+                defaults.set(SidebarSection.all.rawValue, forKey: DefaultsKey.selection)
+            }
+            defaults.set(true, forKey: DefaultsKey.migratedUniversalDefault)
+        }
+        selection = launchOptions.pane.flatMap(SidebarSection.init(launchName:)) ?? stored ?? (hasHomebrew ? .all : .updates)
+        if (selection == .brew || selection == .all) && !hasHomebrew { selection = .updates }
     }
 
     private static func migrateDaybreakPreferences(_ defaults: UserDefaults) {
@@ -243,8 +258,8 @@ final class AppModel {
 
     /// ⌘R: refreshes whatever the selected pane shows.
     func refreshCurrentPane() async {
-        switch selection ?? .updates {
-        case .updates, .brew: await updates.check()
+        switch selection ?? defaultUpdatesSection {
+        case .all, .updates, .brew: await updates.check()
         case .history: await history.refresh()
         case .whitelist:
             config.reload()
@@ -254,7 +269,7 @@ final class AppModel {
 
     func refreshHomebrewAvailability() {
         hasHomebrew = EngineClient.hasHomebrew
-        if selection == .brew && !hasHomebrew { selection = .updates }
+        if (selection == .brew || selection == .all) && !hasHomebrew { selection = .updates }
     }
 
     func revealStateDirectoryInFinder() {
