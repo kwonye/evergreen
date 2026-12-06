@@ -3,12 +3,14 @@ import Foundation
 
 /// Built-in associations for vendors whose macOS apps don't ship a discoverable update manifest.
 enum VendorUpdateFeed: Sendable {
+    case androidStudio
     case firefox
     case githubDesktop
     case visualStudioCode
 
     init?(bundleID: String) {
         switch bundleID {
+        case "com.google.android.studio": self = .androidStudio
         case "org.mozilla.firefox": self = .firefox
         case "com.github.GitHubClient": self = .githubDesktop
         case "com.microsoft.VSCode": self = .visualStudioCode
@@ -18,6 +20,13 @@ enum VendorUpdateFeed: Sendable {
 
     func release(for app: ManagedApp) async throws -> PublishedRelease? {
         switch self {
+        case .androidStudio:
+            let endpoint = URL(string: "https://teamcity.jetbrains.com/guestAuth/repository/download/AndroidStudioReleasesList/.lastSuccessful/android-studio-releases-list.xml")!
+            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 20))
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == endpoint else {
+                throw EngineFailure("Couldn’t load the Android Studio release list.")
+            }
+            return try Self.androidStudioRelease(data, installedBuild: app.metadata.build, architecture: Self.macArchitecture(app))
         case .firefox:
             let ini = URL(fileURLWithPath: app.path).appendingPathComponent("Contents/Resources/application.ini")
             guard let metadata = try? String(contentsOf: ini, encoding: .utf8),
@@ -64,6 +73,35 @@ enum VendorUpdateFeed: Sendable {
             let artifact = ReleaseArtifact(url: URL(string: urlString), sha256: json["sha256hash"] as? String)
             return PublishedRelease(version: version, artifact: artifact)
         }
+    }
+
+    static func androidStudioRelease(_ data: Data, installedBuild: String, architecture: String) throws -> PublishedRelease? {
+        guard data.count <= 8 * 1024 * 1024 else { return nil }
+        let xml = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
+        let stable = try xml.nodes(forXPath: "/content/item[channel='Release' or channel='Patch']").compactMap { $0 as? XMLElement }
+        func field(_ item: XMLElement, _ name: String) -> String? {
+            item.elements(forName: name).first?.stringValue
+        }
+        let installed = stable.filter { field($0, "build") == installedBuild }
+        guard installed.count == 1, let current = field(installed[0], "version") else { return nil }
+        var latest = installed[0]
+        var version = current
+        for item in stable {
+            if let next = field(item, "version"), ReleaseRepository.compare(next, installed: version) == .orderedDescending {
+                latest = item
+                version = next
+            }
+        }
+        guard let build = field(latest, "build"), build.wholeMatch(of: /AI-[0-9]+(\.[0-9]+)+/) != nil else { return nil }
+        let suffix = architecture == "arm64" ? "-mac_arm.dmg" : "-mac.dmg"
+        let downloads = latest.elements(forName: "download").compactMap { download -> ReleaseArtifact? in
+            guard let link = field(download, "link"), let url = URL(string: link),
+                  url.host == "edgedl.me.gvt1.com" || url.host == "dl.google.com",
+                  url.lastPathComponent.hasSuffix(suffix) else { return nil }
+            return ReleaseArtifact(url: url, sha256: field(download, "checksum"))
+        }
+        return PublishedRelease(version: version, artifact: downloads.count == 1 ? downloads[0] : nil,
+                                buildMatch: .init(installedBuild: installedBuild, installedVersion: current, offeredBuild: build))
     }
 
     private static func firefoxArtifact(version: String, locale: String?) async -> ReleaseArtifact? {

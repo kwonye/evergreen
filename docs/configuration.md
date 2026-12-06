@@ -79,6 +79,8 @@ Feeds that require app-specific authentication or a staged rollout remain availa
 
 Evergreen matches a manually installed app to a unique catalog entry by its bundle identifier and app filename. A standalone ZIP or disk image can be installed when the staged app matches the installed publisher and bundle identifier, runs on this Mac, passes Gatekeeper, and contains the offered update. Evergreen checks the archive digest when supplied. For catalog entries that explicitly declare a rolling download, Evergreen requires HTTPS with no redirects and verifies the signed app before replacing the installed copy. Packages that require installation scripts or additional components use their own updater.
 
+For Android Studio, Evergreen matches the installed build to its stable release or patch and verifies the exact build in the downloaded Mac disk image. This lets it distinguish patches that share a macOS bundle version.
+
 ## Mac App Store
 
 The Apps pane checks the public App Store catalog directly. It shows the newest version the catalog can identify for the installed Mac app. What the App Store offers can also depend on the signed-in account and rollout.

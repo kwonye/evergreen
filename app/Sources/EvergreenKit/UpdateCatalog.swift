@@ -365,10 +365,9 @@ struct UpdateCatalog: Sendable {
 
     private func prepareRelease(_ release: PublishedRelease, for app: ManagedApp) async throws -> StagedRelease? {
         let installer = ReleaseInstaller(platform: platform, process: process)
-        guard ReleaseRepository.compare(release.version, installed: app.metadata.version) == .orderedDescending,
+        guard release.compare(to: app.metadata.version) == .orderedDescending,
               let artifact = release.artifact, let team = installer.publisher(of: app) else { return nil }
-        return try await installer.prepare(artifact, for: app, version: release.version, team: team,
-                                           alternateVersion: release.alternateBundleVersion)
+        return try await installer.prepare(artifact, for: app, release: release, team: team)
     }
 
     private func applyConfirmed(_ app: ManagedApp, using backend: UpdateBackend, check: UpdateCheck) throws -> AppOutcome {
@@ -411,7 +410,7 @@ struct UpdateCatalog: Sendable {
                 default:
                     release = publicCatalog?.newerRelease(bundleID: app.bundleID, appPath: app.path, installed: app.metadata.version)
                 }
-                guard let release, ReleaseRepository.compare(release.version, installed: app.metadata.version) == .orderedDescending
+                guard let release, release.compare(to: app.metadata.version) == .orderedDescending
                 else { continue }
                 let current = try fingerprinted(app)
                 guard let staged = try await prepareRelease(release, for: current) else {
@@ -797,7 +796,7 @@ struct UpdateCatalog: Sendable {
                 else if case .vendor(let feed) = route { published = try await feed.release(for: app) }
                 else { published = nil }
                 guard let release = published,
-                      let comparison = ReleaseRepository.compare(release.version, installed: item.installedVersion) else {
+                      let comparison = release.compare(to: item.installedVersion) else {
                     item.status = .checkInApp
                     break
                 }
@@ -884,7 +883,7 @@ struct UpdateCatalog: Sendable {
                     break
                 }
                 item.offeredVersion = release.version
-                if let comparison = ReleaseRepository.compare(release.version, installed: item.installedVersion) {
+                if let comparison = release.compare(to: item.installedVersion) {
                     item.status = comparison == .orderedDescending ? .newerRelease : .current
                     if item.status == .newerRelease { offerReleaseInstall(release, for: app, item: &item) }
                 } else {

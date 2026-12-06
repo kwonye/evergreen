@@ -9,6 +9,28 @@ struct PublishedRelease: Sendable {
     let version: String
     let artifact: ReleaseArtifact?
     var alternateBundleVersion: String? = nil
+    /// Some feeds map signed bundle builds to public release versions.
+    struct BuildMatch: Sendable {
+        let installedBuild: String
+        let installedVersion: String
+        let offeredBuild: String
+    }
+    var buildMatch: BuildMatch? = nil
+
+    func compare(to installed: String) -> ComparisonResult? {
+        ReleaseRepository.compare(version, installed: buildMatch?.installedVersion ?? installed)
+    }
+
+    func target(version candidate: String, build: String?, installed: BundleMetadata) -> String? {
+        if let buildMatch {
+            guard installed.build == buildMatch.installedBuild, compare(to: installed.version) == .orderedDescending,
+                  build == buildMatch.offeredBuild, build != installed.build else { return nil }
+            return build
+        }
+        guard ReleaseRepository.compare(version, installed: candidate) == .orderedSame || candidate == alternateBundleVersion,
+              ReleaseRepository.compare(candidate, installed: installed.version) == .orderedDescending else { return nil }
+        return candidate
+    }
 }
 
 struct ReleaseArtifact: Sendable, Hashable {
@@ -149,7 +171,7 @@ struct ReleaseInstaller: Sendable {
             && code.map { SecStaticCodeCheckValidity($0, flags, requirement) == errSecSuccess } == true
     }
 
-    func prepare(_ artifact: ReleaseArtifact, for app: ManagedApp, version: String, team: String, alternateVersion: String? = nil) async throws -> StagedRelease {
+    func prepare(_ artifact: ReleaseArtifact, for app: ManagedApp, release: PublishedRelease, team: String) async throws -> StagedRelease {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
@@ -164,10 +186,10 @@ struct ReleaseInstaller: Sendable {
             throw EngineFailure("Couldn’t download the update. Try again.")
         }
         try artifact.verify(file)
-        return try stage(file, format: artifact.format, for: app, version: version, team: team, alternateVersion: alternateVersion)
+        return try stage(file, format: artifact.format, for: app, release: release, team: team)
     }
 
-    func stage(_ file: URL, format: ReleaseArtifact.Format, for app: ManagedApp, version: String, team: String, alternateVersion: String? = nil) throws -> StagedRelease {
+    func stage(_ file: URL, format: ReleaseArtifact.Format, for app: ManagedApp, release: PublishedRelease, team: String) throws -> StagedRelease {
         try Task.checkCancellation()
         let files = FileManager.default
         let location = URL(fileURLWithPath: app.path, isDirectory: true)
@@ -182,7 +204,7 @@ struct ReleaseInstaller: Sendable {
         case .dmg: try copyDiskImage(file, to: copy, stagingDirectory: directory)
         case .zip: try unpackZip(file, to: copy, stagingDirectory: directory)
         }
-        let offered = try verifyBundle(at: copy, app: app, version: version, team: team, alternateVersion: alternateVersion)
+        let offered = try verifyBundle(at: copy, app: app, release: release, team: team)
         guard try process.run(["/usr/sbin/spctl", "--assess", "--type", "execute", copy.path], 60).exitCode == 0 else {
             throw UpdateRequiresApp()
         }
@@ -242,12 +264,11 @@ struct ReleaseInstaller: Sendable {
         return source
     }
 
-    private func verifyBundle(at url: URL, app: ManagedApp, version: String, team: String, alternateVersion: String?) throws -> String {
+    private func verifyBundle(at url: URL, app: ManagedApp, release: PublishedRelease, team: String) throws -> String {
         guard let info = try? BundleMetadata.info(url.path), info["CFBundlePackageType"] as? String == "APPL",
               info["CFBundleIdentifier"] as? String == app.bundleID,
               let offered = info["CFBundleShortVersionString"] as? String,
-              (ReleaseRepository.compare(version, installed: offered) == .orderedSame || offered == alternateVersion),
-              ReleaseRepository.compare(offered, installed: app.metadata.version) == .orderedDescending,
+              let target = release.target(version: offered, build: info["CFBundleVersion"] as? String, installed: app.metadata),
               let architectures = Bundle(url: url)?.executableArchitectures else { throw UpdateRequiresApp() }
         #if arch(arm64)
         let arm = NSNumber(value: NSBundleExecutableArchitectureARM64)
@@ -272,7 +293,7 @@ struct ReleaseInstaller: Sendable {
         guard !metadata.executable.isEmpty, !metadata.hints.contains("app-store"),
               Self.isDeveloperID(url.path, team: team),
               (try? platform.signer(candidate)) == team else { throw UpdateRequiresApp() }
-        return offered
+        return target
     }
 }
 

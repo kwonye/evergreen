@@ -3,6 +3,33 @@ import Testing
 @testable import EvergreenKit
 
 struct UpdateCatalogTests {
+    @Test func studioPatchMatchesSignedBuildAndSelectsTheMacArchive() throws {
+        let hash = String(repeating: "a", count: 64)
+        let origin = "https://dl.google.com/android/studio/install"
+        let xml = Data("""
+        <content>
+          <item><version>2026.3.1.5</version><build>AI-263.5</build><channel>Canary</channel></item>
+          <item><version>2026.2.2.8</version><build>AI-262.8</build><channel>Release</channel></item>
+          <item><version>2026.2.2.11</version><build>AI-262.11</build><channel>Patch</channel>
+            <download><link>\(origin)/studio-mac.dmg</link><checksum>\(hash)</checksum></download>
+            <download><link>\(origin)/studio-mac_arm.dmg</link><checksum>\(hash)</checksum></download>
+          </item>
+        </content>
+        """.utf8)
+        for (architecture, file) in [("arm64", "studio-mac_arm.dmg"), ("x64", "studio-mac.dmg")] {
+            let release = try #require(try VendorUpdateFeed.androidStudioRelease(xml, installedBuild: "AI-262.8", architecture: architecture))
+            #expect(release.artifact?.url.lastPathComponent == file)
+            #expect(release.version == "2026.2.2.11")
+            let installed = BundleMetadata(version: "2026.2", build: "AI-262.8", executable: "", fingerprint: "",
+                                           hints: [], executableSource: "plist")
+            #expect(release.target(version: "2026.2", build: "AI-262.11", installed: installed) == "AI-262.11")
+            #expect(release.target(version: "2026.2", build: "AI-262.9", installed: installed) == nil)
+        }
+        let current = try #require(try VendorUpdateFeed.androidStudioRelease(xml, installedBuild: "AI-262.11", architecture: "arm64"))
+        #expect(current.compare(to: "2026.2") == .orderedSame)
+        #expect(try VendorUpdateFeed.androidStudioRelease(xml, installedBuild: "AI-263.5", architecture: "arm64") == nil)
+    }
+
     @Test func releasePageAcceptsOnlyGitHubRepositoryPaths() throws {
         let official = try #require(ReleaseRepository("https://github.com/owner/project/releases"))
         #expect(official == ReleaseRepository("owner/project"))
