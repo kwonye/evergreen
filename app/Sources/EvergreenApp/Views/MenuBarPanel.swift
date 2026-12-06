@@ -107,13 +107,22 @@ struct MenuBarPanel: View {
                 }
                 .accessibilityIdentifier("menuBar.checkForUpdates")
 
-                menuRow(AppUpdater.checkTitle, icon: "arrow.clockwise") {
-                    dismiss()
-                    NSApp.activate()
-                    model.checkForEvergreenUpdates()
+                if let version = model.selfUpdate.readyVersion {
+                    menuRow("Install Evergreen \(version) and Reopen", icon: "arrow.down.circle", accent: true) {
+                        dismiss()
+                        model.installEvergreenUpdateNow()
+                    }
+                    .disabled(!model.selfUpdate.canInstallNow)
+                    .accessibilityIdentifier("menuBar.installEvergreenUpdate")
+                } else {
+                    menuRow(AppUpdater.checkTitle, icon: "arrow.clockwise") {
+                        dismiss()
+                        NSApp.activate()
+                        model.checkForEvergreenUpdates()
+                    }
+                    .disabled(!model.canCheckForEvergreenUpdates)
+                    .accessibilityIdentifier("menuBar.checkForEvergreenUpdates")
                 }
-                .disabled(!model.canCheckForEvergreenUpdates)
-                .accessibilityIdentifier("menuBar.checkForEvergreenUpdates")
                 if let message = model.evergreenUpdateAvailabilityMessage {
                     unavailableReason(message)
                 }

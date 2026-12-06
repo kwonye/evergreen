@@ -31,7 +31,7 @@ enum EvergreenEntryPoint {
 
 struct EvergreenApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var model = AppModel()
+    private var model: AppModel { appDelegate.appModel }
 
     private var menuBarSymbol: String {
         if AppInfo.isDevelopmentBuild {
@@ -45,6 +45,7 @@ struct EvergreenApp: App {
         Window(AppInfo.displayName, id: "main") {
             ContentView(model: model)
                 .tint(EvergreenTheme.accent)
+                .background(WindowReader { model.attachMainWindow($0) })
                 .onAppear {
                     appDelegate.model = model
                     appDelegate.applyAppearance(model.launchOptions.appearance)
@@ -148,12 +149,18 @@ enum AboutPanel {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// Owned here rather than by a window, so Evergreen starts even when it opens without one: macOS restores a
+    /// closed window as closed, and a menu bar app is often launched at login or reopened after its own update.
+    lazy var appModel = AppModel()
     var model: AppModel? {
         didSet { if let requestedSlot { runRequestedSchedule(at: requestedSlot) } }
     }
     private var requestedSlot: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model = appModel
+        if appModel.hideDockIcon { appModel.applyDockPreference() }
+        Task { await appModel.startIfNeeded() }
         if Bundle.main.bundleURL.pathExtension == "app" {
             UNUserNotificationCenter.current().delegate = self
             ScheduleNotifications.configure()
@@ -210,5 +217,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         alert.addButton(withTitle: "Keep Running")
         alert.runModal()
         return .terminateCancel
+    }
+}
+
+/// Hands the hosting window to the model once SwiftUI has placed the view in it.
+private struct WindowReader: NSViewRepresentable {
+    let found: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView { ReaderView(found: found) }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class ReaderView: NSView {
+        let found: (NSWindow) -> Void
+
+        init(found: @escaping (NSWindow) -> Void) {
+            self.found = found
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { found(window) }
+        }
     }
 }

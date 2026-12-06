@@ -360,6 +360,25 @@ func processOutput(code: Int32 = 0, stdout: String = "", stderr: String = "") ->
     ProcessOutput(exitCode: code, stdout: Data(stdout.utf8), stderr: Data(stderr.utf8))
 }
 
+@Test func runLockHoldKeepsRunsFromStartingUntilReleased() throws {
+    let directory = temporaryURL()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let state = NativeState(directory: directory)
+    let client = EngineClient(configURL: directory.appendingPathComponent("config.json"), stateDirectory: directory)
+
+    let hold = try #require(client.holdRunLock())
+    #expect(client.holdRunLock() == nil)
+    #expect(throws: EngineFailure("Another Evergreen run is active")) { try state.withLock {} }
+
+    hold.release()
+    hold.release()
+    try state.withLock {
+        #expect(client.holdRunLock() == nil)
+    }
+    let next = try #require(client.holdRunLock())
+    next.release()
+}
+
 func temporaryURL() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent("evergreen-tests-\(UUID().uuidString)")
 }

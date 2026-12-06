@@ -115,7 +115,7 @@ if [ "$NAME" = Evergreen ] && [ -n "${SPARKLE_FEED_URL:-}" ]; then
     plutil -insert SURequireSignedFeed -bool YES "$PLIST"
     plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$PLIST"
     plutil -insert SUEnableAutomaticChecks -bool YES "$PLIST"
-    plutil -insert SUAutomaticallyUpdate -bool NO "$PLIST"
+    plutil -insert SUAutomaticallyUpdate -bool YES "$PLIST"
 fi
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 printf 'APPL????' > "$APP/Contents/PkgInfo"

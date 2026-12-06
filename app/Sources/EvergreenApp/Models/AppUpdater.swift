@@ -7,6 +7,7 @@ import Sparkle
 @Observable
 final class AppUpdater {
     private let controller: SPUStandardUpdaterController?
+    @ObservationIgnored private let delegate: ReadyUpdateDelegate
     @ObservationIgnored private var observations = Set<AnyCancellable>()
     private(set) var canCheck = false
     private(set) var automaticallyChecks = false
@@ -22,13 +23,16 @@ final class AppUpdater {
 
     var canEnableAutomaticInstallation: Bool { automaticallyChecks && allowsAutomaticUpdates }
 
-    init() {
+    /// `onReady` receives a downloaded update's version and the handler that installs it and reopens Evergreen.
+    /// Sparkle calls it only while automatic installation is on, and still installs the update on quit.
+    init(onReady: @escaping (_ version: String, _ install: @escaping () -> Void) -> Void) {
+        delegate = ReadyUpdateDelegate(onReady: onReady)
         guard Self.hasFeed else {
             controller = nil
             return
         }
 
-        let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+        let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: delegate, userDriverDelegate: nil)
         self.controller = controller
         let updater = controller.updater
         updater.publisher(for: \.canCheckForUpdates).sink { [weak self] in self?.canCheck = $0 }
@@ -53,5 +57,23 @@ final class AppUpdater {
     func setAutomaticInstallation(_ enabled: Bool) {
         guard canEnableAutomaticInstallation else { return }
         controller?.updater.automaticallyDownloadsUpdates = enabled
+    }
+}
+
+/// Sparkle holds its delegate weakly, so `AppUpdater` keeps this one.
+@MainActor
+private final class ReadyUpdateDelegate: NSObject, SPUUpdaterDelegate {
+    private let onReady: (String, @escaping () -> Void) -> Void
+
+    init(onReady: @escaping (String, @escaping () -> Void) -> Void) {
+        self.onReady = onReady
+    }
+
+    /// Without this, a downloaded update waits until Evergreen quits, which a menu bar app rarely does.
+    /// Returning true hands the timing to `SelfUpdateInstaller`. Sparkle still installs on quit if that comes first.
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                 immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
+        onReady(item.displayVersionString, immediateInstallHandler)
+        return true
     }
 }

@@ -92,6 +92,12 @@ public actor EngineClient {
         return try config.automaticRuns && NativeState(directory: stateDirectory).due(at: Date(), config: config).isDue
     }
 
+    /// Holds the run lock so no run starts, for example while Evergreen replaces itself. Nil while a run is active
+    /// or the state folder can't be used.
+    public nonisolated func holdRunLock() -> RunLockHold? {
+        try? NativeState(directory: stateDirectory).holdLock()
+    }
+
     /// The engine rechecks the opt-in and uses the same run lock and date marker as the CLI.
     public func runAutomatically(scheduledFor: Date? = nil) async throws -> RunOutcome? {
         let result = try await invoke(.run, apply: true, automatic: true, scheduledFor: scheduledFor)

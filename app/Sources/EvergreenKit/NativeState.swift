@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 struct EngineFailure: LocalizedError, Equatable {
     let message: String
@@ -40,14 +41,27 @@ struct NativeState: Sendable {
         close(fd)
     }
 
+    /// Takes the run lock without waiting, for work that must not overlap a run. Nil while a run holds it.
+    func holdLock() throws -> RunLockHold? {
+        try lockIfFree().map(RunLockHold.init(descriptor:))
+    }
+
     private func acquireLock() throws -> Int32 {
+        guard let fd = try lockIfFree() else { throw EngineFailure("Another Evergreen run is active") }
+        return fd
+    }
+
+    private func lockIfFree() throws -> Int32? {
         try createDirectory(directory)
         let fd = open(directory.appendingPathComponent("run.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.posixError() }
         do {
             guard fchmod(fd, 0o600) == 0 else { throw Self.posixError() }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-                if errno == EWOULDBLOCK { throw EngineFailure("Another Evergreen run is active") }
+                if errno == EWOULDBLOCK {
+                    close(fd)
+                    return nil
+                }
                 throw Self.posixError()
             }
             return fd
@@ -162,4 +176,25 @@ struct NativeState: Sendable {
     }
 
     static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+}
+
+/// Evergreen's run lock. While it's held, no scheduled, command-line or in-app run can start.
+/// Exiting the process releases it too.
+public final class RunLockHold: Sendable {
+    private let descriptor: OSAllocatedUnfairLock<Int32?>
+
+    init(descriptor: Int32) {
+        self.descriptor = OSAllocatedUnfairLock(initialState: descriptor)
+    }
+
+    deinit { release() }
+
+    public func release() {
+        descriptor.withLock { descriptor in
+            guard let open = descriptor else { return }
+            _ = flock(open, LOCK_UN)
+            close(open)
+            descriptor = nil
+        }
+    }
 }

@@ -324,11 +324,23 @@ private struct GeneralSettingsView: View {
                         Text("Automatic installation is unavailable in this build.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                    } else if updater.automaticallyInstalls {
+                        Text("Evergreen installs its own updates while you’re not using it and no update is running, then reopens.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Button(AppUpdater.checkTitle, action: model.checkForEvergreenUpdates)
-                    .disabled(!model.canCheckForEvergreenUpdates)
-                    .accessibilityIdentifier("settings.checkForEvergreenUpdates")
+                if let version = model.selfUpdate.readyVersion {
+                    LabeledContent("Evergreen \(version) is ready to install") {
+                        Button("Install and Reopen", action: model.installEvergreenUpdateNow)
+                            .disabled(!model.selfUpdate.canInstallNow)
+                            .accessibilityIdentifier("settings.installEvergreenUpdate")
+                    }
+                } else {
+                    Button(AppUpdater.checkTitle, action: model.checkForEvergreenUpdates)
+                        .disabled(!model.canCheckForEvergreenUpdates)
+                        .accessibilityIdentifier("settings.checkForEvergreenUpdates")
+                }
                 if let message = model.evergreenUpdateAvailabilityMessage {
                     Text(message)
                         .font(.callout)

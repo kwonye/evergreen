@@ -112,7 +112,7 @@ final class AppModel {
         if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
     }
 
-    @ObservationIgnored private var hasStarted = false
+    @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var scheduleTask: Task<Void, Never>?
 
     var hasCompletedSetup: Bool { UserDefaults.standard.bool(forKey: DefaultsKey.setupCompleted) }
@@ -131,16 +131,29 @@ final class AppModel {
         UserDefaults.standard.set(true, forKey: DefaultsKey.setupCompleted)
     }
 
+    /// Starts the engine, the launch check, Evergreen's own updater and the schedule loop once. Every caller,
+    /// including the app delegate at launch, waits for the same start.
     func startIfNeeded() async {
-        guard !hasStarted else { return }
-        hasStarted = true
+        if startTask == nil { startTask = Task { await start() } }
+        await startTask?.value
+    }
+
+    private func start() async {
         await bootstrap()
         if launchOptions.snapshotDirectory == nil {
-            appUpdater = AppUpdater()
+            resignActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.lastInUse = Date() }
+            }
+            appUpdater = AppUpdater { [weak self] version, install in
+                self?.selfUpdate.ready(version: version, install: install)
+            }
             updates.checkOnLaunch()
             scheduleTask = Task { [weak self] in
                 while !Task.isCancelled, self != nil {
                     await self?.scheduler.runScheduledIfDue()
+                    self?.selfUpdate.installIfQuiet()
                     try? await Task.sleep(for: .seconds(30))
                 }
             }
@@ -198,6 +211,53 @@ final class AppModel {
         appUpdater?.check()
     }
 
+    /// Installs a downloaded Evergreen update once no run is in progress and nobody is using Evergreen.
+    @ObservationIgnored private(set) lazy var selfUpdate = SelfUpdateInstaller(
+        isApplying: { [unowned self] in isApplying },
+        isInUse: { [unowned self] in isInUse() },
+        holdRunLock: { [unowned self] in client?.holdRunLock() },
+        willInstall: { [unowned self] version, quietly in
+            if quietly { SelfUpdateRelaunch.record(version: version, windowOpen: mainWindow?.isVisible == true) }
+        })
+    @ObservationIgnored private weak var mainWindow: NSWindow?
+    @ObservationIgnored private var keepsWindowClosedAfterUpdate = false
+
+    /// After a background self-update, Sparkle reopens Evergreen and SwiftUI shows the main window. Put it away
+    /// again when it was closed before the update. Ordering it out keeps its views running, and reopening Evergreen
+    /// or choosing Open Evergreen shows it as usual.
+    func attachMainWindow(_ window: NSWindow) {
+        mainWindow = window
+        guard keepsWindowClosedAfterUpdate else { return }
+        keepsWindowClosedAfterUpdate = false
+        window.orderOut(nil)
+        // SwiftUI can order the window in after handing it over.
+        Task { @MainActor in
+            for _ in 0..<20 {
+                if window.isVisible {
+                    window.orderOut(nil)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    @ObservationIgnored private var lastInUse = Date()
+    @ObservationIgnored private var resignActiveObserver: NSObjectProtocol?
+
+    /// Evergreen counts as in use while it's the active app, for a minute after someone switches away, and for a
+    /// minute after launch, so it never reopens itself under someone who just opened it or just looked at it.
+    func isInUse(now: Date = Date(), isActive: Bool = NSApp.isActive) -> Bool {
+        if isActive { lastInUse = now }
+        return now.timeIntervalSince(lastInUse) < Self.inUseGrace
+    }
+
+    static let inUseGrace: TimeInterval = 60
+
+    func installEvergreenUpdateNow() {
+        selfUpdate.installNow()
+    }
+
     @ObservationIgnored private(set) lazy var config = ConfigModel(store: configStore, app: self)
     @ObservationIgnored private(set) lazy var updates = UpdatesModel(app: self)
     @ObservationIgnored private(set) lazy var inventory = InventoryModel(app: self)
@@ -226,6 +286,10 @@ final class AppModel {
         // Without Homebrew in its usual place, Packages and All Updates come back once the full check finds a manager.
         requestedSelection = selection
         if (selection == .packages || selection == .all) && !hasPackageManagers { selection = .updates }
+        if launchOptions.snapshotDirectory == nil {
+            keepsWindowClosedAfterUpdate = SelfUpdateRelaunch.keepsWindowClosed(
+                version: AppInfo(infoDictionary: Bundle.main.infoDictionary).shortVersion, defaults: defaults)
+        }
     }
 
     private static func migrateDaybreakPreferences(_ defaults: UserDefaults) {

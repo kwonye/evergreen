@@ -34,7 +34,7 @@ Evergreen asks apps to quit normally. It never force-quits, dismisses save dialo
 
 ## More help
 
-- **Update Evergreen itself:** In a release build, choose **Check for Evergreen Updates…** from the menu bar icon or the **Evergreen** menu. Go to **Settings → General → Evergreen Updates** to turn on automatic checks and, if you want, automatic installation. These controls update Evergreen itself; schedules for your other apps are separate.
+- **Update Evergreen itself:** Release builds check for a new version of Evergreen every day and install it automatically. Evergreen waits until no update is running and you haven’t used it for a minute, then installs the new version and reopens. If its window was closed, it stays closed. To install a downloaded version right away, choose **Install Evergreen … and Reopen** from the menu bar icon, or **Install and Reopen** in **Settings → General → Evergreen Updates**. You can also turn off automatic checks or installation there, and choose **Check for Evergreen Updates…** at any time. These controls update Evergreen itself; schedules for your other apps are separate. If your copy has no **Check for Evergreen Updates…** command, download the latest release once to get automatic updates.
 - **Use a script or an external scheduler, or migrate from Daybreak:** See the [command-line guide](docs/cli.md).
 - **Diagnose an update:** See [troubleshooting](docs/troubleshooting.md). When reporting an issue, include your macOS and Evergreen versions and what you saw. Keep private paths and reports out of public issues.
 
