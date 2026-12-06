@@ -120,6 +120,24 @@ struct NativeState: Sendable {
         return nil
     }
 
+    /// The first scheduled time after `now`, whether or not a run has claimed its date yet.
+    func nextScheduleSlot(after now: Date, config: EngineConfiguration) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = config.timeZone
+        let today = calendar.startOfDay(for: now)
+        for offset in 0...8 {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today),
+                  let slot = calendar.date(bySettingHour: config.hour, minute: config.minute, second: 0,
+                                           of: day, matchingPolicy: .nextTime, direction: .forward),
+                  calendar.isDate(slot, inSameDayAs: day), slot > now else { continue }
+            let weekday = calendar.component(.weekday, from: day)
+            if config.cadence == .daily
+                || (config.cadence == .weekdays && (2...6).contains(weekday))
+                || (config.cadence == .weekly && config.weekday.rawValue == weekday) { return slot }
+        }
+        return nil
+    }
+
     private var reminderURL: URL { directory.appendingPathComponent("schedule-reminder.json") }
 
     func scheduleReminder() throws -> ScheduleReminder? {

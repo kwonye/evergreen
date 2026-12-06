@@ -81,6 +81,9 @@ public struct EngineSettings: Sendable, Equatable {
     public var cadence: ScheduleCadence = .daily
     public var weekday: ScheduleWeekday = .monday
     public var automaticRuns = false
+    /// When a scheduled run is missed because the Mac was asleep, off or signed out, run it once you're back
+    /// instead of only reminding you.
+    public var catchUpMissedRuns = true
     public var scheduleScope: ScheduleScope = .apps
     public var timezone: String = EngineSettings.defaultTimezone
     public var quitTimeoutSeconds: Double = 60
@@ -235,7 +238,8 @@ public struct ConfigDocument: Sendable, Equatable {
         for (key, path) in [("restart_current", \EngineSettings.restartCurrent),
                             ("restart_unmanaged", \EngineSettings.restartUnmanaged),
                             ("direct_app_store_updates", \EngineSettings.directAppStoreUpdates),
-                            ("automatic_runs", \EngineSettings.automaticRuns)] {
+                            ("automatic_runs", \EngineSettings.automaticRuns),
+                            ("catch_up_missed_runs", \EngineSettings.catchUpMissedRuns)] {
             if let value = root[key] {
                 guard let flag = value.boolValue else { throw ConfigError.unexpectedType(key: key, expected: "true or false") }
                 settings[keyPath: path] = flag
@@ -265,6 +269,9 @@ public struct ConfigDocument: Sendable, Equatable {
         if settings.cadence != original.cadence { root["schedule_cadence"] = .string(settings.cadence.rawValue) }
         if settings.weekday != original.weekday { root["schedule_weekday"] = .int(settings.weekday.rawValue) }
         if settings.automaticRuns != original.automaticRuns { root["automatic_runs"] = .bool(settings.automaticRuns) }
+        if settings.catchUpMissedRuns != original.catchUpMissedRuns {
+            root["catch_up_missed_runs"] = .bool(settings.catchUpMissedRuns)
+        }
         if settings.scheduleScope != original.scheduleScope { root["schedule_scope"] = .string(settings.scheduleScope.rawValue) }
         if settings.timezone != original.timezone { root["timezone"] = .string(settings.timezone) }
         if settings.quitTimeoutSeconds != original.quitTimeoutSeconds {

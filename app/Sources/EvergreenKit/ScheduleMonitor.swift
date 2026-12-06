@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public struct ScheduleReminder: Codable, Equatable, Sendable {
@@ -8,6 +9,19 @@ public struct ScheduleReminder: Codable, Equatable, Sendable {
 
     static let window: TimeInterval = 30 * 60
     static let recheckInterval: TimeInterval = 15 * 60
+    /// A missed run doesn't start when the next scheduled run is this close; that run covers it.
+    static let catchUpLead: TimeInterval = 2 * 60 * 60
+}
+
+/// Whether someone is at the Mac: the signed-in session is on screen and unlocked, and the display is awake.
+/// A Mac at the lock screen, or awake for maintenance with its lid closed, doesn't count.
+public enum UserPresence {
+    public static func isAtMac() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
+        return CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
 }
 
 public struct ScheduleTick: Sendable {
@@ -30,6 +44,9 @@ extension EngineClient {
         guard config.automaticRuns, config.scheduleScope != .brew || Self.hasPackageManagers,
               let slot = try state.latestScheduleSlot(at: now, config: config) else { return false }
         if now.timeIntervalSince(slot) < ScheduleReminder.window { return true }
+        if config.catchUpMissedRuns {
+            return shouldCatchUp(slot, at: now, state: state, config: config, isPresent: UserPresence.isAtMac)
+        }
         guard let previous = try state.scheduleReminder(), previous.scheduledAt == slot, previous.scope == config.scheduleScope else {
             return configurationPredates(slot)
         }
@@ -62,15 +79,25 @@ extension EngineClient {
     }
 
     func serviceSchedule(clock: @Sendable () -> Date,
+                         isPresent: @Sendable () -> Bool = UserPresence.isAtMac,
+                         run: (@Sendable (Date) async throws -> RunOutcome?)? = nil,
                          findPending: @Sendable (ScheduleScope) async throws -> Int) async throws -> ScheduleTick {
         let config = try EngineConfiguration(url: configURL)
         let state = NativeState(directory: stateDirectory)
         let now = clock()
         guard config.automaticRuns, config.scheduleScope != .brew || Self.hasPackageManagers,
               let slot = try state.latestScheduleSlot(at: now, config: config) else { return ScheduleTick() }
+        let run = run ?? { [self] slot in try await runAutomatically(scheduledFor: slot) }
 
         if now.timeIntervalSince(slot) < ScheduleReminder.window {
-            return ScheduleTick(outcome: try await runAutomatically(scheduledFor: slot))
+            return ScheduleTick(outcome: try await run(slot))
+        }
+
+        // The Mac was asleep, off or signed out at the scheduled time. Run once the person is back; until then
+        // there's nothing to remind them about.
+        if config.catchUpMissedRuns {
+            guard shouldCatchUp(slot, at: now, state: state, config: config, isPresent: isPresent) else { return ScheduleTick() }
+            return ScheduleTick(outcome: try await run(slot))
         }
 
         let previous = try state.scheduleReminder()
@@ -94,6 +121,16 @@ extension EngineClient {
             try state.saveScheduleReminder(reminder)
             return ScheduleTick(reminder: count > 0 ? reminder : nil, shouldNotify: count > 0 && !alreadyNotified)
         }
+    }
+
+    /// Not when the schedule changed after the missed time (turning a schedule on at 9:00 shouldn't start the 8:00
+    /// run), and not when the next scheduled run comes soon enough to cover it.
+    private func shouldCatchUp(_ slot: Date, at now: Date, state: NativeState, config: EngineConfiguration,
+                               isPresent: () -> Bool) -> Bool {
+        guard configurationPredates(slot) else { return false }
+        if let next = state.nextScheduleSlot(after: now, config: config),
+           next.timeIntervalSince(now) < ScheduleReminder.catchUpLead { return false }
+        return isPresent()
     }
 
     private func configurationPredates(_ slot: Date) -> Bool {

@@ -150,6 +150,7 @@ final class AppModel {
                 self?.selfUpdate.ready(version: version, install: install)
             }
             updates.checkOnLaunch()
+            watchForReturn()
             scheduleTask = Task { [weak self] in
                 while !Task.isCancelled, self != nil {
                     await self?.scheduler.runScheduledIfDue()
@@ -158,6 +159,24 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    @ObservationIgnored private var returnObservers: [NSObjectProtocol] = []
+
+    /// A schedule missed while the Mac was asleep or locked runs when someone is back. The schedule loop would
+    /// notice within 30 seconds; these start the check right away on wake, unlock and fast user switching.
+    private func watchForReturn() {
+        let check: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in await self?.scheduler.runScheduledIfDue() }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        returnObservers = [
+            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: check),
+            workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main,
+                                  using: check),
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: check),
+        ]
     }
 
     /// Custom `--state-dir` (empty = engine default ~/Library/Application Support/Evergreen).

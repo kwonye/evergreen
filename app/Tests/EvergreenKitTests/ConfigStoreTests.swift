@@ -130,6 +130,19 @@ import Testing
         #expect(document.root["quit_timeout_seconds"] == .int(60))
     }
 
+    @Test func missedRunsCatchUpUnlessTurnedOff() throws {
+        var document = ConfigDocument()
+        let original = try document.settings()
+        #expect(original.catchUpMissedRuns)
+        var edited = original
+        edited.catchUpMissedRuns = false
+        try document.applySettings(edited, original: original)
+        #expect(document.root["catch_up_missed_runs"] == .bool(false))
+        #expect(try !document.settings().catchUpMissedRuns)
+        document.root["catch_up_missed_runs"] = .string("yes")
+        #expect(throws: ConfigError.self) { try document.settings() }
+    }
+
     @Test(arguments: [false, true]) func firstSetupOffersReviewableDefaults(hasPackageManagers: Bool) throws {
         var document = ConfigDocument()
         let original = try document.settings()

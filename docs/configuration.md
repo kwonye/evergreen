@@ -10,6 +10,7 @@ JSON, stored outside the repository. Unknown updater families are never treated 
   "schedule_cadence": "daily",
   "schedule_weekday": 2,
   "automatic_runs": false,
+  "catch_up_missed_runs": true,
   "schedule_scope": "apps",
   "quit_timeout_seconds": 60,
   "restart_current": true,
@@ -55,7 +56,7 @@ The due gate uses the configured wall-clock `hour`, `minute`, and `timezone`. `s
 
 `automatic_runs` opts in to scheduled updates. `schedule_scope` accepts `apps` (the default), `packages` (also written `brew`, its earlier name), or `both`. Apps covers eligible running apps and verified releases for installed apps, including closed apps. Packages covers eligible Homebrew formulae and casks and globally installed npm, pnpm, Yarn, Bun, uv, pipx, Cargo, Go and Composer packages. Evergreen shows the Packages scope choices when it finds at least one of these package managers.
 
-In **Settings → Schedule**, enable **Run in background when Evergreen is closed** to register a macOS login-session agent. macOS may ask for approval in Login Items. The agent runs while the user is signed in, even after quitting Evergreen. Automatic runs start within 30 minutes of the scheduled time. After that, Evergreen checks for pending updates in the selected scope and offers **Run Updates Now** if it can apply any. Enable missed-run notifications to get the same action in Notification Center.
+In **Settings → Schedule**, enable **Run in background when Evergreen is closed** to register a macOS login-session agent. macOS may ask for approval in Login Items. The agent runs while the user is signed in, even after quitting Evergreen. Automatic runs start within 30 minutes of the scheduled time. A run missed because the Mac was asleep, off, signed out or locked is caught up once: with `catch_up_missed_runs` (the default), it starts as soon as the display is awake and the session is unlocked. Evergreen checks at login, on wake and unlock, and at least once a minute while Evergreen or its background agent is running. Missed runs are combined into one, and none starts when the next scheduled run is less than two hours away or the schedule was changed after the missed time. With `catch_up_missed_runs` set to `false`, Evergreen instead checks for pending updates in the selected scope and offers **Run Updates Now** if it can apply any. Enable missed-run notifications to get the same action in Notification Center.
 
 CLI invocations using `--due` use the same scope and cadence regardless of the desktop opt-in. A late CLI invocation can run on the same eligible date. Use the same state directory so the CLI, app and background agent share the date gate.
 

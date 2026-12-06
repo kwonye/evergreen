@@ -8,6 +8,7 @@ struct EngineConfiguration: Sendable {
     let cadence: ScheduleCadence
     let weekday: ScheduleWeekday
     let automaticRuns: Bool
+    let catchUpMissedRuns: Bool
     let scheduleScope: ScheduleScope
     let quitTimeout: TimeInterval
     let restartCurrent: Bool
@@ -56,6 +57,7 @@ struct EngineConfiguration: Sendable {
         cadence = schedule.cadence
         weekday = schedule.weekday
         automaticRuns = schedule.automaticRuns
+        catchUpMissedRuns = schedule.catchUpMissedRuns
         scheduleScope = schedule.scheduleScope
         self.timeZone = timeZone
         timeZoneID = zone

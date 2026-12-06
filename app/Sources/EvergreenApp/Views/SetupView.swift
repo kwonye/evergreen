@@ -96,7 +96,7 @@ struct SetupView: View {
                         choice("Restart apps that are already up to date", detail: "Leave this off to keep current apps running.",
                                icon: "arrow.clockwise", value: $draft.restartCurrent)
                     case .routine:
-                        choice("Run scheduled updates", detail: "Updates can start during the 30 minutes after the time you choose.",
+                        choice("Run scheduled updates", detail: "Updates start at the time you choose, or when you’re back if your Mac was asleep or off.",
                                icon: "calendar", value: $draft.automaticRuns)
                         if draft.automaticRuns {
                             DisclosureGroup(isExpanded: $editingSchedule) {
@@ -274,10 +274,14 @@ struct ScheduleFields: View {
         Section {
             Toggle("Run scheduled updates", isOn: $draft.automaticRuns)
             ScheduleTimingFields(draft: $draft, hasPackageManagers: hasPackageManagers)
+            Toggle("Run missed updates when you’re back", isOn: $draft.catchUpMissedRuns)
+                .disabled(!draft.automaticRuns)
         } header: {
             Text("Schedule")
         } footer: {
-            Text("\(AppInfo.displayName) starts within 30 minutes of the scheduled time. If it misses that window, it reminds you when updates are ready.")
+            Text(draft.catchUpMissedRuns
+                 ? "\(AppInfo.displayName) starts within 30 minutes of the scheduled time. If your Mac was asleep, off or locked then, the run starts once it’s awake and unlocked, unless the next scheduled run is less than two hours away."
+                 : "\(AppInfo.displayName) starts within 30 minutes of the scheduled time. If it misses that window, it reminds you when updates are ready.")
         }
     }
 
