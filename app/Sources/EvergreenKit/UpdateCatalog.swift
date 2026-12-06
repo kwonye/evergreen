@@ -2,6 +2,48 @@ import Darwin
 import Foundation
 import os
 
+/// Live progress reported while an interactive update is running.
+public struct InstallProgress: Sendable, Equatable {
+    public enum Phase: String, Sendable, Equatable {
+        case preparing, downloading, verifying, installing, reopening
+
+        public var title: String {
+            switch self {
+            case .preparing: "Preparing…"
+            case .downloading: "Downloading…"
+            case .verifying: "Verifying…"
+            case .installing: "Installing…"
+            case .reopening: "Reopening…"
+            }
+        }
+    }
+
+    public let phase: Phase
+    public let fractionCompleted: Double?
+    public let bytesCompleted: Int64?
+    public let totalBytes: Int64?
+
+    public init(phase: Phase, fractionCompleted: Double? = nil, bytesCompleted: Int64? = nil, totalBytes: Int64? = nil) {
+        self.phase = phase
+        self.fractionCompleted = fractionCompleted
+        self.bytesCompleted = bytesCompleted
+        self.totalBytes = totalBytes
+    }
+
+    public var summary: String {
+        if phase == .downloading, let fractionCompleted {
+            let percent = Int((fractionCompleted * 100).rounded())
+            if let bytesCompleted, let totalBytes {
+                let done = ByteCountFormatter.string(fromByteCount: bytesCompleted, countStyle: .file)
+                let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                return "Downloading \(percent)% · \(done) / \(total)"
+            }
+            return "Downloading \(percent)%…"
+        }
+        return phase.title
+    }
+}
+
 /// An app install that failed after its report was saved. `recommendsHistory` is true only when the
 /// message already sends the person to History. Errors from before the report was saved stay untyped.
 public struct UpdateInstallFailure: LocalizedError, Equatable, Sendable {
@@ -43,6 +85,7 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     public internal(set) var action: Action?
     public internal(set) var detail = ""
     public internal(set) var offeredVersion = ""
+    public internal(set) var sourceLabel = ""
 
     public func withRunningStatus(_ isRunning: Bool) -> Self {
         var item = self
@@ -115,7 +158,22 @@ struct UpdateCatalog: Sendable {
 
     private var system: UpdateItem {
         UpdateItem(name: "macOS", bundleID: nil, path: nil, installedVersion: Self.installedOSVersion, isRunning: true,
-                   isMacAppStoreApp: false, repository: nil, status: .readyToCheck, action: .openSystemSettings)
+                   isMacAppStoreApp: false, repository: nil, status: .readyToCheck, action: .openSystemSettings,
+                   sourceLabel: "macOS Software Update")
+    }
+
+    private static func sourceLabel(for kind: UpdateBackend.Kind) -> String {
+        switch kind {
+        case .sparkle: "Sparkle Appcast"
+        case .homebrew: "Homebrew Cask"
+        case .appStore: "Mac App Store"
+        case .docker: "Docker Desktop Updater"
+        case .google: "Google Software Update"
+        case .microsoft: "Microsoft AutoUpdate"
+        case .command: "Custom Updater"
+        case .release: "Direct Release"
+        case .restart: "Built-in Updater"
+        }
     }
 
     private func repository(for app: ManagedApp) -> ReleaseRepository? {
@@ -186,21 +244,31 @@ struct UpdateCatalog: Sendable {
         case .app:
             item.status = .checkInApp
             item.action = .openApp
+            item.sourceLabel = "Built-in App Updater"
         case .releases(let sources):
             if let primary = sources.first {
                 item.repository = primary.repository ?? item.repository
                 item.action = primary.defaultAction
+                item.sourceLabel = primary.sourceLabel()
             } else {
                 item.status = .checkInApp
                 item.action = .openApp
+                item.sourceLabel = "Built-in App Updater"
             }
         case .store:
             item.action = .openStore
-        case .backend(let backend) where backend.kind == .google:
-            item.action = app.bundleID == "com.google.Chrome"
-                ? .openLink(URL(string: "chrome://settings/help")!)
-                : .openApp
-        default: break
+            item.sourceLabel = "Mac App Store"
+        case .microsoft:
+            item.sourceLabel = "Microsoft AutoUpdate"
+        case .backend(let backend):
+            item.sourceLabel = Self.sourceLabel(for: backend.kind)
+            if backend.kind == .google {
+                item.action = app.bundleID == "com.google.Chrome"
+                    ? .openLink(URL(string: "chrome://settings/help")!)
+                    : .openApp
+            }
+        case .system:
+            item.sourceLabel = "macOS Software Update"
         }
         return (item, route)
     }
@@ -238,12 +306,16 @@ struct UpdateCatalog: Sendable {
         return rows
     }
 
-    func install(_ target: UpdateItem) async throws -> UpdateItem {
+    func install(_ target: UpdateItem, progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
         guard geteuid() != 0, target.action == .install else {
             throw EngineFailure("This update needs to be opened in its updater.")
         }
+        progress?(InstallProgress(phase: .preparing))
         if target.path == nil, let package = target.brewPackage {
-            return try await state.withAsyncLock { try installPackage(package, target: target) }
+            return try await state.withAsyncLock {
+                progress?(InstallProgress(phase: .installing))
+                return try installPackage(package, target: target)
+            }
         }
         guard let path = target.path else { throw EngineFailure("This update needs to be opened in its updater.") }
         return try await state.withAsyncLock {
@@ -254,7 +326,7 @@ struct UpdateCatalog: Sendable {
             else { throw EngineFailure("This app changed. Check for updates again.") }
             let app = try fingerprinted(discovered)
             let route = try route(for: app, registries: registries)
-            if case .store = route { return try await installStoreApp(app, target: target) }
+            if case .store = route { return try await installStoreApp(app, target: target, progress: progress) }
             let backend: UpdateBackend
             let check: UpdateCheck
             var stagedRelease: StagedRelease?
@@ -287,9 +359,10 @@ struct UpdateCatalog: Sendable {
                 manual.repository = resolved.source.repository ?? manual.repository
                 manual.action = resolved.source.defaultAction
                 manual.detail = resolved.source.installFallbackDetail
+                manual.sourceLabel = resolved.source.sourceLabel(for: resolved.release)
                 guard resolved.release.version == target.offeredVersion else { return manual }
                 do {
-                    guard let staged = try await prepareRelease(resolved.release, for: app) else { return manual }
+                    guard let staged = try await prepareRelease(resolved.release, for: app, progress: progress) else { return manual }
                     stagedRelease = staged
                 } catch is UpdateRequiresApp {
                     manual.detail = "Evergreen couldn’t verify this update. " + manual.detail
@@ -326,6 +399,7 @@ struct UpdateCatalog: Sendable {
                 return result
             }
             guard check.state == .available else { throw EngineFailure("Couldn’t confirm an update.") }
+            progress?(InstallProgress(phase: .installing))
             let date = Date()
             let outcome = try applyConfirmed(app, using: backend, check: check)
             try state.save(NativeState.json([
@@ -345,7 +419,7 @@ struct UpdateCatalog: Sendable {
                                     installedVersion: outcome.after.isEmpty ? target.installedVersion : outcome.after,
                                     isRunning: target.isRunning, isMacAppStoreApp: target.isMacAppStoreApp,
                                     repository: target.repository,
-                                    status: .current, action: nil)
+                                    status: .current, action: nil, sourceLabel: target.sourceLabel)
                 if outcome.status == .unchanged || (outcome.status == .checkedAndRelaunched && outcome.updateOutcome != "no_update") {
                     result.status = .inconclusive
                     result.detail = "The updater finished. The installed version is unchanged."
@@ -369,11 +443,12 @@ struct UpdateCatalog: Sendable {
                           processes: app.processes, metadata: metadata, stale: false)
     }
 
-    private func prepareRelease(_ release: PublishedRelease, for app: ManagedApp) async throws -> StagedRelease? {
+    private func prepareRelease(_ release: PublishedRelease, for app: ManagedApp,
+                                progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> StagedRelease? {
         let installer = ReleaseInstaller(platform: platform, process: process)
         guard release.compare(to: app.metadata.version) == .orderedDescending,
               let artifact = release.artifact, let team = installer.publisher(of: app) else { return nil }
-        return try await installer.prepare(artifact, for: app, release: release, team: team)
+        return try await installer.prepare(artifact, for: app, release: release, team: team, progress: progress)
     }
 
     private func applyConfirmed(_ app: ManagedApp, using backend: UpdateBackend, check: UpdateCheck) throws -> AppOutcome {
@@ -437,7 +512,8 @@ struct UpdateCatalog: Sendable {
                    brewCanUpgrade: installed.canUpgrade,
                    installedVersion: installed.version, isRunning: false, isMacAppStoreApp: false,
                    repository: nil, status: installed.pinned ? .excluded : .readyToCheck, action: nil,
-                   detail: installed.pinned ? "Pinned in Homebrew." : "")
+                   detail: installed.pinned ? "Pinned in Homebrew." : "",
+                   sourceLabel: installed.package.kind == .formula ? "Homebrew Formula" : "Homebrew Cask")
     }
 
     private func packageResult(_ target: UpdateItem, offers: [String: BrewPackages.Offer]?,
@@ -609,7 +685,8 @@ struct UpdateCatalog: Sendable {
         }
     }
 
-    private func installStoreApp(_ app: ManagedApp, target: UpdateItem) async throws -> UpdateItem {
+    private func installStoreApp(_ app: ManagedApp, target: UpdateItem,
+                                 progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
         guard config.directAppStoreUpdates, target.status == .available, canInstallStoreApp(app),
               let id = storeID(for: app).flatMap(UInt64.init) else {
             throw EngineFailure("Direct updates are unavailable for this copy. Open the App Store to update it.")
@@ -628,7 +705,9 @@ struct UpdateCatalog: Sendable {
         }
         var installerError: (any Error)?
         do {
+            progress?(InstallProgress(phase: .installing))
             try await NativeStoreUpdate.install(id: id, app: app, process: process)
+            progress?(InstallProgress(phase: .verifying))
             try platform.checkSignature(app, expectedTeam: signer)
             let installed = try BundleMetadata.read(app.path, observed: [])
             let receipt = try StoreReceipt(verified: StoreBundleInstaller.readReceipt(app.path + "/Contents/_MASReceipt/receipt"))
@@ -645,6 +724,7 @@ struct UpdateCatalog: Sendable {
             outcome.status = .updated
             outcome.verification = "The App Store bundle identity, signing team, receipt and newer version were checked."
             if wasRunning {
+                progress?(InstallProgress(phase: .reopening))
                 if try platform.current(app).isEmpty { try platform.relaunch(app) }
                 let (_, pids) = try platform.verify(app, since: date, target: installed.version)
                 outcome.newPIDs = pids
@@ -670,7 +750,7 @@ struct UpdateCatalog: Sendable {
         return UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
                           installedVersion: outcome.after, isRunning: wasRunning, isMacAppStoreApp: true,
                           repository: target.repository, status: .current, action: .openStore,
-                          detail: "Update installed.")
+                          detail: "Update installed.", sourceLabel: target.sourceLabel)
     }
 
     private func canInstallStoreApp(_ app: ManagedApp) -> Bool {
@@ -811,6 +891,7 @@ struct UpdateCatalog: Sendable {
                 let release = resolved.release
                 item.repository = source.repository ?? item.repository
                 item.action = source.defaultAction
+                item.sourceLabel = source.sourceLabel(for: release)
                 if let comparison = release.compare(to: item.installedVersion) {
                     if comparison == .orderedDescending {
                         item.status = source.updateStatus

@@ -16,6 +16,10 @@ struct MenuBarPanel: View {
         model.hasHomebrew ? model.updates.updateCount(in: .brew) : 0
     }
 
+    private var batchUpdateCount: Int {
+        model.updates.allBatchCandidates.count
+    }
+
     var body: some View {
         let runStatus = MenuBarRunStatus(isInstalling: model.updates.installingID != nil,
                                          isChecking: model.updates.isChecking,
@@ -62,6 +66,15 @@ struct MenuBarPanel: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
+                if batchUpdateCount > 0 {
+                    menuRow("Update All…", icon: "arrow.down.circle.fill", badge: batchUpdateCount, accent: true) {
+                        model.pendingCombinedBatch = true
+                        showWindow(pendingAppUpdates > 0 ? .updates : .brew)
+                    }
+                    .disabled(!model.updates.canCheck)
+                    .accessibilityIdentifier("menuBar.updateAll")
+                }
+
                 menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: pendingAppUpdates > 0 ? pendingAppUpdates : nil) {
                     showWindow(.updates)
                 }

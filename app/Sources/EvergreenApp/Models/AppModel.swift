@@ -39,9 +39,9 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
 
     var shortcut: Character {
         switch self {
-        case .updates: "5"
-        case .brew: "6"
-        case .whitelist: "2"
+        case .updates: "1"
+        case .brew: "2"
+        case .whitelist: "3"
         case .history: "4"
         }
     }
@@ -149,9 +149,16 @@ final class AppModel {
 
     var stateDirectory: URL { HistoryStore.resolveStateDirectory(preference: stateDirectoryPath) }
 
-    /// Incremented to ask the main window to open Settings (used by the snapshot QA mode).
+    /// Incremented to ask the main window to open Settings (used by the snapshot QA mode and sidebar schedule pill).
     var settingsRequest = 0
+    var requestedSettingsTab: String?
     var whitelistAddRequest = 0
+    var pendingCombinedBatch = false
+
+    func openSettings(tab: String? = nil) {
+        requestedSettingsTab = tab
+        settingsRequest += 1
+    }
 
     private(set) var engineState: EngineState = .loading
     private(set) var hasHomebrew = EngineClient.hasHomebrew

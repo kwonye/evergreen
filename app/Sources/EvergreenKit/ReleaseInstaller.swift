@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import EvergreenArchive
 import Foundation
+import os
 import Security
 
 struct PublishedRelease: Sendable {
@@ -222,20 +223,30 @@ struct ReleaseInstaller: Sendable {
             && code.map { SecStaticCodeCheckValidity($0, flags, requirement) == errSecSuccess } == true
     }
 
-    func prepare(_ artifact: ReleaseArtifact, for app: ManagedApp, release: PublishedRelease, team: String) async throws -> StagedRelease {
+    func prepare(
+        _ artifact: ReleaseArtifact,
+        for app: ManagedApp,
+        release: PublishedRelease,
+        team: String,
+        progress: (@Sendable (InstallProgress) -> Void)? = nil
+    ) async throws -> StagedRelease {
+        progress?(InstallProgress(phase: .downloading))
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 15 * 60
-        let session = URLSession(configuration: config)
+        let delegate = ReleaseDownloadDelegate(allowRedirects: artifact.checksum != .installedPublisher,
+                                               onProgress: progress)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (file, response) = try await session.download(for: URLRequest(url: artifact.url), delegate: ReleaseDownloadDelegate(allowRedirects: artifact.checksum != .installedPublisher))
+        let (file, response) = try await delegate.download(artifact.url, using: session)
         defer { try? FileManager.default.removeItem(at: file) }
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let url = response.url, ReleaseArtifact.isHTTPS(url) else {
             throw EngineFailure("Couldn’t download the update. Try again.")
         }
+        progress?(InstallProgress(phase: .verifying))
         try artifact.verify(file)
         return try stage(file, format: artifact.format, for: app, release: release, team: team)
     }
@@ -348,15 +359,107 @@ struct ReleaseInstaller: Sendable {
     }
 }
 
-final class ReleaseDownloadDelegate: NSObject, URLSessionTaskDelegate {
-    private let allowRedirects: Bool
+final class ReleaseDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<(URL, URLResponse), any Error>?
+        var downloadedFile: URL?
+        var moveError: (any Error)?
+        var lastReport: TimeInterval = 0
+        var task: URLSessionDownloadTask?
+        var cancelled = false
+    }
 
-    init(allowRedirects: Bool = true) { self.allowRedirects = allowRedirects }
+    private let allowRedirects: Bool
+    private let onProgress: (@Sendable (InstallProgress) -> Void)?
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(allowRedirects: Bool = true, onProgress: (@Sendable (InstallProgress) -> Void)? = nil) {
+        self.allowRedirects = allowRedirects
+        self.onProgress = onProgress
+    }
+
+    func download(_ url: URL, using session: URLSession) async throws -> (URL, URLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.downloadTask(with: URLRequest(url: url))
+                let alreadyCancelled = state.withLock { state -> Bool in
+                    state.continuation = continuation
+                    state.task = task
+                    return state.cancelled
+                }
+                if alreadyCancelled {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            let task = state.withLock { state -> URLSessionDownloadTask? in
+                state.cancelled = true
+                return state.task
+            }
+            task?.cancel()
+        }
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
         guard allowRedirects, let url = request.url, ReleaseArtifact.isHTTPS(url) else { return nil }
         return request
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard let onProgress else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldReport = state.withLock { state -> Bool in
+            let done = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite
+            if !done && now - state.lastReport < 0.1 { return false }
+            state.lastReport = now
+            return true
+        }
+        guard shouldReport else { return }
+        let expected: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
+        let fraction: Double? = expected.map { min(max(Double(totalBytesWritten) / Double($0), 0), 1) }
+        onProgress(InstallProgress(phase: .downloading, fractionCompleted: fraction,
+                                   bytesCompleted: totalBytesWritten, totalBytes: expected))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("evergreen-download-\(UUID().uuidString)")
+        do {
+            try FileManager.default.moveItem(at: location, to: destination)
+            state.withLock { $0.downloadedFile = destination }
+        } catch {
+            state.withLock { $0.moveError = error }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let result = state.withLock { state -> (CheckedContinuation<(URL, URLResponse), any Error>?, URL?, (any Error)?, Bool) in
+            let cont = state.continuation
+            state.continuation = nil
+            state.task = nil
+            return (cont, state.downloadedFile, state.moveError, state.cancelled)
+        }
+        guard let continuation = result.0 else {
+            if let file = result.1 { try? FileManager.default.removeItem(at: file) }
+            return
+        }
+        if result.3 || (error as? URLError)?.code == .cancelled {
+            if let file = result.1 { try? FileManager.default.removeItem(at: file) }
+            continuation.resume(throwing: CancellationError())
+        } else if let error {
+            if let file = result.1 { try? FileManager.default.removeItem(at: file) }
+            continuation.resume(throwing: error)
+        } else if let moveError = result.2 {
+            continuation.resume(throwing: moveError)
+        } else if let file = result.1, let response = task.response {
+            continuation.resume(returning: (file, response))
+        } else {
+            continuation.resume(throwing: EngineFailure("Couldn’t download the update. Try again."))
+        }
     }
 }
 

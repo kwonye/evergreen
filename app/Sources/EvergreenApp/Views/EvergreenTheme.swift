@@ -75,6 +75,7 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
     let subtitle: String?
     var titleAccessibilityID: String?
     var progress: (current: Int, total: Int)?
+    var progressFraction: Double?
     var isBusy = false
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let footer: () -> Footer
@@ -100,18 +101,19 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .modifier(OptionalAccessibilityID(id: titleAccessibilityID))
-                    if let progress {
-                        ProgressView(value: Double(max(progress.current - 1, 0)), total: Double(max(progress.total, 1)))
-                            .progressViewStyle(.linear)
-                            .tint(.white)
-                            .frame(maxWidth: 260)
-                            .padding(.top, 4)
-                            .accessibilityLabel("Update progress")
-                    } else if let subtitle, !subtitle.isEmpty {
+                    if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(.white.opacity(0.78))
                             .lineLimit(2)
+                    }
+                    if let fraction = resolvedProgressFraction {
+                        ProgressView(value: min(max(fraction, 0), 1), total: 1)
+                            .progressViewStyle(.linear)
+                            .tint(.white)
+                            .frame(maxWidth: 280)
+                            .padding(.top, 4)
+                            .accessibilityLabel("Update progress")
                     }
                 }
                 Spacer(minLength: 12)
@@ -138,17 +140,28 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
             )
         }
     }
+
+    private var resolvedProgressFraction: Double? {
+        if let progress {
+            let total = Double(max(progress.total, 1))
+            let completed = Double(max(progress.current - 1, 0))
+            let step = min(max(progressFraction ?? 0, 0), 1)
+            return (completed + step) / total
+        }
+        return progressFraction
+    }
 }
 
 extension EvergreenHeroBanner where Footer == EmptyView {
     init(eyebrow: String, title: String, subtitle: String?, titleAccessibilityID: String? = nil,
-         progress: (current: Int, total: Int)? = nil, isBusy: Bool = false,
+         progress: (current: Int, total: Int)? = nil, progressFraction: Double? = nil, isBusy: Bool = false,
          @ViewBuilder trailing: @escaping () -> Trailing) {
         self.eyebrow = eyebrow
         self.title = title
         self.subtitle = subtitle
         self.titleAccessibilityID = titleAccessibilityID
         self.progress = progress
+        self.progressFraction = progressFraction
         self.isBusy = isBusy
         self.trailing = trailing
         self.footer = { EmptyView() }

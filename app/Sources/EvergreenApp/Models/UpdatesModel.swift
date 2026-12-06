@@ -16,8 +16,26 @@ final class UpdatesModel {
         }
     }
 
+    struct RowFailure: Equatable {
+        let message: String
+        let recommendsHistory: Bool
+        let offersAppStore: Bool
+    }
+
+    struct RecentUpdate: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let path: String?
+        let isBrew: Bool
+        let isFormula: Bool
+        let fromVersion: String
+        let toVersion: String
+        let updatedAt: Date
+    }
+
     @ObservationIgnored private unowned let app: AppModel
     @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
     @ObservationIgnored private weak var cacheClient: EngineClient?
     @ObservationIgnored private var recentCheck: UpdateCheckCache?
     @ObservationIgnored private var launchCheckStarted = false
@@ -27,6 +45,11 @@ final class UpdatesModel {
     private(set) var isChecking = false
     private(set) var installingID: String?
     private(set) var installingScope: Scope?
+    private(set) var installProgress: InstallProgress?
+    private(set) var queuedItems: [UpdateItem] = []
+    private(set) var isStoppingBatch = false
+    private(set) var rowFailures: [String: RowFailure] = [:]
+    private(set) var recentUpdates: [RecentUpdate] = []
     private var batchProgress: (current: Int, total: Int)?
     private(set) var checkedAt: Date?
     /// The alert on screen. Its actions belong to this one message, so dismissing the alert
@@ -49,6 +72,20 @@ final class UpdatesModel {
 
     var isBusy: Bool { isChecking || state.isLoading || installingID != nil }
     var canCheck: Bool { !isBusy && app.isEngineReady && !app.scheduler.isBusy }
+    var hasPendingQueue: Bool { !queuedItems.isEmpty }
+    var canStopAfterCurrent: Bool {
+        installingID != nil && !isStoppingBatch && ((batchProgress.map { $0.current < $0.total } == true) || !queuedItems.isEmpty)
+    }
+
+    func isQueued(_ id: String) -> Bool {
+        queuedItems.contains { $0.id == id }
+    }
+
+    func canQueue(_ item: UpdateItem) -> Bool {
+        item.action == .install && (app.isEngineReady || installingID != nil) && !app.scheduler.isBusy
+            && !isChecking && !state.isLoading && installingID != item.id && !isQueued(item.id)
+    }
+
     func batchProgress(in scope: Scope) -> (current: Int, total: Int)? {
         installingScope == scope ? batchProgress : nil
     }
@@ -59,6 +96,42 @@ final class UpdatesModel {
     }
     func batchCandidates(in scope: Scope) -> [UpdateItem] {
         items.filter { scope.includes($0) && ($0.status == .available || $0.status == .newerRelease) && $0.action == .install }
+    }
+    var allBatchCandidates: [UpdateItem] {
+        batchCandidates(in: .software) + (app.hasHomebrew ? batchCandidates(in: .brew) : [])
+    }
+
+    func recentUpdates(in scope: Scope) -> [RecentUpdate] {
+        recentUpdates.filter { scope == .brew ? $0.isBrew : !$0.isBrew }
+    }
+
+    func clearRecentUpdates(in scope: Scope) {
+        recentUpdates.removeAll { scope == .brew ? $0.isBrew : !$0.isBrew }
+    }
+
+    func dismissFailure(for id: String) {
+        rowFailures.removeValue(forKey: id)
+    }
+
+    func dequeue(_ id: String) {
+        queuedItems.removeAll { $0.id == id }
+        if let current = batchProgress, current.total > current.current {
+            batchProgress = (current.current, max(current.current, current.total - 1))
+        }
+    }
+
+    func cancelCurrentInstall() {
+        isStoppingBatch = true
+        queuedItems.removeAll()
+        activeInstallTask?.cancel()
+    }
+
+    func stopAfterCurrent() {
+        isStoppingBatch = true
+        queuedItems.removeAll()
+        if let current = batchProgress {
+            batchProgress = (current.current, current.current)
+        }
     }
 
     func load() async {
@@ -160,6 +233,21 @@ final class UpdatesModel {
     }
 
     func install(_ item: UpdateItem) async {
+        await enqueue(item)
+    }
+
+    func enqueue(_ item: UpdateItem) async {
+        guard canQueue(item) else { return }
+        rowFailures.removeValue(forKey: item.id)
+        if installingID != nil {
+            queuedItems.append(item)
+            if let current = batchProgress {
+                batchProgress = (current.current, current.total + 1)
+            } else {
+                batchProgress = (1, 1 + queuedItems.count)
+            }
+            return
+        }
         await install([item], asBatch: false)
     }
 
@@ -168,9 +256,30 @@ final class UpdatesModel {
         await install(approved.filter { current.contains($0.id) }, asBatch: true)
     }
 
+    func installSelection(_ approved: [UpdateItem]) async {
+        let current = Set(allBatchCandidates.map(\.id))
+        let selected = approved.filter { current.contains($0.id) }
+        guard !selected.isEmpty else { return }
+        await install(selected, asBatch: selected.count > 1)
+    }
+
     private func install(_ targets: [UpdateItem], asBatch: Bool) async {
         guard canCheck, let first = targets.first, first.action == .install, let client = app.client else { return }
-        await performInstall(targets, asBatch: asBatch) { try await client.installUpdate($0) }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performInstall(targets, asBatch: asBatch) { [weak self] target in
+                try await client.installUpdate(target) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        if self?.installingID == target.id {
+                            self?.installProgress = progress
+                        }
+                    }
+                }
+            }
+        }
+        activeInstallTask = task
+        await task.value
+        activeInstallTask = nil
     }
 
     func performInstall(_ targets: [UpdateItem], asBatch: Bool,
@@ -178,28 +287,71 @@ final class UpdatesModel {
         guard let first = targets.first else { return }
         installingScope = Scope.brew.includes(first) ? .brew : .software
         installingID = first.id
+        installProgress = InstallProgress(phase: .preparing)
+        isStoppingBatch = false
         error = nil
         defer {
             installingID = nil
             installingScope = nil
+            installProgress = nil
             batchProgress = nil
+            queuedItems.removeAll()
+            isStoppingBatch = false
         }
+        var pending = targets
+        var completed = 0
+        var isBatchRun = asBatch
         var messages: [String] = []
         var offersAppStore = false
         var offersHistory = false
-        for (index, item) in targets.enumerated() {
+        while true {
+            let item: UpdateItem
+            if !pending.isEmpty {
+                item = pending.removeFirst()
+            } else if !isStoppingBatch, !queuedItems.isEmpty {
+                item = queuedItems.removeFirst()
+                isBatchRun = true
+            } else {
+                break
+            }
+
+            installingScope = Scope.brew.includes(item) ? .brew : .software
             installingID = item.id
-            if asBatch { batchProgress = (index + 1, targets.count) }
+            installProgress = InstallProgress(phase: .preparing)
+            rowFailures.removeValue(forKey: item.id)
+
+            let remainingCount = pending.count + queuedItems.count
+            if isBatchRun || remainingCount > 0 {
+                batchProgress = (completed + 1, completed + 1 + remainingCount)
+            } else {
+                batchProgress = nil
+            }
+
             do {
-                replace(try await installer(item))
+                let updated = try await installer(item)
+                replace(updated)
+                recordRecentUpdate(from: item, to: updated)
             } catch is CancellationError {
-                if asBatch { messages.append("Update All stopped. Any remaining apps can be updated later.") }
+                queuedItems.removeAll()
+                if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             } catch {
+                let recommendsHistory = (error as? UpdateInstallFailure)?.recommendsHistory == true
+                rowFailures[item.id] = RowFailure(
+                    message: error.localizedDescription,
+                    recommendsHistory: recommendsHistory,
+                    offersAppStore: item.isMacAppStoreApp
+                )
                 messages.append("\(item.name)\n\(error.localizedDescription)")
                 offersAppStore = offersAppStore || item.isMacAppStoreApp
                 // A batch can't point to one app's History, so only a single install offers it.
-                offersHistory = !asBatch && (error as? UpdateInstallFailure)?.recommendsHistory == true
+                offersHistory = !isBatchRun && recommendsHistory
+            }
+            completed += 1
+            if isStoppingBatch {
+                pending.removeAll()
+                queuedItems.removeAll()
+                break
             }
         }
         await app.history.refresh()
@@ -208,6 +360,23 @@ final class UpdatesModel {
             presentedError = PresentedError(message: messages.joined(separator: "\n\n"),
                                             offersAppStore: offersAppStore, offersHistory: offersHistory)
         }
+    }
+
+    private func recordRecentUpdate(from before: UpdateItem, to after: UpdateItem) {
+        guard after.status == .current else { return }
+        guard after.installedVersion != before.installedVersion || after.detail == "Update installed." else { return }
+        let entry = RecentUpdate(
+            id: after.id,
+            name: after.name,
+            path: after.path,
+            isBrew: after.brewPackage != nil,
+            isFormula: after.brewPackage?.kind == .formula,
+            fromVersion: before.installedVersion,
+            toVersion: after.installedVersion,
+            updatedAt: Date()
+        )
+        recentUpdates.removeAll { $0.id == entry.id }
+        recentUpdates.insert(entry, at: 0)
     }
 
     /// Dismisses the alert and opens the existing History overview without selecting a report.

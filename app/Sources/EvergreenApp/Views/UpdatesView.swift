@@ -7,19 +7,32 @@ struct UpdatesView: View {
     let model: UpdatesModel
     let config: ConfigModel
     let scope: UpdatesModel.Scope
+    var hasHomebrew: Bool = false
+    var pendingCombinedBatch: Binding<Bool> = .constant(false)
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
     @State private var filter: UpdatesFilter = .all
+    @State private var expandedIDs: Set<String> = []
     @State private var storeConfirmation: UpdateItem?
-    @State private var batchConfirmation: UpdateBatchPreview?
+    @State private var batchConfirmation: BatchReviewContext?
 
     private enum UpdatesFilter: String, Identifiable {
         case all, updates, appStore, current, manual, formulae, casks
         var id: String { rawValue }
     }
 
+    private struct BatchReviewContext: Identifiable {
+        let id = UUID()
+        let primaryScope: UpdatesModel.Scope
+        let primaryTargets: [UpdateItem]
+        let secondaryTargets: [UpdateItem]
+        let visibleIDs: Set<String>?
+        let initiallyIncludeSecondary: Bool
+    }
+
     private var isBrew: Bool { scope == .brew }
+    private var otherScope: UpdatesModel.Scope { isBrew ? .software : .brew }
     private var title: String { isBrew ? "Brew" : "Apps" }
     private var accessibilityPrefix: String { isBrew ? "brew" : "updates" }
     private var scopedItems: [UpdateItem] { model.items.filter(scope.includes) }
@@ -69,6 +82,7 @@ struct UpdatesView: View {
         let sections = isBrew ? brewSections : softwareSections
         let visibleSections = sections.filter { !$0.rows.isEmpty || ($0.headerAction != nil && search.isEmpty && filter == .all) }
         let hasRows = sections.contains { !$0.rows.isEmpty }
+        let recent = model.recentUpdates(in: scope)
 
         Group {
             if let error = model.state.errorMessage {
@@ -81,6 +95,13 @@ struct UpdatesView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
                         heroBanner(sections: sections)
+                        if !recent.isEmpty && search.isEmpty {
+                            RecentUpdatesCard(entries: recent) {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    model.clearRecentUpdates(in: scope)
+                                }
+                            }
+                        }
                         if !hasRows && !search.isEmpty {
                             EvergreenCard {
                                 ContentUnavailableView.search(text: search)
@@ -114,8 +135,20 @@ struct UpdatesView: View {
         }
         .navigationTitle(title)
         .searchable(text: $search, placement: .toolbar, prompt: isBrew ? "Package name, status, or action" : "App name, status, or action")
-        .onAppear(perform: refreshRunningApps)
-        .onChange(of: scope) { filter = .all }
+        .onAppear {
+            refreshRunningApps()
+            consumeCombinedBatchRequest()
+        }
+        .onChange(of: scope) {
+            filter = .all
+            expandedIDs.removeAll()
+        }
+        .onChange(of: pendingCombinedBatch.wrappedValue) { _, requested in
+            if requested { consumeCombinedBatchRequest() }
+        }
+        .onChange(of: model.state) {
+            consumeCombinedBatchRequest()
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification))
             .receive(on: RunLoop.main)) { _ in refreshRunningApps() }
@@ -132,14 +165,16 @@ struct UpdatesView: View {
         } message: { item in
             Text("Evergreen will refresh the App Store listing and update \(item.name). macOS handles authorization.")
         }
-        .sheet(item: $batchConfirmation) { preview in
+        .sheet(item: $batchConfirmation) { context in
             UpdateBatchReview(
-                title: batchTitle(count: preview.targets.count),
-                warning: batchWarning(for: preview.targets),
-                searchNotice: batchSearchNotice(outsideCount: preview.outsideSearchCount),
-                rows: preview.rows,
-                targetsByID: Dictionary(uniqueKeysWithValues: preview.targets.map { ($0.id, $0) }),
-                confirm: { Task { await model.installAll(preview.targets, in: scope) } }
+                primaryScope: context.primaryScope,
+                primaryTargets: context.primaryTargets,
+                secondaryTargets: context.secondaryTargets,
+                visibleIDs: context.visibleIDs,
+                initiallyIncludeSecondary: context.initiallyIncludeSecondary,
+                confirm: { selected in
+                    Task { await model.installSelection(selected) }
+                }
             )
         }
         .alert(title, isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
@@ -155,40 +190,94 @@ struct UpdatesView: View {
         }
     }
 
+    private func consumeCombinedBatchRequest() {
+        guard pendingCombinedBatch.wrappedValue, model.state == .loaded else { return }
+        pendingCombinedBatch.wrappedValue = false
+        openCombinedBatchReview()
+    }
+
+    private func openCombinedBatchReview() {
+        guard model.canCheck else { return }
+        refreshRunningApps()
+        let primary = model.batchCandidates(in: scope).map(withLiveRunningStatus)
+        let secondary = hasHomebrew ? model.batchCandidates(in: otherScope).map(withLiveRunningStatus) : []
+        guard !primary.isEmpty || !secondary.isEmpty else { return }
+        batchConfirmation = BatchReviewContext(
+            primaryScope: scope,
+            primaryTargets: primary,
+            secondaryTargets: secondary,
+            visibleIDs: nil,
+            initiallyIncludeSecondary: !secondary.isEmpty
+        )
+    }
+
     // MARK: - Hero Banner
 
     private func heroBanner(sections: [ResultSection]) -> some View {
         let batchCount = model.batchCandidates(in: scope).count
+        let isInstallingInScope = model.installingScope == scope
+        let fraction = isInstallingInScope ? model.installProgress?.fractionCompleted : nil
+
         return EvergreenHeroBanner(
             eyebrow: isBrew ? "Homebrew" : "Applications & macOS",
             title: summary,
             subtitle: heroSubtitle,
             titleAccessibilityID: "\(accessibilityPrefix).summary",
             progress: model.batchProgress(in: scope),
-            isBusy: model.isChecking
+            progressFraction: fraction,
+            isBusy: model.isChecking || (isInstallingInScope && fraction == nil && model.batchProgress(in: scope) == nil)
         ) {
-            HStack(spacing: 10) {
-                Button {
-                    Task { await model.check() }
-                } label: {
-                    Label("Check for Updates", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(HeroButtonStyle(prominent: false))
-                .disabled(!model.canCheck)
-                .accessibilityIdentifier("\(accessibilityPrefix).check")
+            if model.installingID != nil {
+                HStack(spacing: 10) {
+                    if model.canStopAfterCurrent {
+                        Button {
+                            model.stopAfterCurrent()
+                        } label: {
+                            Label("Stop After Current", systemImage: "stop.circle")
+                        }
+                        .buttonStyle(HeroButtonStyle(prominent: false))
+                        .accessibilityIdentifier("\(accessibilityPrefix).stopAfterCurrent")
+                    }
 
-                Button {
-                    let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
-                    guard !targets.isEmpty else { return }
-                    let visibleIDs = search.isEmpty ? nil : Set(sections.flatMap { $0.rows.map(\.item.id) })
-                    batchConfirmation = UpdateBatchPreview(targets: targets, visibleIDs: visibleIDs)
-                } label: {
-                    Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
-                          systemImage: "arrow.down.circle.fill")
+                    Button {
+                        model.cancelCurrentInstall()
+                    } label: {
+                        Label("Cancel", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: false))
+                    .accessibilityIdentifier("\(accessibilityPrefix).cancelInstall")
                 }
-                .buttonStyle(HeroButtonStyle(prominent: true))
-                .disabled(!model.canCheck || batchCount == 0)
-                .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await model.check() }
+                    } label: {
+                        Label("Check for Updates", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: false))
+                    .disabled(!model.canCheck)
+                    .accessibilityIdentifier("\(accessibilityPrefix).check")
+
+                    Button {
+                        let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
+                        guard !targets.isEmpty else { return }
+                        let secondary = hasHomebrew ? model.batchCandidates(in: otherScope).map(withLiveRunningStatus) : []
+                        let visibleIDs = search.isEmpty ? nil : Set(sections.flatMap { $0.rows.map(\.item.id) })
+                        batchConfirmation = BatchReviewContext(
+                            primaryScope: scope,
+                            primaryTargets: targets,
+                            secondaryTargets: secondary,
+                            visibleIDs: visibleIDs,
+                            initiallyIncludeSecondary: false
+                        )
+                    } label: {
+                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
+                              systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: true))
+                    .disabled(!model.canCheck || batchCount == 0)
+                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+                }
             }
         } footer: {
             if !scopedItems.isEmpty {
@@ -247,9 +336,16 @@ struct UpdatesView: View {
     }
 
     private var heroSubtitle: String? {
-        if model.batchProgress(in: scope) != nil { return nil }
+        if model.installingScope == scope, let installingID = model.installingID {
+            let name = model.items.first(where: { $0.id == installingID })?.name
+            let phase = model.installProgress?.summary ?? "Updating…"
+            let stopNote = model.isStoppingBatch ? " · Stopping after current" : ""
+            if let name { return "\(name) · \(phase)\(stopNote)" }
+            return "\(phase)\(stopNote)"
+        }
         if let active = model.installingScope, active != scope {
-            return active == .brew ? "Brew updates in progress" : "App updates in progress"
+            let phase = model.installProgress?.summary ?? "Updating…"
+            return (active == .brew ? "Brew update in progress · " : "App update in progress · ") + phase
         }
         if model.isChecking {
             return isBrew ? "Checking installed formulae and casks…" : "Checking installed apps, catalogs, and macOS…"
@@ -415,6 +511,8 @@ struct UpdatesView: View {
             ForEach(Array(result.rows.enumerated()), id: \.element.item.id) { index, presentation in
                 let item = presentation.item
                 let current = withLiveRunningStatus(item)
+                let exactWhitelist = current.bundleID.flatMap { config.exactEntry(for: $0) }
+                let matchedByPattern = current.bundleID.map { Whitelist.matches(patterns: config.patterns, bundleID: $0) } ?? false
                 if index > 0 {
                     Rectangle()
                         .fill(EvergreenTheme.rowDivider)
@@ -426,16 +524,60 @@ struct UpdatesView: View {
                     isRunning: current.isRunning,
                     location: item.path.flatMap { copies.contains($0) ? $0 : nil },
                     showSourceBadge: result.showSourceBadges,
-                    canInstall: model.canCheck
-                ) {
-                    if current.action == .install {
-                        Task { await model.install(current) }
-                    } else if current.action == .enableStoreUpdates {
-                        storeConfirmation = current
-                    } else {
-                        model.open(current)
+                    canInstall: model.canCheck,
+                    canQueue: model.canQueue(current),
+                    isAnotherInstalling: model.installingID != nil && model.installingID != current.id,
+                    isQueued: model.isQueued(current.id),
+                    installProgress: presentation.isInstalling ? model.installProgress : nil,
+                    failure: model.rowFailures[current.id],
+                    isExpanded: expandedIDs.contains(current.id),
+                    whitelistLabel: exactWhitelist != nil ? "Remove from Whitelist" : (matchedByPattern ? nil : "Add to Whitelist"),
+                    canEditWhitelist: config.canEdit && model.canCheck,
+                    onToggleExpand: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if expandedIDs.contains(current.id) {
+                                expandedIDs.remove(current.id)
+                            } else {
+                                expandedIDs.insert(current.id)
+                            }
+                        }
+                    },
+                    activate: {
+                        if current.action == .install {
+                            Task { await model.enqueue(current) }
+                        } else if current.action == .enableStoreUpdates {
+                            storeConfirmation = current
+                        } else {
+                            model.open(current)
+                        }
+                    },
+                    onCancelInstall: { model.cancelCurrentInstall() },
+                    onDequeue: { model.dequeue(current.id) },
+                    onRetry: { Task { await model.enqueue(current) } },
+                    onShowHistory: { model.showHistory() },
+                    onOpenAppStore: { model.openAppStore() },
+                    onDismissFailure: { model.dismissFailure(for: current.id) },
+                    onToggleWhitelist: current.path != nil && current.bundleID != nil ? {
+                        guard let id = current.bundleID else { return }
+                        if let exact = exactWhitelist {
+                            config.remove([exact.pattern], undoManager: undoManager)
+                        } else if !matchedByPattern {
+                            config.add(id, undoManager: undoManager)
+                        }
+                    } : nil,
+                    onRevealInFinder: current.path.map { path in
+                        { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                    },
+                    onCopyBundleID: current.bundleID.map { id in
+                        {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(id, forType: .string)
+                        }
+                    },
+                    onOpenRelease: current.repository.map { repo in
+                        { NSWorkspace.shared.open(repo.releasesURL) }
                     }
-                }
+                )
                 .contextMenu { appActions(for: current) }
                 .accessibilityIdentifier("\(accessibilityPrefix).row.\(item.bundleID ?? (item.brewPackage == nil ? "macos" : item.id))")
             }
@@ -443,28 +585,6 @@ struct UpdatesView: View {
     }
 
     // MARK: - Helpers & Actions
-
-    private func batchTitle(count: Int) -> String {
-        let item = isBrew ? "package" : "app"
-        return count == 1 ? "Update 1 \(item)?" : "Update \(count) \(item)s?"
-    }
-
-    private func batchSearchNotice(outsideCount: Int) -> String? {
-        guard outsideCount > 0 else { return nil }
-        let item = isBrew ? "package" : "app"
-        return "Includes \(outsideCount) \(outsideCount == 1 ? item : item + "s") outside the current search."
-    }
-
-    private func batchWarning(for targets: [UpdateItem]) -> String {
-        if isBrew {
-            return targets.contains(where: \.isRunning)
-                ? "Evergreen updates packages one at a time and may close and reopen running apps."
-                : "Evergreen updates the selected Homebrew packages one at a time."
-        }
-        let message = "Save your work first. Evergreen updates apps one at a time and may close and reopen running apps."
-        return targets.contains(where: \.isMacAppStoreApp)
-            ? message + " macOS may ask for administrator approval." : message
-    }
 
     private func refreshRunningApps() {
         runningApps = Set(NSWorkspace.shared.runningApplications.compactMap { app in
@@ -514,6 +634,106 @@ struct UpdatesView: View {
             }
             await model.install(withLiveRunningStatus(row))
         }
+    }
+}
+
+// MARK: - Updated This Session Card
+
+private struct RecentUpdatesCard: View {
+    let entries: [UpdatesModel.RecentUpdate]
+    let clear: () -> Void
+    @State private var isExpanded = true
+
+    var body: some View {
+        EvergreenCard {
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.callout)
+                            .foregroundStyle(EvergreenTheme.accent)
+                            .accessibilityHidden(true)
+                        Text("Updated this session")
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(entries.count)")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(EvergreenTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(EvergreenTheme.accent.opacity(0.13), in: Capsule())
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button("Clear", action: clear)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if isExpanded {
+                Rectangle()
+                    .fill(EvergreenTheme.rowDivider)
+                    .frame(height: 0.75)
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(EvergreenTheme.rowDivider)
+                            .frame(height: 0.5)
+                            .padding(.leading, 64)
+                    }
+                    HStack(spacing: 14) {
+                        if let path = entry.path {
+                            AppIconView(path: path, size: 32)
+                        } else {
+                            Image(systemName: entry.isFormula ? "terminal" : "shippingbox")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(EvergreenTheme.accent)
+                                .frame(width: 32, height: 32)
+                                .background(EvergreenTheme.accent.opacity(0.11),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .accessibilityHidden(true)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                            VersionDiffView(
+                                installed: entry.fromVersion,
+                                offered: entry.toVersion != entry.fromVersion ? entry.toVersion : nil,
+                                prefix: entry.isBrew ? (entry.isFormula ? "Formula" : "Cask") : nil
+                            )
+                        }
+                        Spacer(minLength: 8)
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text("Updated")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(EvergreenTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(EvergreenTheme.accent.opacity(0.11), in: Capsule())
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                }
+            }
+        }
+        .accessibilityIdentifier("updates.recentSession")
     }
 }
 
@@ -608,7 +828,26 @@ private struct UpdateCardRow: View {
     let location: String?
     let showSourceBadge: Bool
     let canInstall: Bool
+    let canQueue: Bool
+    let isAnotherInstalling: Bool
+    let isQueued: Bool
+    let installProgress: InstallProgress?
+    let failure: UpdatesModel.RowFailure?
+    let isExpanded: Bool
+    let whitelistLabel: String?
+    let canEditWhitelist: Bool
+    let onToggleExpand: () -> Void
     let activate: () -> Void
+    let onCancelInstall: () -> Void
+    let onDequeue: () -> Void
+    let onRetry: () -> Void
+    let onShowHistory: () -> Void
+    let onOpenAppStore: () -> Void
+    let onDismissFailure: () -> Void
+    let onToggleWhitelist: (() -> Void)?
+    let onRevealInFinder: (() -> Void)?
+    let onCopyBundleID: (() -> Void)?
+    let onOpenRelease: (() -> Void)?
 
     private var item: UpdateItem { presentation.item }
     private var isDirectUpgrade: Bool {
@@ -616,53 +855,206 @@ private struct UpdateCardRow: View {
             && (item.action == .install || item.action == .enableStoreUpdates)
     }
 
+    private var hasDetails: Bool {
+        !item.sourceLabel.isEmpty || item.bundleID != nil || item.path != nil || !item.detail.isEmpty || onOpenRelease != nil
+    }
+
     var body: some View {
-        HStack(spacing: 14) {
-            leadingIcon
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Button(action: { if hasDetails { onToggleExpand() } }) {
+                    HStack(spacing: 14) {
+                        leadingIcon
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Text(item.name)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    if showSourceBadge && item.isMacAppStoreApp {
-                        MicroBadge(title: "App Store", tint: .secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 7) {
+                                Text(item.name)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if showSourceBadge && item.isMacAppStoreApp {
+                                    MicroBadge(title: "App Store", tint: .secondary)
+                                }
+                                if item.status == .excluded {
+                                    MicroBadge(title: item.brewPackage != nil ? "Pinned" : "Whitelisted", tint: .secondary)
+                                }
+                            }
+
+                            VersionDiffView(
+                                installed: item.installedVersion,
+                                offered: (item.status == .available || item.status == .newerRelease) ? item.offeredVersion : nil,
+                                prefix: item.path == nil ? item.brewPackage.map { $0.kind == .formula ? "Formula" : "Cask" } : nil
+                            )
+
+                            if let location {
+                                Text((location as NSString).abbreviatingWithTildeInPath)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(location)
+                            }
+
+                            if !item.detail.isEmpty && !isDirectUpgrade {
+                                Text(item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: 8)
                     }
-                    if item.status == .excluded {
-                        MicroBadge(title: item.brewPackage != nil ? "Pinned" : "Whitelisted", tint: .secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                trailingControls
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .hoverRowHighlight()
+
+            if let failure {
+                inlineFailureBanner(failure)
+                    .padding(.leading, 64)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 10)
+            }
+
+            if isExpanded && hasDetails {
+                inlineDetailsDrawer
+                    .padding(.leading, 64)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineFailureBanner(_ failure: UpdatesModel.RowFailure) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(failure.message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    if item.action == .install {
+                        Button("Retry", action: onRetry)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!canQueue)
+                    }
+                    if failure.recommendsHistory {
+                        Button("Show History", action: onShowHistory)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    if failure.offersAppStore {
+                        Button("Open App Store", action: onOpenAppStore)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                 }
+            }
+            Spacer(minLength: 4)
+            Button(action: onDismissFailure) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss error")
+            .accessibilityLabel("Dismiss error")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.75)
+        )
+    }
 
-                VersionDiffView(
-                    installed: item.installedVersion,
-                    offered: (item.status == .available || item.status == .newerRelease) ? item.offeredVersion : nil,
-                    prefix: item.path == nil ? item.brewPackage.map { $0.kind == .formula ? "Formula" : "Cask" } : nil
-                )
-
-                if let location {
-                    Text((location as NSString).abbreviatingWithTildeInPath)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(location)
+    @ViewBuilder
+    private var inlineDetailsDrawer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                if !item.sourceLabel.isEmpty {
+                    detailField("Source", value: item.sourceLabel)
                 }
-
-                if !item.detail.isEmpty && !isDirectUpgrade {
-                    Text(item.detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                if let bundleID = item.bundleID {
+                    detailField("Bundle ID", value: bundleID, monospaced: true)
+                }
+                if let path = item.path {
+                    detailField("Location", value: (path as NSString).abbreviatingWithTildeInPath, help: path)
+                }
+                if let pkg = item.brewPackage {
+                    detailField("Package", value: "\(pkg.name) (\(pkg.kind == .formula ? "formula" : "cask"))", monospaced: true)
+                }
+                if !item.detail.isEmpty && isDirectUpgrade {
+                    detailField("Notes", value: item.detail)
                 }
             }
 
-            Spacer(minLength: 12)
-
-            trailingControls
+            if onToggleWhitelist != nil || onRevealInFinder != nil || onCopyBundleID != nil || onOpenRelease != nil {
+                HStack(spacing: 8) {
+                    if let label = whitelistLabel, let onToggleWhitelist {
+                        Button(label, action: onToggleWhitelist)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!canEditWhitelist)
+                    }
+                    if let onRevealInFinder {
+                        Button("Show in Finder", action: onRevealInFinder)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    if let onCopyBundleID {
+                        Button("Copy Bundle ID", action: onCopyBundleID)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    if let onOpenRelease {
+                        Button("View Releases", action: onOpenRelease)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .hoverRowHighlight()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(EvergreenTheme.rowDivider, lineWidth: 0.75)
+        )
+    }
+
+    private func detailField(_ label: String, value: String, monospaced: Bool = false, help: String? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 68, alignment: .leading)
+            Text(value)
+                .font(monospaced ? .caption.monospaced() : .caption)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(help ?? value)
+        }
     }
 
     @ViewBuilder
@@ -697,36 +1089,84 @@ private struct UpdateCardRow: View {
 
     @ViewBuilder
     private var trailingControls: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             if presentation.isInstalling {
-                HStack(spacing: 7) {
-                    ProgressView().controlSize(.small)
-                    Text("Updating…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if let fraction = installProgress?.fractionCompleted {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(installProgress?.summary ?? "Downloading…")
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            ProgressView(value: min(max(fraction, 0), 1))
+                                .progressViewStyle(.linear)
+                                .tint(EvergreenTheme.accent)
+                                .frame(width: 110)
+                        }
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text(installProgress?.summary ?? "Updating…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(action: onCancelInstall) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel update")
+                    .accessibilityLabel("Cancel update for \(item.name)")
                 }
+            } else if isQueued {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.fill")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("Queued")
+                        .font(.caption.weight(.medium))
+                    Button(action: onDequeue) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove from queue")
+                    .accessibilityLabel("Remove \(item.name) from queue")
+                }
+                .foregroundStyle(EvergreenTheme.accent)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4.5)
+                .background(EvergreenTheme.accent.opacity(0.11), in: Capsule())
             } else if isDirectUpgrade, let title = presentation.actionTitle {
+                let buttonTitle = (item.action == .install && isAnotherInstalling) ? "Queue" : title
+                let isButtonEnabled = item.action == .install ? canQueue : canInstall
                 Button(action: activate) {
-                    Text(title)
+                    Text(buttonTitle)
                         .frame(minWidth: 68)
                 }
                 .buttonStyle(RowPrimaryButtonStyle())
-                .disabled(!canInstall)
-                .accessibilityLabel("\(title) for \(item.name)")
+                .disabled(!isButtonEnabled)
+                .accessibilityLabel("\(buttonTitle) for \(item.name)")
             } else {
                 if shouldShowStatusChip {
                     statusChip
                 }
                 if let title = presentation.actionTitle {
+                    let buttonTitle = (item.action == .install && isAnotherInstalling) ? "Queue" : title
+                    let isButtonDisabled: Bool = {
+                        if item.action == .install { return !canQueue }
+                        if item.action == .enableStoreUpdates { return !canInstall }
+                        return false
+                    }()
                     Button(action: activate) {
-                        Text(title)
+                        Text(buttonTitle)
                             .lineLimit(1)
                             .frame(minWidth: 84)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .disabled((item.action == .install || item.action == .enableStoreUpdates) && !canInstall)
-                    .accessibilityLabel("\(title) for \(item.name)")
+                    .disabled(isButtonDisabled)
+                    .accessibilityLabel("\(buttonTitle) for \(item.name)")
                 }
             }
         }
@@ -794,25 +1234,109 @@ private struct MicroBadge: View {
 // MARK: - Batch Confirmation Sheet
 
 private struct UpdateBatchReview: View {
-    let title: String
-    let warning: String
-    let searchNotice: String?
-    let rows: [UpdateBatchPreview.Row]
-    let targetsByID: [String: UpdateItem]
-    let confirm: () -> Void
+    let primaryScope: UpdatesModel.Scope
+    let primaryTargets: [UpdateItem]
+    let secondaryTargets: [UpdateItem]
+    let visibleIDs: Set<String>?
+    let confirm: ([UpdateItem]) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var includeSecondary: Bool
+    @State private var skipRunning = false
+    @State private var excludedIDs: Set<String> = []
+
+    init(
+        primaryScope: UpdatesModel.Scope,
+        primaryTargets: [UpdateItem],
+        secondaryTargets: [UpdateItem],
+        visibleIDs: Set<String>?,
+        initiallyIncludeSecondary: Bool,
+        confirm: @escaping ([UpdateItem]) -> Void
+    ) {
+        self.primaryScope = primaryScope
+        self.primaryTargets = primaryTargets
+        self.secondaryTargets = secondaryTargets
+        self.visibleIDs = visibleIDs
+        self.confirm = confirm
+        _includeSecondary = State(initialValue: initiallyIncludeSecondary)
+    }
+
+    private var activeTargets: [UpdateItem] {
+        primaryTargets + (includeSecondary ? secondaryTargets : [])
+    }
+
+    private var preview: UpdateBatchPreview {
+        UpdateBatchPreview(targets: activeTargets, visibleIDs: includeSecondary ? nil : visibleIDs)
+    }
+
+    private var targetsByID: [String: UpdateItem] {
+        Dictionary(uniqueKeysWithValues: activeTargets.map { ($0.id, $0) })
+    }
+
+    private var selectedTargets: [UpdateItem] {
+        activeTargets.filter { !excludedIDs.contains($0.id) && (!skipRunning || !$0.isRunning) }
+    }
+
+    private var runningCount: Int {
+        activeTargets.count(where: \.isRunning)
+    }
+
+    private var hasMixedScopes: Bool {
+        let hasApps = selectedTargets.contains { $0.brewPackage == nil }
+        let hasBrew = selectedTargets.contains { $0.brewPackage != nil }
+        return hasApps && hasBrew
+    }
+
+    private var reviewTitle: String {
+        let count = selectedTargets.count
+        if count == 0 { return "Select updates to install" }
+        if hasMixedScopes {
+            return count == 1 ? "Update 1 item?" : "Update \(count) items?"
+        }
+        let onlyBrew = selectedTargets.allSatisfy { $0.brewPackage != nil }
+        let noun = onlyBrew ? "package" : "app"
+        return count == 1 ? "Update 1 \(noun)?" : "Update \(count) \(noun)s?"
+    }
+
+    private var warningText: String {
+        let hasRunning = selectedTargets.contains(where: \.isRunning)
+        let hasStore = selectedTargets.contains(where: \.isMacAppStoreApp)
+        if !hasRunning {
+            let base = "Evergreen updates selected items one at a time."
+            return hasStore ? base + " macOS may ask for administrator approval." : base
+        }
+        let base = "Save your work first. Evergreen updates items one at a time and may close and reopen running apps."
+        return hasStore ? base + " macOS may ask for administrator approval." : base
+    }
+
+    private var searchNotice: String? {
+        guard preview.outsideSearchCount > 0 else { return nil }
+        let item = primaryScope == .brew ? "package" : "app"
+        let count = preview.outsideSearchCount
+        return "Includes \(count) \(count == 1 ? item : item + "s") outside the current search."
+    }
+
+    private var secondaryLabel: String {
+        let noun = primaryScope == .brew ? "app" : "Brew"
+        return "Include \(secondaryTargets.count) \(noun) \(secondaryTargets.count == 1 ? "update" : "updates")"
+    }
+
+    private var allEligibleSelected: Bool {
+        let eligible = activeTargets.filter { !skipRunning || !$0.isRunning }
+        return !eligible.isEmpty && eligible.allSatisfy { !excludedIDs.contains($0.id) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(title)
+                Text(reviewTitle)
                     .font(.system(.title3, design: .serif))
                     .accessibilityAddTraits(.isHeader)
-                Text(warning)
+                Text(warningText)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
             if let searchNotice {
                 Label(searchNotice, systemImage: "line.3.horizontal.decrease.circle")
                     .font(.caption)
@@ -820,66 +1344,146 @@ private struct UpdateBatchReview: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("updateBatchReview.searchNotice")
             }
+
+            // Selection & scope controls
+            HStack(spacing: 12) {
+                Button(allEligibleSelected ? "Deselect All" : "Select All") {
+                    if allEligibleSelected {
+                        excludedIDs = Set(activeTargets.map(\.id))
+                    } else {
+                        excludedIDs.removeAll()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption.weight(.medium))
+
+                Spacer()
+
+                if runningCount > 0 {
+                    Toggle("Skip running (\(runningCount))", isOn: $skipRunning)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
+            }
+
+            if !secondaryTargets.isEmpty {
+                Toggle(secondaryLabel, isOn: $includeSecondary)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(EvergreenTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
             EvergreenCard {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        ForEach(Array(preview.rows.enumerated()), id: \.element.id) { index, row in
                             if index > 0 {
                                 Rectangle().fill(EvergreenTheme.rowDivider).frame(height: 0.5).padding(.leading, 48)
                             }
                             let target = targetsByID[row.id]
-                            HStack(spacing: 10) {
-                                if let path = target?.path {
-                                    AppIconView(path: path, size: 26)
+                            let skippedByRunning = skipRunning && (target?.isRunning == true)
+                            let isChecked = !skippedByRunning && !excludedIDs.contains(row.id)
+
+                            Button {
+                                guard !skippedByRunning else { return }
+                                if excludedIDs.contains(row.id) {
+                                    excludedIDs.remove(row.id)
                                 } else {
-                                    Image(systemName: target?.brewPackage?.kind == .formula ? "terminal" : "shippingbox")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 26, height: 26)
-                                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                                    excludedIDs.insert(row.id)
                                 }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.name).font(.callout.weight(.medium))
-                                    if let target {
-                                        VersionDiffView(
-                                            installed: target.installedVersion,
-                                            offered: target.offeredVersion,
-                                            prefix: row.packageKindLabel
-                                        )
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                        .font(.body)
+                                        .foregroundStyle(isChecked ? EvergreenTheme.accent : .secondary)
+                                        .accessibilityHidden(true)
+
+                                    if let path = target?.path {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            AppIconView(path: path, size: 26)
+                                            if target?.isRunning == true {
+                                                Circle()
+                                                    .fill(EvergreenTheme.accent)
+                                                    .frame(width: 7, height: 7)
+                                                    .overlay(Circle().stroke(EvergreenTheme.cardBackground, lineWidth: 1))
+                                                    .offset(x: 1, y: 1)
+                                            }
+                                        }
+                                    } else {
+                                        Image(systemName: target?.brewPackage?.kind == .formula ? "terminal" : "shippingbox")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 26, height: 26)
+                                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                                     }
-                                    if let location = row.location {
-                                        Text((location as NSString).abbreviatingWithTildeInPath)
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(row.name)
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            if includeSecondary && !secondaryTargets.isEmpty {
+                                                MicroBadge(title: target?.brewPackage != nil ? "Brew" : "App", tint: .secondary)
+                                            }
+                                        }
+                                        if let target {
+                                            VersionDiffView(
+                                                installed: target.installedVersion,
+                                                offered: target.offeredVersion,
+                                                prefix: row.packageKindLabel
+                                            )
+                                        }
+                                        if let location = row.location {
+                                            Text((location as NSString).abbreviatingWithTildeInPath)
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if skippedByRunning {
+                                        MicroBadge(title: "Running · skipped", tint: .orange)
+                                    } else if row.isOutsideSearch {
+                                        MicroBadge(title: "Outside search", tint: .secondary)
                                     }
                                 }
-                                Spacer()
-                                if row.isOutsideSearch {
-                                    MicroBadge(title: "Outside search", tint: .secondary)
-                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                                .opacity(skippedByRunning ? 0.5 : 1)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .buttonStyle(.plain)
                             .accessibilityElement(children: .combine)
+                            .accessibilityValue(isChecked ? "Selected" : "Not selected")
                         }
                     }
                 }
                 .frame(height: 250)
                 .accessibilityLabel("Updates to install")
             }
+
             HStack {
+                Text("\(selectedTargets.count) of \(activeTargets.count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Update All") {
+                Button(selectedTargets.count == activeTargets.count ? "Update All (\(selectedTargets.count))" : "Update \(selectedTargets.count)") {
+                    let chosen = selectedTargets
                     dismiss()
-                    confirm()
+                    confirm(chosen)
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(selectedTargets.isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)
-        .frame(width: 490)
+        .frame(width: 510)
     }
 }

@@ -22,7 +22,12 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 190, ideal: 214, max: 260)
             .safeAreaInset(edge: .top, spacing: 0) { SidebarBrandHeader() }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                EngineStatusFooter(model: model, openSettings: { openSettings() })
+                VStack(spacing: 6) {
+                    SidebarSchedulePill(settings: model.config.settings) {
+                        model.openSettings(tab: "schedule")
+                    }
+                    EngineStatusFooter(model: model, openSettings: { model.openSettings(tab: nil) })
+                }
             }
         } detail: {
             detail
@@ -104,9 +109,11 @@ struct ContentView: View {
         default:
             switch model.selection ?? .updates {
             case .updates:
-                UpdatesView(model: model.updates, config: model.config, scope: .software)
+                UpdatesView(model: model.updates, config: model.config, scope: .software,
+                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
             case .brew:
-                UpdatesView(model: model.updates, config: model.config, scope: .brew)
+                UpdatesView(model: model.updates, config: model.config, scope: .brew,
+                            hasHomebrew: model.hasHomebrew, pendingCombinedBatch: $model.pendingCombinedBatch)
             case .whitelist:
                 WhitelistView(config: model.config, inventory: model.inventory, addRequest: model.whitelistAddRequest)
             case .history:
@@ -143,6 +150,60 @@ private struct SidebarBrandHeader: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 6)
+    }
+}
+
+private struct SidebarSchedulePill: View {
+    let settings: EngineSettings
+    let action: () -> Void
+
+    private var scheduleText: String {
+        guard settings.automaticRuns else { return "Schedule off" }
+        var components = DateComponents()
+        components.hour = settings.hour
+        components.minute = settings.minute
+        let time = Calendar.current.date(from: components)?
+            .formatted(date: .omitted, time: .shortened)
+            ?? String(format: "%02d:%02d", settings.hour, settings.minute)
+        switch settings.cadence {
+        case .daily:
+            return "Daily · \(time)"
+        case .weekdays:
+            return "Weekdays · \(time)"
+        case .weekly:
+            let dayIndex = max(0, min(6, settings.weekday.rawValue - 1))
+            let day = Calendar.current.shortWeekdaySymbols[dayIndex]
+            return "\(day) · \(time)"
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "calendar.badge.clock")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(settings.automaticRuns ? EvergreenTheme.accent : .secondary)
+                    .accessibilityHidden(true)
+                Text(scheduleText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(settings.automaticRuns ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .hoverRowHighlight(cornerRadius: 10)
+        .padding(.horizontal, 10)
+        .help(settings.automaticRuns ? "Automatic updates: \(scheduleText). Click to edit schedule." : "Automatic updates are off. Click to configure a schedule.")
+        .accessibilityIdentifier("sidebar.schedule")
     }
 }
 

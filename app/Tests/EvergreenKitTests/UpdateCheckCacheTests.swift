@@ -37,4 +37,30 @@ struct UpdateCheckCacheTests {
         let excluded = item("1.0", running: true, status: .excluded, action: nil)
         #expect(snapshot.restore(into: [changed, excluded]) == [changed, excluded])
     }
+
+    @Test func restorePreservesSourceLabel() {
+        let cached = UpdateItem(name: "Example", bundleID: "example.app", path: "/Applications/Example.app",
+                                installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false,
+                                repository: nil, status: .available, action: .install,
+                                offeredVersion: "2.0", sourceLabel: "GitHub · example/app")
+        let snapshot = UpdateCheckCache(attemptedAt: Date(), checkedAt: Date(), items: [cached])
+        let inventory = UpdateItem(name: "Example", bundleID: "example.app", path: "/Applications/Example.app",
+                                   installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false,
+                                   repository: nil, status: .readyToCheck, action: nil,
+                                   sourceLabel: "Homebrew catalog")
+        let restored = snapshot.restore(into: [inventory])[0]
+        #expect(restored.sourceLabel == "GitHub · example/app")
+    }
+
+    @Test func installProgressSummaryFormatsPhasesAndDownloadBytes() {
+        #expect(InstallProgress(phase: .preparing).summary == "Preparing…")
+        #expect(InstallProgress(phase: .verifying).summary == "Verifying…")
+        #expect(InstallProgress(phase: .installing).summary == "Installing…")
+        #expect(InstallProgress(phase: .reopening).summary == "Reopening…")
+        #expect(InstallProgress(phase: .downloading, fractionCompleted: 0.42).summary == "Downloading 42%…")
+        let bytesSummary = InstallProgress(phase: .downloading, fractionCompleted: 0.5,
+                                           bytesCompleted: 50_000_000, totalBytes: 100_000_000).summary
+        #expect(bytesSummary.hasPrefix("Downloading 50% · "))
+        #expect(bytesSummary.contains("/"))
+    }
 }

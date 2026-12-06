@@ -38,6 +38,7 @@ public struct UpdateCheckCache: Codable, Sendable {
         let status: UpdateItem.Status
         let offeredVersion: String
         let detail: String
+        let sourceLabel: String?
         let action: Action
 
         init(_ item: UpdateItem) {
@@ -48,6 +49,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             status = item.status
             offeredVersion = item.offeredVersion
             detail = item.detail
+            sourceLabel = item.sourceLabel.isEmpty ? nil : item.sourceLabel
             switch item.action {
             case .enableStoreUpdates: action = .enableStoreUpdates
             case .install: action = .install
@@ -62,6 +64,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             result.status = status
             result.offeredVersion = offeredVersion
             result.detail = detail
+            if let sourceLabel, !sourceLabel.isEmpty { result.sourceLabel = sourceLabel }
             switch action {
             case .original: break
             case .enableStoreUpdates: result.action = item.isMacAppStoreApp ? .enableStoreUpdates : item.action

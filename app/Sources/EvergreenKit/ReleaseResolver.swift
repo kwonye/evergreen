@@ -53,6 +53,24 @@ enum ReleaseSource: Sendable {
         case .electron, .productJSON, .vendor: "Open the app to finish updating."
         }
     }
+
+    func sourceLabel(for release: PublishedRelease? = nil) -> String {
+        switch self {
+        case .github(let repo, _): return "GitHub · \(repo.name)"
+        case .electron: return "Electron feed"
+        case .productJSON: return "Signed product manifest"
+        case .vendor(.androidStudio): return "Android Studio release feed"
+        case .vendor(.firefox): return "Mozilla release feed"
+        case .publicCatalog:
+            if let artifact = release?.artifact {
+                switch artifact.checksum {
+                case .sha256, .sha512: return "Homebrew catalog · Checksum verified"
+                case .installedPublisher: return "Homebrew catalog · Publisher verified"
+                }
+            }
+            return "Homebrew catalog"
+        }
+    }
 }
 
 struct ResolvedRelease: Sendable {

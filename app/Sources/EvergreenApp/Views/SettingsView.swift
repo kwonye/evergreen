@@ -10,7 +10,8 @@ struct SettingsView: View {
 
     init(model: AppModel) {
         self.model = model
-        _tab = State(initialValue: model.launchOptions.settingsTab.flatMap(Tab.init(rawValue:)) ?? .general)
+        let initial = (model.requestedSettingsTab ?? model.launchOptions.settingsTab).flatMap(Tab.init(rawValue:)) ?? .general
+        _tab = State(initialValue: initial)
     }
 
     var body: some View {
@@ -29,6 +30,15 @@ struct SettingsView: View {
         }
         .frame(width: 580)
         .fixedSize(horizontal: false, vertical: true)
+        .onAppear(perform: applyRequestedTab)
+        .onChange(of: model.settingsRequest) { applyRequestedTab() }
+    }
+
+    private func applyRequestedTab() {
+        if let requested = model.requestedSettingsTab.flatMap(Tab.init(rawValue:)) {
+            tab = requested
+            model.requestedSettingsTab = nil
+        }
     }
 }
 
@@ -37,6 +47,7 @@ private struct BehaviorSettingsView: View {
     let model: AppModel
     let schedule: Bool
     @State private var draft = EngineSettings()
+    @State private var initialized = false
     @State private var saved = false
     @State private var saveError: String?
 
@@ -93,27 +104,44 @@ private struct BehaviorSettingsView: View {
             Section {
                 HStack {
                     if saved && !isDirty {
-                        Label("Saved", systemImage: "checkmark").foregroundStyle(.green).font(.callout)
+                        Label("Saved", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(EvergreenTheme.accent)
+                            .font(.callout)
+                    } else if isDirty && !problems.isEmpty {
+                        Text("Fix the errors above to save.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else if config.canEdit {
+                        Text("Changes save automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Revert") { draft = config.settings }
-                        .disabled(!isDirty)
-                    Button("Save") { save() }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .disabled(!isDirty || !problems.isEmpty || !config.canEdit)
+                    if isDirty {
+                        Button("Revert") { draft = config.settings }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
         .onAppear {
+            initialized = false
             config.reload()
             draft = config.settings
+            initialized = true
             if schedule { model.backgroundUpdates.refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if schedule { model.backgroundUpdates.refresh() }
         }
-        .onChange(of: draft) { saved = false }
+        .onChange(of: draft) {
+            guard initialized, draft != config.settings else { return }
+            if problems.isEmpty && config.canEdit {
+                save()
+            } else {
+                saved = false
+            }
+        }
         .alert("Couldn’t Save", isPresented: Binding(
             get: { saveError != nil }, set: { if !$0 { saveError = nil } })
         ) {
