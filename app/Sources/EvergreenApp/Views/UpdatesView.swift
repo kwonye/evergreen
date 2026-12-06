@@ -10,6 +10,7 @@ struct UpdatesView: View {
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
+    @State private var storeConfirmation: UpdateItem?
     @State private var batchConfirmation: UpdateBatchPreview?
 
     private var isBrew: Bool { scope == .brew }
@@ -76,6 +77,14 @@ struct UpdatesView: View {
         .onChange(of: config.patterns) { Task { await model.load() } }
         .onChange(of: model.canCheck) {
             if model.canCheck { Task { await model.load() } }
+        }
+        .alert("Enable in-app App Store updates?", isPresented: Binding(
+            get: { storeConfirmation != nil }, set: { if !$0 { storeConfirmation = nil } }
+        ), presenting: storeConfirmation) { item in
+            Button("Enable and Update") { enableStoreUpdates(target: item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("Evergreen will refresh the App Store listing and update \(item.name). macOS handles authorization.")
         }
         .sheet(item: $batchConfirmation) { preview in
             UpdateBatchReview(
@@ -251,6 +260,28 @@ struct UpdatesView: View {
         }
     }
 
+    private func enableStoreUpdates(target: UpdateItem? = nil) {
+        var settings = config.settings
+        settings.directAppStoreUpdates = true
+        guard config.save(settings: settings) else { return }
+        Task {
+            await model.check()
+            guard let target, model.error == nil else { return }
+            guard let row = model.items.first(where: { $0.id == target.id && $0.bundleID == target.bundleID }),
+                  row.action == .install, row.offeredVersion == target.offeredVersion else {
+                model.error = "The update offer for \(target.name) changed. Review the refreshed list."
+                return
+            }
+            await model.install(withLiveRunningStatus(row))
+        }
+    }
+
+    private func storeOptIn(for result: ResultSection) -> (() -> Void)? {
+        guard !config.settings.directAppStoreUpdates, config.canEdit, model.canCheck,
+              result.rows.contains(where: { $0.item.isMacAppStoreApp && $0.item.status == .available }) else { return nil }
+        return { enableStoreUpdates() }
+    }
+
     @ViewBuilder
     private func section(_ result: ResultSection) -> some View {
         if !result.rows.isEmpty || (result.headerAction != nil && search.isEmpty) {
@@ -258,7 +289,7 @@ struct UpdatesView: View {
             UpdateSection(title: result.title, hasRows: !result.rows.isEmpty,
                           defaults: UpdateSectionExpansion.Defaults(search: search, hasUpdates: result.rows.contains {
                               $0.item.status == .available || $0.item.status == .newerRelease
-                          }), headerAction: result.headerAction) {
+                          }), headerAction: result.headerAction, enableStoreUpdates: storeOptIn(for: result)) {
                 ForEach(result.rows, id: \.item.id) { presentation in
                     let item = presentation.item
                     let current = withLiveRunningStatus(item)
@@ -267,6 +298,8 @@ struct UpdatesView: View {
                                   canInstall: model.canCheck, activate: {
                         if current.action == .install {
                             Task { await model.install(current) }
+                        } else if current.action == .enableStoreUpdates {
+                            storeConfirmation = current
                         } else {
                             model.open(current)
                         }
@@ -348,6 +381,7 @@ private struct UpdateSection<Rows: View>: View {
     let hasRows: Bool
     let defaults: UpdateSectionExpansion.Defaults
     let headerAction: (title: String, run: () -> Void)?
+    let enableStoreUpdates: (() -> Void)?
     @ViewBuilder let rows: () -> Rows
     @State private var expansion = UpdateSectionExpansion()
 
@@ -377,6 +411,11 @@ private struct UpdateSection<Rows: View>: View {
                 } else {
                     Text(title)
                     Spacer()
+                }
+                if let enableStoreUpdates {
+                    Button("Enable In-App Updates", action: enableStoreUpdates)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
                 if let headerAction {
                     Button(headerAction.title, action: headerAction.run)
@@ -477,7 +516,7 @@ private struct UpdateListRow: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(item.action == .install && !canInstall)
+            .disabled((item.action == .install || item.action == .enableStoreUpdates) && !canInstall)
             .accessibilityLabel("\(title) for \(item.name)")
         } else {
             Color.clear.frame(height: 0).accessibilityHidden(true)

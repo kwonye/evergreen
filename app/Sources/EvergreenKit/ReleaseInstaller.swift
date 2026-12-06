@@ -8,6 +8,7 @@ import Security
 struct PublishedRelease: Sendable {
     let version: String
     let artifact: ReleaseArtifact?
+    var alternateBundleVersion: String? = nil
 }
 
 struct ReleaseArtifact: Sendable, Hashable {
@@ -15,6 +16,7 @@ struct ReleaseArtifact: Sendable, Hashable {
     enum Checksum: Hashable, Sendable {
         case sha256(String)
         case sha512(Data)
+        case installedPublisher
     }
 
     let url: URL
@@ -40,6 +42,15 @@ struct ReleaseArtifact: Sendable, Hashable {
             ? /(^|[._-])(arm64|aarch64|universal)($|[._-])/
             : /(^|[._-])(x64|x86_64|amd64|intel64|universal)($|[._-])/
         return stem.contains(marker)
+    }
+
+    /// Only the public cask catalog can explicitly declare an unpinned rolling archive.
+    init?(catalogURL url: URL, hash: String?, format: Format?) {
+        if hash == "no_check" {
+            self.init(url: url, checksum: .installedPublisher, format: format, size: nil)
+        } else {
+            self.init(url: url, sha256: hash, format: format)
+        }
     }
 
     init?(url: URL?, sha256: String?, format: Format? = nil, size: Int64? = nil) {
@@ -80,6 +91,7 @@ struct ReleaseArtifact: Sendable, Hashable {
             return hash.finalize()
         }
         switch checksum {
+        case .installedPublisher: break // The staged app is authenticated by publisher and exact version.
         case .sha256(let expected):
             guard try digest(SHA256()).map({ String(format: "%02x", $0) }).joined() == expected else { throw UpdateRequiresApp() }
         case .sha512(let expected):
@@ -98,8 +110,28 @@ struct ReleaseInstaller: Sendable {
         guard !app.isProtected, !app.metadata.version.isEmpty, !app.metadata.executable.isEmpty,
               !app.metadata.hints.contains("app-store"), canonicalPath(app.path) == app.path,
               ["/Applications", homeApps].contains(where: { parent == $0 || parent.hasPrefix($0 + "/") }),
-              access(parent, W_OK | X_OK) == 0, access(app.path, W_OK) == 0,
-              let team = try? platform.signer(app), Self.isDeveloperID(app.path, team: team) else { return nil }
+              access(parent, W_OK | X_OK) == 0, access(app.path, W_OK) == 0 else { return nil }
+        return Self.installedPublisher(of: app)
+    }
+
+    /// Read identity from the signed executable and sealed Info.plist. The incumbent is only
+    /// a replacement destination. Apps can add resources after installation, and Finder can
+    /// add metadata. The staged replacement still receives full resource and Gatekeeper checks.
+    static func installedPublisher(of app: ManagedApp) -> String? {
+        guard app.bundleID.wholeMatch(of: /[A-Za-z0-9.-]+/) != nil else { return nil }
+        let rule = """
+            anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "\(app.bundleID)"
+            """
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: app.path) as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSDoNotValidateResources), requirement) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.wholeMatch(of: /[A-Z0-9]{10}/) != nil else { return nil }
         return team
     }
 
@@ -117,7 +149,7 @@ struct ReleaseInstaller: Sendable {
             && code.map { SecStaticCodeCheckValidity($0, flags, requirement) == errSecSuccess } == true
     }
 
-    func prepare(_ artifact: ReleaseArtifact, for app: ManagedApp, version: String, team: String) async throws -> StagedRelease {
+    func prepare(_ artifact: ReleaseArtifact, for app: ManagedApp, version: String, team: String, alternateVersion: String? = nil) async throws -> StagedRelease {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
@@ -125,17 +157,17 @@ struct ReleaseInstaller: Sendable {
         config.timeoutIntervalForResource = 15 * 60
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
-        let (file, response) = try await session.download(for: URLRequest(url: artifact.url), delegate: ReleaseDownloadDelegate())
+        let (file, response) = try await session.download(for: URLRequest(url: artifact.url), delegate: ReleaseDownloadDelegate(allowRedirects: artifact.checksum != .installedPublisher))
         defer { try? FileManager.default.removeItem(at: file) }
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let url = response.url, ReleaseArtifact.isHTTPS(url) else {
             throw EngineFailure("Couldn’t download the update. Try again.")
         }
         try artifact.verify(file)
-        return try stage(file, format: artifact.format, for: app, version: version, team: team)
+        return try stage(file, format: artifact.format, for: app, version: version, team: team, alternateVersion: alternateVersion)
     }
 
-    func stage(_ file: URL, format: ReleaseArtifact.Format, for app: ManagedApp, version: String, team: String) throws -> StagedRelease {
+    func stage(_ file: URL, format: ReleaseArtifact.Format, for app: ManagedApp, version: String, team: String, alternateVersion: String? = nil) throws -> StagedRelease {
         try Task.checkCancellation()
         let files = FileManager.default
         let location = URL(fileURLWithPath: app.path, isDirectory: true)
@@ -150,7 +182,7 @@ struct ReleaseInstaller: Sendable {
         case .dmg: try copyDiskImage(file, to: copy, stagingDirectory: directory)
         case .zip: try unpackZip(file, to: copy, stagingDirectory: directory)
         }
-        let offered = try verifyBundle(at: copy, app: app, version: version, team: team)
+        let offered = try verifyBundle(at: copy, app: app, version: version, team: team, alternateVersion: alternateVersion)
         guard try process.run(["/usr/sbin/spctl", "--assess", "--type", "execute", copy.path], 60).exitCode == 0 else {
             throw UpdateRequiresApp()
         }
@@ -210,11 +242,11 @@ struct ReleaseInstaller: Sendable {
         return source
     }
 
-    private func verifyBundle(at url: URL, app: ManagedApp, version: String, team: String) throws -> String {
+    private func verifyBundle(at url: URL, app: ManagedApp, version: String, team: String, alternateVersion: String?) throws -> String {
         guard let info = try? BundleMetadata.info(url.path), info["CFBundlePackageType"] as? String == "APPL",
               info["CFBundleIdentifier"] as? String == app.bundleID,
               let offered = info["CFBundleShortVersionString"] as? String,
-              ReleaseRepository.compare(version, installed: offered) == .orderedSame,
+              (ReleaseRepository.compare(version, installed: offered) == .orderedSame || offered == alternateVersion),
               ReleaseRepository.compare(offered, installed: app.metadata.version) == .orderedDescending,
               let architectures = Bundle(url: url)?.executableArchitectures else { throw UpdateRequiresApp() }
         #if arch(arm64)
@@ -245,9 +277,13 @@ struct ReleaseInstaller: Sendable {
 }
 
 final class ReleaseDownloadDelegate: NSObject, URLSessionTaskDelegate {
+    private let allowRedirects: Bool
+
+    init(allowRedirects: Bool = true) { self.allowRedirects = allowRedirects }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
-        guard let url = request.url, ReleaseArtifact.isHTTPS(url) else { return nil }
+        guard allowRedirects, let url = request.url, ReleaseArtifact.isHTTPS(url) else { return nil }
         return request
     }
 }
@@ -266,7 +302,7 @@ struct StagedRelease: Sendable {
               try platform.current(app).isEmpty else {
             throw EngineFailure("This app changed. Check for updates again.")
         }
-        try platform.checkSignature(app, expectedTeam: team)
+        guard ReleaseInstaller.installedPublisher(of: app) == team else { throw UpdateRequiresApp() }
         guard try platform.current(app).isEmpty else {
             throw EngineFailure("This app opened. Check for updates again.")
         }

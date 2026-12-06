@@ -18,7 +18,7 @@ Press **⌘5** to open **Apps**, or **⌘6** to open **Brew** when Homebrew is a
 
 1. Open **Apps** to check installed apps. Evergreen checks on launch, and you can refresh the results with **Check for Updates** at the top of **Apps**, next to **Update All…**. If the button is dimmed, wait for Evergreen to finish starting up, loading results, checking for updates, installing an update, or handling a scheduled run. Checking never closes apps or installs anything.
 2. Choose an update to install it, or confirm **Update All…** to install eligible updates one at a time. In **History**, select **Latest run** under **All Runs** to read the report stored on your Mac. **No Runs Yet** means reports will appear after your first update or scheduled run.
-3. A **Newer release** with an **Update** button can be installed from Evergreen. Other releases link to the app or its release page.
+3. A **Newer release** with an **Update** button can be installed from Evergreen. For Mac App Store apps, choose **Update…** beside an eligible app and confirm **Enable and Update** the first time. Other releases link to the app or its release page.
 
 Evergreen can install compatible Sparkle and Electron releases, including ZIP-only Electron releases, and supports Google Chrome’s updater and Microsoft AutoUpdate. When Homebrew is installed, **Brew** lists updates to formulae and casks. System updates open **System Settings**. For eligible Mac App Store apps, you can opt in to installation in **Settings → Updates**. macOS may ask for administrator approval. Leave Docker Desktop updates off if you can’t interrupt its workloads.
 

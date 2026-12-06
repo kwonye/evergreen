@@ -22,7 +22,7 @@ struct UpdateRowPresentation {
     }
 
     var actionTitle: String? {
-        guard !isInstalling, let action = item.action, !hasHeaderAction || action == .install else { return nil }
+        guard !isInstalling, let action = item.action, !hasHeaderAction || action == .install || action == .enableStoreUpdates else { return nil }
         return action == .openApp && item.status == .checkInApp ? "Check in App" : action.title
     }
 

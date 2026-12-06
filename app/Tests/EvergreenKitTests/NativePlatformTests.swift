@@ -76,6 +76,7 @@ import Testing
             return try system.run(arguments, timeout)
         }
         let platform = MacApplications(process: runner, quitTimeout: 1)
+        #expect(ReleaseInstaller.installedPublisher(of: app) == nil) // An ad-hoc signature cannot establish a publisher.
         #expect(try platform.signer(app) == "TESTTEAM")
         #expect(getxattr(root.path, finderInfo, nil, 0, 0, XATTR_NOFOLLOW) == 32)
         #expect(getxattr(nested.path, finderInfo, nil, 0, 0, XATTR_NOFOLLOW) == 32)

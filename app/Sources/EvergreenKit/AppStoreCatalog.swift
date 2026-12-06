@@ -10,6 +10,10 @@ struct AppStoreCatalog: Sendable {
         let minimumOsVersion: String?
         let kind: String
 
+        func matchesUniversalPurchase(bundleID: String) -> Bool {
+            kind == "software" && bundleId == bundleID
+        }
+
         func compareMacVersion(bundleID: String, installed: String, macOS: String) -> ComparisonResult? {
             guard kind == "mac-software", bundleId == bundleID,
                   let minimumOsVersion,
@@ -43,7 +47,7 @@ struct AppStoreCatalog: Sendable {
     }
 
     /// Universal purchases can be tagged as mobile software in the lookup API.
-    /// The explicitly Mac-scoped storefront provides a display-only version.
+    /// The explicitly Mac-scoped storefront provides the Mac version for the same purchase.
     static func macStorefrontVersion(id: String) async -> String? {
         guard id.wholeMatch(of: /[0-9]+/) != nil, let region = Locale.current.region?.identifier,
               region.wholeMatch(of: /[A-Za-z]{2}/) != nil,

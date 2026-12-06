@@ -75,11 +75,15 @@ For an app that configures its updater at runtime, map its bundle ID to the exac
 
 Feeds that require app-specific authentication or a staged rollout remain available through the app’s own updater.
 
+## Catalog releases
+
+Evergreen matches a manually installed app to a unique catalog entry by its bundle identifier and app filename. A standalone ZIP or disk image can be installed when the staged app matches the installed publisher and bundle identifier, runs on this Mac, passes Gatekeeper, and contains the offered update. Evergreen checks the archive digest when supplied. For catalog entries that explicitly declare a rolling download, Evergreen requires HTTPS with no redirects and verifies the signed app before replacing the installed copy. Packages that require installation scripts or additional components use their own updater.
+
 ## Mac App Store
 
 The Apps pane checks the public App Store catalog directly. It shows the newest version the catalog can identify for the installed Mac app. What the App Store offers can also depend on the signed-in account and rollout.
 
-`direct_app_store_updates` is off by default. It enables individually initiated updates in the Apps pane for eligible signed copies in `/Applications`. Evergreen uses the system's private commerce interfaces for downloads. If local installation is required, macOS can authorize a one-shot helper that verifies the replacement and its App Store receipt before installing it. Use the App Store for macOS versions or packages that the direct path cannot handle.
+`direct_app_store_updates` is off by default. Choose **Update…** on an eligible app and confirm **Enable and Update** to enable direct updates and update that app. **Enable In-App Updates** in the section header enables the setting and refreshes the list. It enables individually initiated updates in the Apps pane for eligible signed copies in `/Applications`. Evergreen uses the system's private commerce interfaces for downloads. If local installation is required, macOS can authorize a one-shot helper that verifies the replacement and its App Store receipt before installing it. Use the App Store for macOS versions or packages that the direct path cannot handle.
 
 ## Supported command adapter
 

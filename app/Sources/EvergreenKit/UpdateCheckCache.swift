@@ -30,7 +30,7 @@ public struct UpdateCheckCache: Codable, Sendable {
     }
 
     private struct Row: Codable {
-        enum Action: String, Codable { case original, none, install, openApp }
+        enum Action: String, Codable { case original, none, install, enableStoreUpdates, openApp }
         let id: String
         let version: String
         let repository: String?
@@ -49,6 +49,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             offeredVersion = item.offeredVersion
             detail = item.detail
             switch item.action {
+            case .enableStoreUpdates: action = .enableStoreUpdates
             case .install: action = .install
             case .openApp: action = .openApp
             case nil: action = .none
@@ -63,6 +64,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             result.detail = detail
             switch action {
             case .original: break
+            case .enableStoreUpdates: result.action = item.isMacAppStoreApp ? .enableStoreUpdates : item.action
             case .none: result.action = nil
             case .install: result.action = item.path != nil || item.brewCanUpgrade ? .install : item.action
             case .openApp: result.action = item.path == nil ? item.action : .openApp

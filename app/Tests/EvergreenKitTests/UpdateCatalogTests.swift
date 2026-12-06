@@ -103,7 +103,7 @@ struct UpdateCatalogTests {
         }
     }
 
-    @Test func publicReleaseOffersOnlyUnambiguousArchivesWithAChecksum() throws {
+    @Test func publicReleaseRequiresAnUnambiguousArchiveAndExplicitIntegrityPolicy() throws {
         let hash = String(repeating: "a", count: 64)
         let app: [[String: Any]] = [["app": ["Example.app"], "target": "/Applications/Example.app"],
                                    ["uninstall": [["quit": "com.example.app"]]]]
@@ -113,7 +113,9 @@ struct UpdateCatalogTests {
         ]
         let variants: [([String: Any], Bool)] = [
             ([:], true),
-            (["sha256": "no_check"], false),
+            (["sha256": "no_check"], true),
+            (["sha256": "invalid"], false),
+            (["url": "http://example.com/download.dmg", "sha256": "no_check"], false),
             (["url": "https://example.com/download.zip"], true),
             (["url": "https://example.com/download.pkg"], false),
             (["variations": ["tahoe": ["sha256": String(repeating: "b", count: 64)]]], false),
@@ -127,6 +129,53 @@ struct UpdateCatalogTests {
             #expect(release.version == "3.0")
             #expect((release.artifact != nil) == installable)
         }
+    }
+
+    @Test func catalogMatchesVendorArchivesToInstalledBundles() throws {
+        let hash = String(repeating: "a", count: 64)
+        func catalog(_ name: String, _ id: String, _ url: String, version: String, hash: String) throws -> HomebrewCatalog {
+            let cask: [String: Any] = [
+                "version": version, "deprecated": false, "disabled": false, "url": url, "sha256": hash,
+                "artifacts": [["app": [name + ".app"]], ["uninstall": [["quit": id]]]],
+            ]
+            return try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: [cask]), architecture: "arm64")
+        }
+        let catalogWithBuild = try catalog("Studio", "org.example.studio", "https://example.com/Studio.dmg",
+                                           version: "9.9.0.4841", hash: hash)
+        func offer(_ installed: String) -> PublishedRelease? {
+            catalogWithBuild.newerRelease(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: installed)
+        }
+        #expect(offer("9.7.1")?.version == "9.9.0.4841")
+        #expect(offer("9.7.1")?.alternateBundleVersion == "9.9.0")
+        #expect(offer("9.9.0") == nil)
+        #expect(offer("9.9.0.4840")?.version == "9.9.0.4841")
+        #expect(offer("9.9.0.4840")?.alternateBundleVersion == nil)
+
+        for (query, format) in [("extension=zip", ReleaseArtifact.Format.zip), ("format=DMG", .dmg)] {
+            let indexed = try catalog("Notes", "org.example.notes", "https://downloads.example.org/latest?" + query,
+                                      version: "2.0", hash: hash)
+            let offer = indexed.newerRelease(bundleID: "org.example.notes", appPath: "/Applications/Notes.app", installed: "1.0")
+            #expect(offer?.artifact?.format == format)
+            #expect(offer?.artifact?.checksum == .sha256(hash))
+        }
+        let withBuild = try catalog("Studio", "org.example.studio", "https://example.com/Studio.dmg",
+                                    version: "3.2,411", hash: hash)
+        #expect(withBuild.newerRelease(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: "3.1")?.version == "3.2")
+        #expect(ReleaseRepository.compare("4215", installed: "999") == .orderedDescending)
+        #expect(ReleaseRepository.compare("4215", installed: "4.0") == nil)
+        let rolling = try catalog("Mixer", "org.example.mixer", "https://downloads.example.org/current.zip",
+                                  version: "2.0", hash: "no_check")
+        let archive = rolling.newerRelease(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "1.0")
+        #expect(archive?.artifact?.checksum == .installedPublisher)
+    }
+
+    @Test func firefoxRequiresUniqueChecksumForMatchingLocale() {
+        let root = URL(string: "https://archive.mozilla.org/pub/firefox/releases/161.0.1/")!
+        let path = "mac/en-GB/Firefox 161.0.1.dmg"
+        let sum = String(repeating: "a", count: 64) + "  " + path
+        #expect(VendorUpdateFeed.firefoxArtifact(root: root, path: path, sums: sum)?.format == .dmg)
+        #expect(VendorUpdateFeed.firefoxArtifact(root: root, path: path, sums: sum + "\n" + sum) == nil)
+        #expect(VendorUpdateFeed.firefoxArtifact(root: root, path: path, sums: sum.replacingOccurrences(of: "en-GB", with: "en-US")) == nil)
     }
 
     @Test func configuredGitHubReleaseRequiresASingleAssetFromTheSameRelease() throws {
@@ -162,6 +211,19 @@ struct UpdateCatalogTests {
         let catalog = try HomebrewCatalog(data: data, architecture: architecture)
         let release = catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "2.0")
         #expect(release?.artifact?.url.lastPathComponent == "Example-\(architecture).dmg")
+    }
+
+    @Test(arguments: ["arm64", "x64"])
+    func rollingCatalogArchiveUsesTheMatchingMacVariant(architecture: String) throws {
+        let row: [String: Any] = [
+            "version": "3.0", "deprecated": false, "disabled": false, "sha256": "no_check",
+            "url": "https://downloads.example.org/MixerARM64.dmg",
+            "artifacts": [["app": ["Mixer.app"]], ["uninstall": [["quit": "org.example.mixer"]]]],
+            "variations": ["sonoma": ["url": "https://downloads.example.org/Mixer.dmg"]],
+        ]
+        let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: [row]), architecture: architecture)
+        let release = catalog.newerRelease(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "2.0")
+        #expect(release?.artifact?.url.lastPathComponent == (architecture == "arm64" ? "MixerARM64.dmg" : "Mixer.dmg"))
     }
 
     @Test func checksumRejectsChangedDownload() throws {
@@ -247,6 +309,9 @@ struct UpdateCatalogTests {
                                           version: "2.0", minimumOsVersion: "14.0", kind: "mac-software")
         let mobile = AppStoreCatalog.Listing(trackId: 10, bundleId: "example.app",
                                              version: "2.0", minimumOsVersion: "14.0", kind: "software")
+        #expect(mobile.matchesUniversalPurchase(bundleID: mobile.bundleId))
+        #expect(!mobile.matchesUniversalPurchase(bundleID: "different.app"))
+        #expect(!mac.matchesUniversalPurchase(bundleID: mac.bundleId))
         #expect(mac.compareMacVersion(bundleID: "example.app", installed: "1.0", macOS: "14.2") == .orderedDescending)
         #expect(mac.compareMacVersion(bundleID: "example.app", installed: "1.0", macOS: "13.2") == nil)
         #expect(mac.compareMacVersion(bundleID: "other.app", installed: "1.0", macOS: "14.2") == nil)

@@ -141,7 +141,7 @@ struct UpdateCoordinator {
             }
 
             let started = Date()
-            if check.state == .available { signer = try platform.signer(app) }
+            if check.state == .available { signer = try backend.stagedRelease?.team ?? platform.signer(app) }
             if revalidateSelection, try !app.stillMatches(platform.current(app)) {
                 return AppOutcome(app: app, status: .skipped, detail: "The running instance changed after preview. Preview again to include it.")
             }

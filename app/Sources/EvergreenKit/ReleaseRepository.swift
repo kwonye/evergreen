@@ -91,6 +91,10 @@ public struct ReleaseRepository: Sendable, Equatable {
     }
 
     static func compare(_ tag: String, installed: String) -> ComparisonResult? {
+        if tag.wholeMatch(of: /[0-9]+/) != nil, installed.wholeMatch(of: /[0-9]+/) != nil,
+           let offer = UInt64(tag), let local = UInt64(installed) {
+            return offer == local ? .orderedSame : (offer < local ? .orderedAscending : .orderedDescending)
+        }
         guard let offer = ReleaseVersion(tag), let local = ReleaseVersion(installed) else { return nil }
         if offer.core != local.core {
             return offer.core.lexicographicallyPrecedes(local.core) ? .orderedAscending : .orderedDescending

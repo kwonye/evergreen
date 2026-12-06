@@ -60,6 +60,20 @@ struct UpdateResultsPresentationTests {
         #expect(!installing.matches("Update"))
     }
 
+    @Test func storeOptInSurvivesCacheAndRemainsVisibleBesideTheListing() {
+        let inventory = UpdateItem(name: "Example", bundleID: "com.example.store", path: "/Applications/Example.app",
+                                   installedVersion: "1", isRunning: false, isMacAppStoreApp: true,
+                                   status: .readyToCheck, action: .openStore)
+        var checked = inventory
+        checked.action = .enableStoreUpdates
+        checked.status = .available
+        let cache = UpdateCheckCache(attemptedAt: .now, checkedAt: .now, items: [checked])
+        let restored = cache.restore(into: [inventory])
+        #expect(restored.first == checked)
+        let row = UpdateRowPresentation(item: checked, hasHeaderAction: true, isInstalling: false)
+        #expect(row.actionTitle == "Update…")
+    }
+
     @Test func newSearchReopensCollapsedSectionAndCanBeCollapsedAgain() {
         let item = app("Sketchpad", status: .available, action: .install)
         let row = UpdateRowPresentation(item: item, hasHeaderAction: false, isInstalling: false)

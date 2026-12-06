@@ -32,7 +32,15 @@ enum VendorUpdateFeed: Sendable {
                 app.metadata.version.wholeMatch(of: /[0-9]+(\.[0-9]+){1,2}/) != nil else { return nil }
             let endpoint = URL(string: "https://product-details.mozilla.org/1.0/firefox_versions.json")!
             guard let json = try await Self.json(endpoint), let version = json["LATEST_FIREFOX_VERSION"] as? String else { return nil }
-            return PublishedRelease(version: version, artifact: nil)
+            guard ReleaseRepository.compare(version, installed: app.metadata.version) == .orderedDescending else {
+                return PublishedRelease(version: version, artifact: nil)
+            }
+            let archive = URL(fileURLWithPath: app.path).appendingPathComponent("Contents/Resources/omni.ja")
+            // Mozilla uses an optimized ZIP. Info-ZIP reports a directory warning even on a valid archive.
+            let result = try? UpdaterProcess().run(["/usr/bin/unzip", "-p", archive.path, "default.locale"], 10)
+            let locale = result.map { String(decoding: $0.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+            let artifact = await Self.firefoxArtifact(version: version, locale: locale)
+            return PublishedRelease(version: version, artifact: artifact)
         case .githubDesktop:
             let repository = ReleaseRepository("desktop/desktop")!
             guard let release = try await repository.latestStableRelease(), release.tag_name.hasPrefix("release-") else { return nil }
@@ -56,6 +64,23 @@ enum VendorUpdateFeed: Sendable {
             let artifact = ReleaseArtifact(url: URL(string: urlString), sha256: json["sha256hash"] as? String)
             return PublishedRelease(version: version, artifact: artifact)
         }
+    }
+
+    private static func firefoxArtifact(version: String, locale: String?) async -> ReleaseArtifact? {
+        guard version.wholeMatch(of: /[0-9]+(\.[0-9]+){1,2}/) != nil,
+              let locale, locale.wholeMatch(of: /[a-z]{2,3}(-[A-Za-z0-9]{2,8})*/) != nil else { return nil }
+        let root = URL(string: "https://archive.mozilla.org/pub/firefox/releases/\(version)/")!
+        let request = URLRequest(url: root.appendingPathComponent("SHA256SUMS"), timeoutInterval: 15)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == request.url else { return nil }
+        let path = "mac/\(locale)/Firefox \(version).dmg"
+        return firefoxArtifact(root: root, path: path, sums: String(decoding: data, as: UTF8.self))
+    }
+
+    static func firefoxArtifact(root: URL, path: String, sums: String) -> ReleaseArtifact? {
+        let lines = sums.split(whereSeparator: \.isNewline).filter { $0.dropFirst(64) == "  " + path }
+        guard lines.count == 1, let line = lines.first else { return nil }
+        return ReleaseArtifact(url: root.appendingPathComponent(path), sha256: String(line.prefix(64)))
     }
 
     private static func json(_ endpoint: URL) async throws -> [String: Any]? {

@@ -220,7 +220,7 @@ final class UpdatesModel {
         guard let action = item.action else { return }
         let url: URL?
         switch action {
-        case .install: return
+        case .install, .enableStoreUpdates: return
         case .openApp:
             if let path = item.path, let bundleID = item.bundleID {
                 openApp(at: path, bundleID: bundleID, name: item.name)

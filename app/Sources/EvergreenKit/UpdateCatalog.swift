@@ -15,11 +15,12 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     }
 
     public enum Action: Sendable, Equatable {
-        case install, openApp, openSystemSettings, openStore, openRelease(URL), openLink(URL)
+        case install, enableStoreUpdates, openApp, openSystemSettings, openStore, openRelease(URL), openLink(URL)
 
         public var title: String {
             switch self {
             case .install: "Update"
+            case .enableStoreUpdates: "Update…"
             case .openApp: "Open App"
             case .openSystemSettings, .openStore, .openLink: "Open Updater"
             case .openRelease: "View Release"
@@ -366,7 +367,8 @@ struct UpdateCatalog: Sendable {
         let installer = ReleaseInstaller(platform: platform, process: process)
         guard ReleaseRepository.compare(release.version, installed: app.metadata.version) == .orderedDescending,
               let artifact = release.artifact, let team = installer.publisher(of: app) else { return nil }
-        return try await installer.prepare(artifact, for: app, version: release.version, team: team)
+        return try await installer.prepare(artifact, for: app, version: release.version, team: team,
+                                           alternateVersion: release.alternateBundleVersion)
     }
 
     private func applyConfirmed(_ app: ManagedApp, using backend: UpdateBackend, check: UpdateCheck) throws -> AppOutcome {
@@ -671,7 +673,7 @@ struct UpdateCatalog: Sendable {
     }
 
     private func canInstallStoreApp(_ app: ManagedApp) -> Bool {
-        config.directAppStoreUpdates && app.metadata.hints.contains("app-store")
+        app.metadata.hints.contains("app-store")
             && StoreBundleInstaller.supportedDestination(app.path) && NativeStoreUpdate.isAvailable
             && StoreBundleInstaller.isStoreSigned(app.path, bundleID: app.bundleID)
     }
@@ -682,7 +684,7 @@ struct UpdateCatalog: Sendable {
         outcome.backend = backend.kind.rawValue
         do {
             let before = app.metadata
-            let signer = try platform.signer(app)
+            let signer = try backend.stagedRelease?.team ?? platform.signer(app)
             guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
             outcome.phase = .installing
             let result = try backend.apply(app)
@@ -737,7 +739,7 @@ struct UpdateCatalog: Sendable {
             return false
         }
         let publicCatalog = needsPublicCatalog ? Task.detached(priority: .utility) { await HomebrewCatalog.fetch() } : nil
-        let stores = items.filter { $0.action == .openStore }
+        let stores = discovered.values.map(\.item).filter { $0.action == .openStore }
         let store = stores.isEmpty ? nil : Task.detached(priority: .utility) { await storeResults(stores, apps: apps) }
         let microsoftAvailable = apps.values.contains { microsoft[$0.path] != nil }
             ? Task.detached(priority: .utility) { microsoftUpdates() } : nil
@@ -857,7 +859,9 @@ struct UpdateCatalog: Sendable {
                 case .available(let version, let direct):
                     item.status = .available
                     item.offeredVersion = version
-                    if direct && canInstallStoreApp(app) { item.action = .install }
+                    if direct && canInstallStoreApp(app) && storeID(for: app) != nil {
+                        item.action = config.directAppStoreUpdates ? .install : .enableStoreUpdates
+                    }
                 case .current:
                     item.status = .current
                 case nil:
@@ -969,7 +973,8 @@ struct UpdateCatalog: Sendable {
                         guard let version = await AppStoreCatalog.macStorefrontVersion(id: id),
                               let comparison = ReleaseRepository.compare(version, installed: app.metadata.version)
                         else { return (app.path, nil) }
-                        return (app.path, comparison == .orderedDescending ? .available(version, direct: false) : .current)
+                        let direct = listings[id]?.matchesUniversalPurchase(bundleID: app.bundleID) == true
+                        return (app.path, comparison == .orderedDescending ? .available(version, direct: direct) : .current)
                     }
                 }
                 for await (path, result) in group { results[path] = result }

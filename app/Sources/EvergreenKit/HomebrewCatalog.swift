@@ -98,18 +98,39 @@ struct HomebrewCatalog: Sendable {
             let macVariations = (variations ?? [:]).filter { !$0.key.hasSuffix("_linux") }.values
             guard artifacts.allSatisfy(\.isSimple),
                   macVariations.allSatisfy({ $0.artifacts?.allSatisfy(\.isSimple) ?? true }),
-                  let base = ReleaseArtifact(url: url, sha256: sha256) else { return nil }
+                  let url else { return nil }
+            func archive(_ download: URL, hash: String?) -> ReleaseArtifact? {
+                var format: ReleaseArtifact.Format?
+                if download.pathExtension.isEmpty {
+                    let hints = URLComponents(url: download, resolvingAgainstBaseURL: false)?.queryItems?
+                        .filter { ["extension", "format"].contains($0.name.lowercased()) } ?? []
+                    if hints.count == 1, let value = hints.first?.value {
+                        format = ReleaseArtifact.Format(rawValue: value.lowercased())
+                    }
+                }
+                return ReleaseArtifact(catalogURL: download, hash: hash, format: format)
+            }
+            guard let base = archive(url, hash: sha256) else { return nil }
             let variants = macVariations.compactMap { variation -> ReleaseArtifact? in
-                // A changed URL without its own checksum is not a pinned alternate download.
+                // A changed URL needs its own digest unless the catalog explicitly declares a rolling download.
                 let url = variation.url ?? url
-                let hash = variation.sha256 ?? (url == self.url ? sha256 : nil)
-                return ReleaseArtifact(url: url, sha256: hash)
+                let hash = variation.sha256 ?? (url == self.url || sha256 == "no_check" ? sha256 : nil)
+                return archive(url, hash: hash)
             }
             guard variants.count == macVariations.count else { return nil }
             let artifacts = Set(variants + [base])
             if artifacts.count == 1 { return base }
             let matches = artifacts.filter { $0.matchesArchitecture(architecture) }
-            return matches.count == 1 ? matches.first : nil
+            if matches.count == 1 { return matches.first }
+            // Cask variations with unprefixed macOS tags describe Intel builds.
+            // Some vendors put the architecture only in the Apple Silicon filename.
+            let baseStem = base.url.deletingPathExtension().lastPathComponent.lowercased()
+            if artifacts.count == 2, baseStem.hasSuffix("arm64"),
+               (variations ?? [:]).keys.allSatisfy({ $0.hasSuffix("_linux") || !$0.hasPrefix("arm64_") }),
+               let intel = artifacts.first(where: { $0 != base && $0.url != base.url }) {
+                return architecture == "arm64" ? base : intel
+            }
+            return nil
         }
     }
 
@@ -125,14 +146,26 @@ struct HomebrewCatalog: Sendable {
         }
         releases = matches.compactMapValues { candidates in
             guard candidates.count == 1, let cask = candidates.first, cask.hasMatchingMacVariations else { return nil }
-            return PublishedRelease(version: cask.version, artifact: cask.releaseArtifact(architecture: architecture))
+            // Casks can publish a marketing version followed by a comma-separated build identifier.
+            let fields = cask.version.components(separatedBy: ",")
+            let version = fields.count == 2 && !fields[1].isEmpty ? fields[0] : cask.version
+            return PublishedRelease(version: version, artifact: cask.releaseArtifact(architecture: architecture))
         }
     }
 
     func newerRelease(bundleID: String, appPath: String, installed: String) -> PublishedRelease? {
         let key = Identity(bundleID: bundleID, appName: (appPath as NSString).lastPathComponent)
-        guard let release = releases[key],
+        guard var release = releases[key],
               ReleaseRepository.compare(release.version, installed: installed) == .orderedDescending else { return nil }
+        // A pinned archive can include a catalog build suffix absent from the signed bundle version.
+        // Preserve all four components for apps that already expose four components.
+        if case .sha256 = release.artifact?.checksum,
+           installed.wholeMatch(of: /[0-9]+\.[0-9]+\.[0-9]+/) != nil,
+           let match = release.version.wholeMatch(of: /([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+/) {
+            let marketing = String(match.1)
+            guard ReleaseRepository.compare(marketing, installed: installed) == .orderedDescending else { return nil }
+            release.alternateBundleVersion = marketing
+        }
         return release
     }
 
