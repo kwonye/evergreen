@@ -9,20 +9,34 @@ enum EvergreenEntryPoint {
         guard CommandLine.arguments.contains("--schedule-agent") else {
             return AppInstance.run { EvergreenApp.main() }
         }
-        NSApplication.shared.setActivationPolicy(.prohibited)
         let path = UserDefaults.standard.string(forKey: AppModel.DefaultsKey.stateDirectory) ?? ""
         let options = LaunchOptions(arguments: CommandLine.arguments)
         let configURL = options.configPath.map { URL(fileURLWithPath: $0) } ?? ConfigStore.defaultURL
         let client = EngineClient(configURL: configURL, stateDirectory: HistoryStore.resolveStateDirectory(preference: path))
+        // While Evergreen replaces itself, quit before macOS registers this agent as a running copy of the app, which
+        // would take the request to reopen Evergreen.
+        if client.isInstallingSelfUpdate() { exit(0) }
+        NSApplication.shared.setActivationPolicy(.prohibited)
         RunLoop.main.add(Timer(timeInterval: 3600, repeats: true) { _ in }, forMode: .common)
-        Task.detached(priority: .utility) {
-            do {
-                let result = try await client.serviceSchedule()
-                if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
+        Task { @MainActor in
+            switch await BackgroundSelfUpdate.decision(client: client) {
+            case .run: break
+            case .later: exit(0)
+            case .installing:
+                // Sparkle's installer is ready and replaces the app once the agent quits. The pause lets it receive
+                // the request not to open Evergreen afterward; without it, the installer still installs on quit.
+                try? await Task.sleep(for: .seconds(5))
                 exit(0)
-            } catch {
-                NSLog("Evergreen background schedule: %@", error.localizedDescription)
-                exit(1)
+            }
+            Task.detached(priority: .utility) {
+                do {
+                    let result = try await client.serviceSchedule()
+                    if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
+                    exit(0)
+                } catch {
+                    NSLog("Evergreen background schedule: %@", error.localizedDescription)
+                    exit(1)
+                }
             }
         }
         RunLoop.main.run()

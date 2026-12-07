@@ -13,6 +13,8 @@ final class SelfUpdateInstaller {
     private(set) var isInstalling = false
     @ObservationIgnored private var install: (() -> Void)?
     @ObservationIgnored private var hold: RunLockHold?
+    @ObservationIgnored private var checkedSlot: Date?
+    @ObservationIgnored private var isCheckingBeforeRun = false
     @ObservationIgnored private let isApplying: () -> Bool
     @ObservationIgnored private let isInUse: () -> Bool
     @ObservationIgnored private let holdRunLock: () -> RunLockHold?
@@ -51,8 +53,27 @@ final class SelfUpdateInstaller {
 
     var canInstallNow: Bool { install != nil && !isInstalling && !isApplying() }
 
-    private func start(quietly: Bool) -> Bool {
-        guard let install, let readyVersion, !isInstalling, !isApplying(), let lock = holdRunLock() else { return false }
+    /// Before a scheduled run, installs a newer Evergreen first, even while someone is using Evergreen, so the run
+    /// uses it: Evergreen reopens and starts the run then. `check` looks for an update and waits for its download;
+    /// it's nil when Evergreen doesn't install its own updates automatically. True while the check or the install is
+    /// under way, when the run has to wait.
+    func updateBeforeRun(scheduledFor slot: Date, check: (() async -> Void)?) async -> Bool {
+        if isInstalling || isCheckingBeforeRun { return true }
+        guard let check, checkedSlot != slot, !isApplying(), let lock = holdRunLock() else { return false }
+        // Holding the run lock keeps the background agent and the command line from starting this run meanwhile.
+        checkedSlot = slot
+        isCheckingBeforeRun = true
+        if install == nil { await check() }
+        isCheckingBeforeRun = false
+        if start(quietly: true, holding: lock) { return true }
+        lock.release()
+        return false
+    }
+
+    private func start(quietly: Bool, holding held: RunLockHold? = nil) -> Bool {
+        guard let install, let readyVersion, !isInstalling, !isApplying(), let lock = held ?? holdRunLock() else {
+            return false
+        }
         // Holding the run lock keeps the background agent and the command line from starting a run while Sparkle
         // replaces the app. Quitting releases it.
         hold = lock

@@ -129,6 +129,52 @@ private actor RunRecorder {
         #expect(await recorder.slots == [date("2026-11-27T08:00:00Z")])
     }
 
+    @Test func aRunIsDueOnTimeOrWhenCaughtUp() async throws {
+        let fixture = try Fixture(daily)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let client = fixture.client
+        let slot = date("2026-11-26T08:00:00Z")
+
+        #expect(try await client.scheduledRunDue(at: date("2026-11-26T08:10:00Z"), isPresent: { false }) == slot)
+        #expect(try await client.scheduledRunDue(at: date("2026-11-26T09:00:00Z"), isPresent: { false }) == nil)
+        #expect(try await client.scheduledRunDue(at: date("2026-11-26T09:00:00Z"), isPresent: { true }) == slot)
+        #expect(try await client.scheduledRunDue(at: date("2026-11-27T07:30:00Z"), isPresent: { true }) == nil,
+                "Today's run is half an hour away")
+    }
+
+    @Test func remindersOnlyMeanNoRunIsDueAfterTheWindow() async throws {
+        let fixture = try Fixture(#"{"automatic_runs":true,"hour":8,"minute":0,"timezone":"UTC","catch_up_missed_runs":false}"#)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        #expect(try await fixture.client.scheduledRunDue(at: date("2026-11-26T08:29:00Z"), isPresent: { true })
+                == date("2026-11-26T08:00:00Z"))
+        #expect(try await fixture.client.scheduledRunDue(at: date("2026-11-26T08:31:00Z"), isPresent: { true }) == nil)
+    }
+
+    @Test func selfUpdateCheckBelongsToOneScheduledRun() throws {
+        let fixture = try Fixture(daily)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let slot = date("2026-11-26T08:00:00Z")
+        #expect(!fixture.client.checkedSelfUpdate(before: slot))
+
+        try fixture.client.recordSelfUpdateCheck(before: slot)
+        #expect(fixture.client.checkedSelfUpdate(before: slot))
+        #expect(!fixture.client.checkedSelfUpdate(before: date("2026-11-27T08:00:00Z")))
+    }
+
+    @Test func selfUpdateInstallLastsUntilTheAppReopensOrTwoMinutes() throws {
+        let fixture = try Fixture(daily)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let started = date("2026-11-26T08:00:00Z")
+        #expect(!fixture.client.isInstallingSelfUpdate(at: started))
+
+        try fixture.client.recordSelfUpdateInstall(at: started)
+        #expect(fixture.client.isInstallingSelfUpdate(at: started.addingTimeInterval(119)))
+        #expect(!fixture.client.isInstallingSelfUpdate(at: started.addingTimeInterval(120)), "The install failed")
+
+        fixture.client.clearSelfUpdateInstall()
+        #expect(!fixture.client.isInstallingSelfUpdate(at: started.addingTimeInterval(1)))
+    }
+
     @Test func nextSlotFollowsTheCadence() throws {
         let state = NativeState(directory: temporaryURL())
         let config = { (json: String) throws -> EngineConfiguration in

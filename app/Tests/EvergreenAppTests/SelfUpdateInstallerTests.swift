@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct SelfUpdateInstallerTests {
-    private final class Fixture {
+    final class Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("evergreen-self-update-\(UUID().uuidString)")
         lazy var client = EngineClient(configURL: directory.appendingPathComponent("config.json"), stateDirectory: directory)
         var applying = false
@@ -108,6 +108,142 @@ struct SelfUpdateInstallerTests {
         #expect(!installer.isInstalling)
         #expect(installer.installIfQuiet())
         #expect(fixture.installs == 2)
+    }
+}
+
+@MainActor
+struct UpdateBeforeScheduledRunTests {
+    private let slot = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @Test func installsANewVersionBeforeTheRunEvenWhileInUse() async {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        fixture.inUse = true
+
+        let waits = await installer.updateBeforeRun(scheduledFor: slot) {
+            installer.ready(version: "1.3.0", install: fixture.install)
+        }
+
+        #expect(waits, "The run starts after Evergreen reopens")
+        #expect(fixture.installs == 1)
+        #expect(fixture.announced.map(\.1) == [true], "Reopens the way it was")
+        #expect(fixture.client.holdRunLock() == nil, "No run may start while Sparkle replaces the app")
+        #expect(await installer.updateBeforeRun(scheduledFor: slot) { Issue.record("Already installing") })
+    }
+
+    @Test func installsOnceWhenTheDownloadArrivesWhileIdle() async {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        #expect(await installer.updateBeforeRun(scheduledFor: slot) {
+            installer.ready(version: "1.3.0", install: fixture.install)
+        })
+        #expect(fixture.installs == 1)
+    }
+
+    @Test func aDownloadedUpdateInstallsWithoutAnotherCheck() async {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        fixture.inUse = true
+        installer.ready(version: "1.3.0", install: fixture.install)
+        #expect(fixture.installs == 0)
+
+        #expect(await installer.updateBeforeRun(scheduledFor: slot) { Issue.record("Already downloaded") })
+        #expect(fixture.installs == 1)
+    }
+
+    @Test func withoutAnUpdateTheRunStartsAndEachRunChecksOnce() async {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        var checks = 0
+
+        #expect(!(await installer.updateBeforeRun(scheduledFor: slot) { checks += 1 }))
+        #expect(checks == 1)
+        #expect(fixture.client.holdRunLock() != nil, "The run can start")
+        #expect(!(await installer.updateBeforeRun(scheduledFor: slot) { checks += 1 }))
+        #expect(checks == 1)
+        #expect(!(await installer.updateBeforeRun(scheduledFor: slot.addingTimeInterval(86_400)) { checks += 1 }))
+        #expect(checks == 2)
+    }
+
+    @Test func noCheckWhenEvergreenDoesntInstallItsOwnUpdatesOrARunHasStarted() async throws {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        #expect(!(await installer.updateBeforeRun(scheduledFor: slot, check: nil)))
+
+        let run = try #require(fixture.client.holdRunLock())
+        #expect(!(await installer.updateBeforeRun(scheduledFor: slot) { Issue.record("A run already started") }))
+        run.release()
+    }
+
+    @Test func theRunWaitsWhileTheCheckIsUnderWay() async {
+        let fixture = SelfUpdateInstallerTests.Fixture()
+        let installer = fixture.installer()
+        let (finish, finished) = AsyncStream<Void>.makeStream()
+        var started = false
+        let first = Task {
+            await installer.updateBeforeRun(scheduledFor: slot) {
+                started = true
+                for await _ in finish {}
+            }
+        }
+        while !started { await Task.yield() }
+
+        #expect(await installer.updateBeforeRun(scheduledFor: slot) { Issue.record("One check at a time") })
+        #expect(fixture.client.holdRunLock() == nil, "The run lock is held during the check")
+        finished.finish()
+        #expect(!(await first.value))
+        #expect(fixture.client.holdRunLock() != nil)
+    }
+}
+
+@MainActor
+struct BackgroundSelfUpdateTests {
+    /// Each list gives the answers in turn and then keeps giving its last one.
+    private func decide(installed: [String?] = ["1.2.0"], open: [Bool] = [true], checked: [Bool] = [false],
+                        installing: [Bool] = [false], installHere: @escaping () async -> Bool = {
+                            Issue.record("Only the open app installs updates")
+                            return false
+                        }) async -> (BackgroundSelfUpdate.Decision, pauses: Int) {
+        var installed = installed, open = open, checked = checked, installing = installing
+        var pauses = 0
+        func next<T>(_ values: inout [T]) -> T { values.count > 1 ? values.removeFirst() : values[0] }
+        let decision = await BackgroundSelfUpdate(
+            version: "1.2.0",
+            installedVersion: { next(&installed) },
+            appIsOpen: { next(&open) },
+            appChecked: { next(&checked) },
+            appInstalling: { next(&installing) },
+            installHere: installHere, attempts: 5, pause: { pauses += 1 }
+        ).decide()
+        return (decision, pauses)
+    }
+
+    @Test func waitsForTheOpenAppToCheckThenRuns() async {
+        let (decision, pauses) = await decide(checked: [false, false, true])
+        #expect(decision == .run)
+        #expect(pauses == 2)
+    }
+
+    @Test func quitsWhileTheOpenAppInstallsSoItCanReopen() async {
+        let (decision, pauses) = await decide(installing: [false, false, true])
+        #expect(decision == .later)
+        #expect(pauses == 2)
+    }
+
+    @Test func aNewerInstalledVersionStartsTheRun() async {
+        #expect(await decide(installed: ["1.3.0"]).0 == .later)
+        #expect(await decide(installed: [nil]).0 == .later, "Evergreen is being replaced")
+    }
+
+    @Test func installsItselfWhenEvergreenIsClosed() async {
+        #expect(await decide(open: [false], installHere: { true }).0 == .installing)
+        #expect(await decide(open: [false], installHere: { false }).0 == .run)
+    }
+
+    @Test func runsAnywayWhenTheOpenAppNeverChecks() async {
+        let (decision, pauses) = await decide()
+        #expect(decision == .run)
+        #expect(pauses == 5)
     }
 }
 

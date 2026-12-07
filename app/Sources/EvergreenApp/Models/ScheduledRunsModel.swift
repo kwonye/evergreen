@@ -29,6 +29,8 @@ final class ScheduledRunsModel {
             await runMissedNow(expectedAt: queuedRun)
             return
         }
+        if !isBusy, !app.updates.isBusy, let slot = try? await client.scheduledRunDue(),
+           await app.updateEvergreenBeforeRun(scheduledFor: slot) { return }
         app.backgroundUpdates.refresh()
         if app.backgroundUpdates.isEnabled {
             missed = try? await client.pendingSchedule()

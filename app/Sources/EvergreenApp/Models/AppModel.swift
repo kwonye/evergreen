@@ -146,8 +146,9 @@ final class AppModel {
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.lastInUse = Date() }
             }
+            client?.clearSelfUpdateInstall()
             appUpdater = AppUpdater { [weak self] version, install in
-                self?.selfUpdate.ready(version: version, install: install)
+                self?.selfUpdate.ready(version: version) { self?.replaceEvergreen(using: install) }
             }
             updates.checkOnLaunch()
             watchForReturn()
@@ -275,6 +276,40 @@ final class AppModel {
 
     func installEvergreenUpdateNow() {
         selfUpdate.installNow()
+    }
+
+    static let selfUpdateCheckTimeout: Duration = .seconds(300)
+
+    /// Before a scheduled run, here or in the background agent, Evergreen installs a newer version of itself first
+    /// and reopens, and the run starts on the new version. True while the run has to wait for that.
+    func updateEvergreenBeforeRun(scheduledFor slot: Date) async -> Bool {
+        let check: (() async -> Void)? = if let appUpdater, AppUpdater.installsAutomatically {
+            { await appUpdater.checkNow(timeout: Self.selfUpdateCheckTimeout) }
+        } else {
+            nil
+        }
+        let waits = await selfUpdate.updateBeforeRun(scheduledFor: slot, check: check)
+        // Lets the background agent start the run.
+        if !waits, let client, !client.checkedSelfUpdate(before: slot) { try? client.recordSelfUpdateCheck(before: slot) }
+        return waits
+    }
+
+    /// Sparkle reopens Evergreen through Launch Services, which hands the request to a running background agent
+    /// instead, since the agent runs from the same app. Agents quit once they see the install record, so give them a
+    /// moment first.
+    private func replaceEvergreen(using install: @escaping () -> Void) {
+        try? client?.recordSelfUpdateInstall()
+        Task { @MainActor in
+            for _ in 0..<40 where Self.backgroundAgentIsRunning() { try? await Task.sleep(for: .milliseconds(250)) }
+            install()
+        }
+    }
+
+    private static func backgroundAgentIsRunning() -> Bool {
+        let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        return NSWorkspace.shared.runningApplications.contains {
+            $0.bundleURL?.resolvingSymlinksInPath().path == bundle && $0.processIdentifier != getpid() && !$0.isTerminated
+        }
     }
 
     @ObservationIgnored private(set) lazy var config = ConfigModel(store: configStore, app: self)
