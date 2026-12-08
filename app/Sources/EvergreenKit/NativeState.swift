@@ -103,39 +103,20 @@ struct NativeState: Sendable {
     }
 
     func latestScheduleSlot(at now: Date, config: EngineConfiguration) throws -> Date? {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = config.timeZone
-        let today = calendar.startOfDay(for: now)
-        for offset in 0...7 {
-            guard let day = calendar.date(byAdding: .day, value: -offset, to: today),
-                  let slot = calendar.date(bySettingHour: config.hour, minute: config.minute, second: 0,
-                                           of: day, matchingPolicy: .nextTime, direction: .forward),
-                  calendar.isDate(slot, inSameDayAs: day), slot <= now else { continue }
-            let weekday = calendar.component(.weekday, from: day)
-            guard config.cadence == .daily
-                    || (config.cadence == .weekdays && (2...6).contains(weekday))
-                    || (config.cadence == .weekly && config.weekday.rawValue == weekday) else { continue }
-            return try due(at: slot, config: config).isDue ? slot : nil
-        }
-        return nil
+        guard let slot = config.scheduleRule.latestSlot(atOrBefore: now) else { return nil }
+        return try due(at: slot, config: config).isDue ? slot : nil
     }
 
     /// The first scheduled time after `now`, whether or not a run has claimed its date yet.
     func nextScheduleSlot(after now: Date, config: EngineConfiguration) -> Date? {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = config.timeZone
-        let today = calendar.startOfDay(for: now)
-        for offset in 0...8 {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: today),
-                  let slot = calendar.date(bySettingHour: config.hour, minute: config.minute, second: 0,
-                                           of: day, matchingPolicy: .nextTime, direction: .forward),
-                  calendar.isDate(slot, inSameDayAs: day), slot > now else { continue }
-            let weekday = calendar.component(.weekday, from: day)
-            if config.cadence == .daily
-                || (config.cadence == .weekdays && (2...6).contains(weekday))
-                || (config.cadence == .weekly && config.weekday.rawValue == weekday) { return slot }
-        }
-        return nil
+        config.scheduleRule.nextSlot(after: now)
+    }
+
+    /// The local date of the last scheduled run that started, as recorded by `consume`.
+    func lastScheduledRunDate() -> String? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("schedule.json")),
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return state["last_date"] as? String
     }
 
     private var reminderURL: URL { directory.appendingPathComponent("schedule-reminder.json") }

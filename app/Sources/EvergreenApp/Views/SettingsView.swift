@@ -69,6 +69,7 @@ private struct BehaviorSettingsView: View {
             }
             if schedule {
                 ScheduleFields(draft: $draft, hasPackageManagers: model.hasPackageManagers)
+                UpcomingRunSection(model: model, settings: draft, pendingChange: isDirty)
                 Section {
                     Toggle(ScheduleSetupCopy.backgroundToggleTitle(appName: AppInfo.displayName), isOn: Binding(
                         get: { model.backgroundUpdates.isRegistered },
@@ -162,6 +163,53 @@ private struct BehaviorSettingsView: View {
             saveError = config.actionError ?? "Your changes weren’t saved. Reload and try again."
             config.actionError = nil
         }
+    }
+}
+
+/// Previews the next scheduled run for the settings shown, and explains anything that moves, skips or holds it.
+private struct UpcomingRunSection: View {
+    let model: AppModel
+    let settings: EngineSettings
+    let pendingChange: Bool
+
+    var body: some View {
+        if let client = model.client {
+            Section {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    content(client.scheduleRunPreview(for: settings, pendingChange: pendingChange,
+                                                      hasPackageManagers: model.hasPackageManagers,
+                                                      runsInBackground: model.backgroundUpdates.isEnabled,
+                                                      now: context.date),
+                            now: context.date)
+                }
+            } header: {
+                Text("Upcoming Run")
+            }
+        }
+    }
+
+    private func content(_ preview: ScheduleRunPreview, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(preview.title(now: now),
+                      systemImage: preview.state == .scheduled ? "clock" : "clock.badge.xmark")
+                    .font(.headline)
+                if let later = preview.laterSummary() {
+                    Text(later)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            ForEach(preview.notes(now: now, appName: AppInfo.displayName), id: \.self) { note in
+                Label(note, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
     }
 }
 
