@@ -79,7 +79,10 @@ h3 { margin: 15px 0 5px; font-size: 1.1rem; letter-spacing: -.02em; }
 article p, .get p { color: var(--muted); margin: 0; font-size: .95rem; }
 .get { display: grid; grid-template-columns: 1fr 1fr; gap: 20px 35px; align-items: center; border-radius: 22px; background: #e5eee2; padding: clamp(24px, 4vw, 54px); }
 .get p { margin: 12px 0 15px; max-width: 51ch; }
-pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 12px; background: #14392c; color: #f3f9eb; padding: 19px; margin: 0; line-height: 1.7; font-size: .82rem; }
+.install-steps { margin: 0; padding: 20px 22px 20px 42px; border-radius: 14px; background: var(--forest); color: #f3f9eb; font-size: .95rem; overflow-wrap: anywhere; }
+.install-steps li { padding-left: 4px; }
+.install-steps li + li { margin-top: 12px; }
+.install-steps li::marker { font-weight: 700; color: #d4ebaf; }
 .site-footer { padding-block: 30px; margin-top: 25px; }
 
 @media (max-width: 940px) {
@@ -102,5 +105,5 @@ pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; border-radiu
   .window-body { grid-template-columns: 1fr; }
   .sidebar { display: none; }
   figcaption { margin-top: 13px; }
-  .site-footer { gap: 12px; }
+  .site-footer { align-items: flex-start; flex-direction: column; gap: 14px; }
 }

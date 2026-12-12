@@ -8,9 +8,11 @@
 
 ## Get Evergreen
 
-Evergreen runs on **macOS 14 or later** on Apple silicon and Intel Macs. When a release is available, download its `Evergreen-<version>.zip`, unzip it, and move **Evergreen.app** to **Applications**. If there’s no release ZIP yet, you can [build a local copy](CONTRIBUTING.md#build-and-run).
+[**Download Evergreen for Mac**](https://github.com/kwonye/evergreen/releases/latest) · macOS 14 or later · Apple silicon and Intel
 
-Open Evergreen to start guided setup. It walks through App Store updates, when to restart apps, scheduling, opening Evergreen at login, and macOS permission to replace apps. Choose **Not Now** to skip setup, or return to it in **Settings → General → Set Up Evergreen…**.
+Under **Assets**, choose `Evergreen-<version>.zip`, not the source code ZIP. Open the ZIP, drag **Evergreen.app** into **Applications**, and launch it from there.
+
+Guided setup walks you through App Store updates, when to restart apps, scheduling, opening Evergreen at login, and macOS permission to replace apps. Choose **Not Now** to skip setup, or return to it in **Settings → General → Set Up Evergreen…**.
 
 ## Check and install updates
 

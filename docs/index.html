@@ -24,8 +24,8 @@
         <h1 id="headline">Mac app updates,<br><em>on your terms.</em></h1>
         <p>See what’s ready to update, install eligible updates together, and choose when your running apps can restart.</p>
         <div class="actions">
-          <a class="button primary" href="#get-evergreen">Build from source <span aria-hidden="true">↓</span></a>
-          <a class="text-link" href="https://github.com/kwonye/evergreen/releases">Releases <span aria-hidden="true">↗</span></a>
+          <a class="button primary" href="https://github.com/kwonye/evergreen/releases/latest">Download for Mac <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="#get-evergreen">How to install <span aria-hidden="true">↓</span></a>
         </div>
         <p class="requirements">macOS 14 or later · Apple silicon and Intel</p>
       </div>
@@ -92,21 +92,22 @@
 
     <section class="get wrap" id="get-evergreen" aria-labelledby="get-title">
       <div>
-        <h2 id="get-title">Build Evergreen for your Mac</h2>
-        <p>Build with Xcode 26 or later. The app and its bundled command line tool run on macOS 14 or later and are written in Swift.</p>
-        <a class="text-link" href="https://github.com/kwonye/evergreen/blob/main/CONTRIBUTING.md#build-and-run">Read the build and setup guide <span aria-hidden="true">↗</span></a>
+        <h2 id="get-title">Install Evergreen</h2>
+        <p>One download works on both Apple silicon and Intel Macs running macOS 14 or later. No Xcode needed.</p>
+        <a class="text-link" href="https://github.com/kwonye/evergreen/releases/latest">Latest release on GitHub <span aria-hidden="true">↗</span></a>
       </div>
-      <pre aria-label="Build commands"><code>git clone https://github.com/kwonye/evergreen.git
-cd evergreen
-./scripts/build-app.sh --release
-open .build/Evergreen.app</code></pre>
+      <ol class="install-steps">
+        <li>Under <strong>Assets</strong> on GitHub, choose the <strong>Evergreen</strong> ZIP with the version number, not <strong>Source code</strong>.</li>
+        <li>Open the ZIP and drag <strong>Evergreen.app</strong> into <strong>Applications</strong>.</li>
+        <li>Open Evergreen from Applications. Follow setup or choose <strong>Not Now</strong> to explore first.</li>
+      </ol>
     </section>
   </main>
 
   <footer class="site-footer wrap">
     <a class="brand" href="./"><img src="assets/evergreen.png" width="30" height="30" alt=""> Evergreen</a>
     <nav aria-label="Project resources">
-      <a href="https://github.com/kwonye/evergreen">Source</a>
+      <a href="https://github.com/kwonye/evergreen/blob/main/CONTRIBUTING.md#build-and-run">Build from source</a>
       <a href="https://github.com/kwonye/evergreen/issues">Issues</a>
       <a href="https://github.com/kwonye/evergreen/releases">Releases</a>
     </nav>
