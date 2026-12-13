@@ -94,7 +94,7 @@ struct MenuBarPanel: View {
                     .disabled(!model.updates.canCheck)
                     .accessibilityIdentifier("menuBar.runMissedUpdates")
                     if !model.updates.canCheck {
-                        unavailableReason("Available when Evergreen is ready and no updates are running.")
+                        unavailableReason(model.busyReason ?? "Available when Evergreen is ready and no updates are running.")
                     }
                 }
 
@@ -105,6 +105,7 @@ struct MenuBarPanel: View {
                         await model.updates.check()
                     }
                 }
+                .disabled(!model.updates.canCheck)
                 .accessibilityIdentifier("menuBar.checkForUpdates")
 
                 if let version = model.selfUpdate.readyVersion {

@@ -70,6 +70,29 @@ final class AppModel {
         case ready
     }
 
+    enum Activity: Equatable {
+        case starting
+        case idle
+        case loadingInventory
+        case checkingUpdates(cancelling: Bool)
+        case enablingStoreUpdates
+        case installingUpdates(cancelling: Bool, stoppingAfterCurrent: Bool)
+        case finalizingInstall
+        case runningScheduledUpdates
+        case installingSelfUpdate
+
+        var isBusy: Bool { self != .idle }
+
+        var isUpdating: Bool {
+            switch self {
+            case .enablingStoreUpdates, .installingUpdates, .finalizingInstall, .runningScheduledUpdates, .installingSelfUpdate:
+                true
+            default:
+                false
+            }
+        }
+    }
+
     enum DefaultsKey {
         static let stateDirectory = "stateDirectory"
         static let menuBar = "showMenuBar"
@@ -214,7 +237,49 @@ final class AppModel {
     let loginItem = LoginItemModel()
     let backgroundUpdates = LoginItemModel(agentPlist: AppInfo.scheduleAgentPlist)
     private(set) var appUpdater: AppUpdater?
-    var canCheckForEvergreenUpdates: Bool { appUpdater?.canCheck == true && !isApplying }
+    var activity: Activity {
+        if engineState == .loading { return .starting }
+        if selfUpdate.isInstalling { return .installingSelfUpdate }
+        if scheduler.isBusy { return .runningScheduledUpdates }
+        if updates.isEnablingStoreUpdates { return .enablingStoreUpdates }
+        if updates.installingID != nil {
+            return .installingUpdates(cancelling: updates.isCancellingInstall,
+                                      stoppingAfterCurrent: updates.isStoppingAfterCurrent)
+        }
+        if updates.isFinalizingInstall { return .finalizingInstall }
+        if updates.isChecking { return .checkingUpdates(cancelling: updates.isCancellingCheck) }
+        if updates.state.isLoading { return .loadingInventory }
+        return .idle
+    }
+
+    var busyReason: String? {
+        switch activity {
+        case .starting: "Starting Evergreen…"
+        case .idle: nil
+        case .loadingInventory: "Loading installed apps and packages…"
+        case .checkingUpdates(cancelling: true): "Stopping update check…"
+        case .checkingUpdates(cancelling: false): "Checking for updates…"
+        case .enablingStoreUpdates: "Enabling in-app App Store updates…"
+        case .installingUpdates(cancelling: true, _): "Cancelling current update…"
+        case .installingUpdates(_, stoppingAfterCurrent: true): "Finishing current update…"
+        case .installingUpdates: "An update is in progress."
+        case .finalizingInstall: "Finishing update…"
+        case .runningScheduledUpdates: "A scheduled update run is in progress."
+        case .installingSelfUpdate: "Installing Evergreen update…"
+        }
+    }
+
+    var canEditConfiguration: Bool { config.canEdit && !activity.isBusy }
+
+    var canRefreshCurrentPane: Bool {
+        switch selection ?? defaultUpdatesSection {
+        case .all, .updates, .packages: updates.canCheck
+        case .history: isEngineReady && !history.state.isLoading
+        case .whitelist: isEngineReady && !inventory.state.isLoading && !activity.isBusy
+        }
+    }
+
+    var canCheckForEvergreenUpdates: Bool { appUpdater?.canCheck == true && !activity.isBusy }
 
     var evergreenUpdateAvailabilityMessage: String? {
         if !AppUpdater.hasFeed {
@@ -223,6 +288,12 @@ final class AppModel {
                 : "This build has no update feed for Evergreen."
         }
         if isApplying { return "Check again after the current update run finishes." }
+        if activity.isBusy {
+            return switch activity {
+            case .starting, .loadingInventory: busyReason
+            default: "Check again after the current update check finishes."
+            }
+        }
         return nil
     }
 
@@ -366,7 +437,7 @@ final class AppModel {
     /// Loads local configuration, inventory and history through the native engine.
     /// Never runs while a run is in flight (it would swap the client underneath it).
     func bootstrap() async {
-        guard !scheduler.isBusy, !updates.isBusy else { return }
+        guard !scheduler.isBusy, !updates.isBusy, !selfUpdate.isInstalling else { return }
         engineState = .loading
         await refreshPackageManagerAvailability()
         client = nil
@@ -381,6 +452,7 @@ final class AppModel {
 
     /// ⌘R: refreshes whatever the selected pane shows.
     func refreshCurrentPane() async {
+        guard canRefreshCurrentPane else { return }
         switch selection ?? defaultUpdatesSection {
         case .all, .updates, .packages: await updates.check()
         case .history: await history.refresh()
@@ -420,5 +492,7 @@ final class AppModel {
     }
 
     /// True while an `--apply` run is in flight; quitting the app is refused meanwhile.
-    var isApplying: Bool { scheduler.isBusy || updates.installingID != nil }
+    var isApplying: Bool {
+        scheduler.isBusy || updates.installingID != nil || updates.isFinalizingInstall || updates.isEnablingStoreUpdates
+    }
 }

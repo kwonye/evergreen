@@ -135,6 +135,15 @@ struct SetupView: View {
                     .foregroundStyle(.red)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
+            } else if step == .permission, model.activity.isBusy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.busyReason ?? "Wait for the current activity to finish.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
             }
             Divider()
             HStack {
@@ -155,6 +164,7 @@ struct SetupView: View {
                     else { finish() }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(step == .permission && model.activity.isBusy)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24)
@@ -202,6 +212,7 @@ struct SetupView: View {
     }
 
     private func finish() {
+        guard !model.activity.isBusy else { return }
         let wasRegistered = model.loginItem.isRegistered
         do { try model.loginItem.setRegistered(startAtLogin) }
         catch {

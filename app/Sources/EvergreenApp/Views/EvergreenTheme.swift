@@ -77,6 +77,7 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
     var progress: (current: Int, total: Int)?
     var progressFraction: Double?
     var isBusy = false
+    var busyAccessibilityLabel = "Working"
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let footer: () -> Footer
 
@@ -93,7 +94,7 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
                             ProgressView()
                                 .controlSize(.mini)
                                 .tint(.white)
-                                .accessibilityLabel("Checking for updates")
+                                .accessibilityLabel(busyAccessibilityLabel)
                         }
                     }
                     Text(title)
@@ -154,7 +155,8 @@ struct EvergreenHeroBanner<Trailing: View, Footer: View>: View {
 
 extension EvergreenHeroBanner where Footer == EmptyView {
     init(eyebrow: String, title: String, subtitle: String?, titleAccessibilityID: String? = nil,
-         progress: (current: Int, total: Int)? = nil, progressFraction: Double? = nil, isBusy: Bool = false,
+         progress: (current: Int, total: Int)? = nil, progressFraction: Double? = nil,
+         isBusy: Bool = false, busyAccessibilityLabel: String = "Working",
          @ViewBuilder trailing: @escaping () -> Trailing) {
         self.eyebrow = eyebrow
         self.title = title
@@ -163,6 +165,7 @@ extension EvergreenHeroBanner where Footer == EmptyView {
         self.progress = progress
         self.progressFraction = progressFraction
         self.isBusy = isBusy
+        self.busyAccessibilityLabel = busyAccessibilityLabel
         self.trailing = trailing
         self.footer = { EmptyView() }
     }
@@ -197,20 +200,20 @@ struct HeroButtonStyle: ButtonStyle {
                 if prominent {
                     label
                         .background(Color.white.opacity(isEnabled ? 0.92 : 0.45), in: Capsule())
-                        .glassEffect(.clear.interactive(), in: .capsule)
+                        .glassEffect(isEnabled ? .clear.interactive() : .clear, in: .capsule)
                 } else {
                     label
                         .background(Color.white.opacity(isEnabled ? 0.13 : 0.06), in: Capsule())
                         .overlay(Capsule().strokeBorder(.white.opacity(isEnabled ? 0.24 : 0.10), lineWidth: 0.75))
-                        .glassEffect(.clear.interactive(), in: .capsule)
+                        .glassEffect(isEnabled ? .clear.interactive() : .clear, in: .capsule)
                 }
             } else {
                 label
                     .background {
                         Capsule()
                             .fill(prominent
-                                  ? Color.white.opacity(configuration.isPressed ? 0.82 : (isEnabled ? 0.96 : 0.45))
-                                  : Color.white.opacity(configuration.isPressed ? 0.24 : (isEnabled ? 0.15 : 0.08)))
+                                  ? Color.white.opacity(configuration.isPressed && isEnabled ? 0.82 : (isEnabled ? 0.96 : 0.45))
+                                  : Color.white.opacity(configuration.isPressed && isEnabled ? 0.24 : (isEnabled ? 0.15 : 0.08)))
                     }
                     .overlay {
                         if !prominent {
@@ -220,7 +223,7 @@ struct HeroButtonStyle: ButtonStyle {
             }
         }
         .opacity(isEnabled ? 1 : 0.62)
-        .scaleEffect(configuration.isPressed ? 0.98 : 1)
+        .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1)
         .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
@@ -239,15 +242,15 @@ struct RowPrimaryButtonStyle: ButtonStyle {
             .background {
                 Capsule()
                     .fill(isHovered && isEnabled
-                          ? EvergreenTheme.accent.opacity(configuration.isPressed ? 0.85 : 1.0)
-                          : EvergreenTheme.accent.opacity(configuration.isPressed ? 0.24 : 0.13))
+                          ? EvergreenTheme.accent.opacity(configuration.isPressed && isEnabled ? 0.85 : 1.0)
+                          : EvergreenTheme.accent.opacity(configuration.isPressed && isEnabled ? 0.24 : 0.13))
             }
             .overlay {
                 Capsule()
-                    .strokeBorder(EvergreenTheme.accent.opacity(isHovered ? 0 : 0.30), lineWidth: 0.75)
+                    .strokeBorder(EvergreenTheme.accent.opacity(isHovered && isEnabled ? 0 : 0.30), lineWidth: 0.75)
             }
             .opacity(isEnabled ? 1 : 0.45)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
             .onHover { isHovered = $0 }

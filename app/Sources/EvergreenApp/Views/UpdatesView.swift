@@ -8,6 +8,9 @@ struct UpdatesView: View {
     let config: ConfigModel
     let scope: UpdatesModel.Scope
     var hasPackageManagers: Bool = false
+    var activity: AppModel.Activity = .idle
+    var busyReason: String? = nil
+    var canEditConfig: Bool = true
     var pendingCombinedBatch: Binding<Bool> = .constant(false)
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
@@ -113,7 +116,9 @@ struct UpdatesView: View {
 
         Group {
             if let error = model.state.errorMessage {
-                ErrorStateView(title: isPackages ? "Couldn’t Load Packages" : "Couldn’t Load Updates", message: error) {
+                ErrorStateView(title: isPackages ? "Couldn’t Load Packages" : "Couldn’t Load Updates",
+                               message: error,
+                               retryDisabled: !model.canCheck) {
                     Task { await model.check() }
                 }
             } else if (model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
@@ -181,45 +186,45 @@ struct UpdatesView: View {
             .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification))
             .receive(on: RunLoop.main)) { _ in refreshRunningApps() }
         .task { await model.load() }
-        .onChange(of: config.patterns) { Task { await model.load() } }
-        .onChange(of: model.canCheck) {
-            if model.canCheck { Task { await model.load() } }
+        .onChange(of: config.patterns) { Task { await model.syncInventoryIfNeeded() } }
+        .onChange(of: model.canCheck) { _, canCheck in
+            if !canCheck {
+                storeConfirmation = nil
+            } else {
+                consumeCombinedBatchRequest()
+                Task { await model.syncInventoryIfNeeded() }
+            }
         }
         .alert("Enable in-app App Store updates?", isPresented: Binding(
             get: { storeConfirmation != nil }, set: { if !$0 { storeConfirmation = nil } }
         ), presenting: storeConfirmation) { item in
-            Button("Enable and Update") { enableStoreUpdates(target: item) }
+            Button("Enable and Update") {
+                Task { await model.enableStoreUpdates(for: item) }
+            }
             Button("Cancel", role: .cancel) {}
         } message: { item in
             Text("Evergreen will refresh the App Store listing and update \(item.name). macOS handles authorization.")
         }
         .sheet(item: $batchConfirmation) { context in
             UpdateBatchReview(
+                model: model,
+                busyReason: busyReason,
                 primaryScope: context.primaryScope,
                 primaryTargets: context.primaryTargets,
                 secondaryTargets: context.secondaryTargets,
                 visibleIDs: context.visibleIDs,
-                initiallyIncludeSecondary: context.initiallyIncludeSecondary,
-                confirm: { selected in
-                    Task { await model.installSelection(selected) }
-                }
+                initiallyIncludeSecondary: context.initiallyIncludeSecondary
             )
-        }
-        .alert(title, isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            if model.offerAppStoreOnError {
-                Button("Open App Store", action: model.openAppStore)
-            }
-            if model.offerHistoryOnError {
-                Button("Show History", action: model.showHistory)
-            }
-            Button("OK") { model.error = nil }
-        } message: {
-            Text(model.error ?? "")
         }
     }
 
     private func consumeCombinedBatchRequest() {
-        guard pendingCombinedBatch.wrappedValue, model.state == .loaded else { return }
+        guard pendingCombinedBatch.wrappedValue else { return }
+        if model.installingID != nil || model.isFinalizingInstall || model.isEnablingStoreUpdates {
+            pendingCombinedBatch.wrappedValue = false
+            return
+        }
+        guard model.state == .loaded, model.canCheck else { return }
         pendingCombinedBatch.wrappedValue = false
         openCombinedBatchReview()
     }
@@ -255,17 +260,21 @@ struct UpdatesView: View {
 
     private func heroBanner(sections: [ResultSection]) -> some View {
         let batchCount = model.batchCandidates(in: scope).count
-        let isInstallingInScope = model.installingID != nil && (isAll || model.installingScope == scope)
-        let fraction = isInstallingInScope ? model.installProgress?.fractionCompleted : nil
+        let fraction = model.installingID != nil ? model.installProgress?.fractionCompleted : nil
+        let showIndeterminateSpinner = model.isChecking || model.isEnablingStoreUpdates
+            || activity == .runningScheduledUpdates || activity == .finalizingInstall
+            || activity == .installingSelfUpdate
+            || (model.installingID != nil && fraction == nil && model.activeBatchProgress == nil)
 
         return EvergreenHeroBanner(
             eyebrow: isAll ? "Apps, Packages & macOS" : (isPackages ? "Packages" : "Applications & macOS"),
             title: summary,
             subtitle: heroSubtitle,
             titleAccessibilityID: "\(accessibilityPrefix).summary",
-            progress: model.batchProgress(in: scope),
+            progress: model.installingID != nil ? model.activeBatchProgress : nil,
             progressFraction: fraction,
-            isBusy: model.isChecking || (isInstallingInScope && fraction == nil && model.batchProgress(in: scope) == nil)
+            isBusy: showIndeterminateSpinner,
+            busyAccessibilityLabel: busyReason ?? "Working"
         ) {
             if model.installingID != nil {
                 HStack(spacing: 10) {
@@ -282,10 +291,51 @@ struct UpdatesView: View {
                     Button {
                         model.cancelCurrentInstall()
                     } label: {
-                        Label("Cancel", systemImage: "xmark.circle")
+                        Label(model.isCancellingInstall ? "Cancelling…" : "Cancel", systemImage: "xmark.circle")
                     }
                     .buttonStyle(HeroButtonStyle(prominent: false))
+                    .disabled(!model.canCancelInstall)
+                    .help(model.isCancellingInstall ? "Cancelling current update…" : "Cancel current update")
                     .accessibilityIdentifier("\(accessibilityPrefix).cancelInstall")
+                }
+            } else if model.isEnablingStoreUpdates {
+                HStack(spacing: 10) {
+                    Button {} label: {
+                        Label("Enabling…", systemImage: "hourglass")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: false))
+                    .disabled(true)
+                    .help(busyReason ?? "")
+
+                    Button {} label: {
+                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
+                              systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: true))
+                    .disabled(true)
+                    .help(busyReason ?? "")
+                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+                }
+            } else if model.isChecking {
+                HStack(spacing: 10) {
+                    Button {
+                        model.cancelCheck()
+                    } label: {
+                        Label(model.isCancellingCheck ? "Stopping…" : "Cancel Check", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: false))
+                    .disabled(!model.canCancelCheck)
+                    .help(model.isCancellingCheck ? (busyReason ?? "") : "Stop checking for updates")
+                    .accessibilityIdentifier("\(accessibilityPrefix).cancelCheck")
+
+                    Button {} label: {
+                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
+                              systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(HeroButtonStyle(prominent: true))
+                    .disabled(true)
+                    .help(busyReason ?? "")
+                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
                 }
             } else {
                 HStack(spacing: 10) {
@@ -296,6 +346,7 @@ struct UpdatesView: View {
                     }
                     .buttonStyle(HeroButtonStyle(prominent: false))
                     .disabled(!model.canCheck)
+                    .help(!model.canCheck ? (busyReason ?? "") : "Check for updates")
                     .accessibilityIdentifier("\(accessibilityPrefix).check")
 
                     Button {
@@ -316,6 +367,7 @@ struct UpdatesView: View {
                     }
                     .buttonStyle(HeroButtonStyle(prominent: true))
                     .disabled(!model.canCheck || batchCount == 0)
+                    .help(!model.canCheck ? (busyReason ?? "") : "")
                     .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
                 }
             }
@@ -403,18 +455,38 @@ struct UpdatesView: View {
     }
 
     private var heroSubtitle: String? {
-        if (isAll || model.installingScope == scope), let installingID = model.installingID {
+        if let installingID = model.installingID {
             let name = model.items.first(where: { $0.id == installingID })?.name
             let phase = model.installProgress?.summary ?? "Updating…"
-            let stopNote = model.isStoppingBatch ? " · Stopping after current" : ""
+            let stopNote = if model.isCancellingInstall {
+                " · Cancelling…"
+            } else if model.isStoppingAfterCurrent {
+                " · Stopping after current"
+            } else {
+                ""
+            }
+            if !isAll, let active = model.installingScope, active != scope {
+                let prefix = active == .packages ? "Package update in progress" : "App update in progress"
+                if let name { return "\(prefix): \(name) · \(phase)\(stopNote)" }
+                return "\(prefix) · \(phase)\(stopNote)"
+            }
             if let name { return "\(name) · \(phase)\(stopNote)" }
             return "\(phase)\(stopNote)"
         }
-        if let active = model.installingScope, active != scope {
-            let phase = model.installProgress?.summary ?? "Updating…"
-            return (active == .packages ? "Package update in progress · " : "App update in progress · ") + phase
+        if model.isEnablingStoreUpdates {
+            return "Updating settings and refreshing App Store updates…"
+        }
+        if model.isFinalizingInstall {
+            return "Refreshing update status and history…"
+        }
+        if activity == .runningScheduledUpdates {
+            return "Scheduled updates are currently running…"
+        }
+        if activity == .installingSelfUpdate {
+            return "Evergreen is installing its own update…"
         }
         if model.isChecking {
+            if model.isCancellingCheck { return "Stopping update check…" }
             if isAll { return "Checking installed apps, packages, and macOS…" }
             return isPackages ? "Checking installed packages…" : "Checking installed apps, catalogs, and macOS…"
         }
@@ -433,12 +505,20 @@ struct UpdatesView: View {
     }
 
     private var summary: String {
-        if let progress = model.batchProgress(in: scope) { return "Updating \(progress.current) of \(progress.total)…" }
-        if isAll, model.installingID != nil {
+        if model.installingID != nil {
+            if let progress = model.activeBatchProgress, isAll || model.installingScope == scope {
+                return "Updating \(progress.current) of \(progress.total)…"
+            }
+            if !isAll, let active = model.installingScope, active != scope {
+                return active == .packages ? "Package update in progress…" : "App update in progress…"
+            }
             return model.installingScope == .packages ? "Updating package…" : "Updating app…"
         }
-        if model.installingScope == scope { return isPackages ? "Updating package…" : "Updating app…" }
-        if model.isChecking { return "Checking for updates…" }
+        if model.isEnablingStoreUpdates { return "Enabling App Store updates…" }
+        if model.isFinalizingInstall { return "Finishing update…" }
+        if activity == .runningScheduledUpdates { return "Running scheduled updates…" }
+        if activity == .installingSelfUpdate { return "Updating Evergreen…" }
+        if model.isChecking { return model.isCancellingCheck ? "Stopping check…" : "Checking for updates…" }
         if model.checkedAt != nil {
             let count = model.updateCount(in: scope)
             if count == 1 { return "1 update ready" }
@@ -652,10 +732,10 @@ struct UpdatesView: View {
 
     // MARK: - Section Rendering
 
-    private func storeOptIn(for result: ResultSection) -> (() -> Void)? {
-        guard !config.settings.directAppStoreUpdates, config.canEdit, model.canCheck,
+    private func storeOptIn(for result: ResultSection) -> (action: () -> Void, isEnabled: Bool)? {
+        guard !config.settings.directAppStoreUpdates,
               result.rows.contains(where: { $0.item.isMacAppStoreApp && $0.item.status == .available }) else { return nil }
-        return { enableStoreUpdates() }
+        return ({ Task { await model.enableStoreUpdates() } }, model.canCheck && canEditConfig)
     }
 
     @ViewBuilder
@@ -668,7 +748,8 @@ struct UpdatesView: View {
             count: result.rows.count,
             defaults: UpdateSectionExpansion.Defaults(search: effectiveSearch, hasUpdates: result.defaultExpanded),
             headerAction: result.headerAction,
-            enableStoreUpdates: storeOptIn(for: result)
+            enableStoreUpdates: storeOptIn(for: result),
+            busyReason: busyReason
         ) {
             ForEach(Array(result.rows.enumerated()), id: \.element.item.id) { index, presentation in
                 let item = presentation.item
@@ -686,15 +767,18 @@ struct UpdatesView: View {
                     isRunning: current.isRunning,
                     location: item.path.flatMap { copies.contains($0) ? $0 : nil },
                     showSourceBadge: result.showSourceBadges,
-                    canInstall: model.canCheck,
+                    canActivate: model.canActivate(current),
                     canQueue: model.canQueue(current),
                     isAnotherInstalling: model.installingID != nil && model.installingID != current.id,
                     isQueued: model.isQueued(current.id),
+                    isCancellingInstall: model.isCancellingInstall,
+                    isStoppingBatch: model.isStoppingBatch,
+                    busyReason: busyReason,
                     installProgress: presentation.isInstalling ? model.installProgress : nil,
                     failure: model.rowFailures[current.id],
                     isExpanded: expandedIDs.contains(current.id),
                     whitelistLabel: exactWhitelist != nil ? "Remove from Whitelist" : (matchedByPattern ? nil : "Add to Whitelist"),
-                    canEditWhitelist: config.canEdit && model.canCheck,
+                    canEditWhitelist: canEditConfig,
                     onToggleExpand: {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             if expandedIDs.contains(current.id) {
@@ -749,17 +833,11 @@ struct UpdatesView: View {
     // MARK: - Helpers & Actions
 
     private func refreshRunningApps() {
-        runningApps = Set(NSWorkspace.shared.runningApplications.compactMap { app in
-            guard !app.isTerminated, app.activationPolicy != .prohibited,
-                  let id = app.bundleIdentifier, let url = app.bundleURL else { return nil }
-            return ApplicationIdentity(bundleID: id, path: url.path)
-        })
+        runningApps = UpdatesModel.liveRunningApps()
     }
 
     private func withLiveRunningStatus(_ item: UpdateItem) -> UpdateItem {
-        guard let path = item.path, let id = item.bundleID else { return item }
-        let running = ApplicationIdentity(bundleID: id, path: path)
-        return item.withRunningStatus(runningApps.contains(running))
+        UpdatesModel.withLiveRunningStatus(item, running: runningApps)
     }
 
     @ViewBuilder
@@ -767,10 +845,10 @@ struct UpdatesView: View {
         if let path = item.path, let id = item.bundleID {
             if let exact = config.exactEntry(for: id) {
                 Button("Remove from Whitelist") { config.remove([exact.pattern], undoManager: undoManager) }
-                    .disabled(!config.canEdit || !model.canCheck)
+                    .disabled(!canEditConfig)
             } else if !Whitelist.matches(patterns: config.patterns, bundleID: id) {
                 Button("Add to Whitelist") { config.add(id, undoManager: undoManager) }
-                    .disabled(!config.canEdit || !model.canCheck)
+                    .disabled(!canEditConfig)
             }
             Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -779,22 +857,6 @@ struct UpdatesView: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(id, forType: .string)
             }
-        }
-    }
-
-    private func enableStoreUpdates(target: UpdateItem? = nil) {
-        var settings = config.settings
-        settings.directAppStoreUpdates = true
-        guard config.save(settings: settings) else { return }
-        Task {
-            await model.check()
-            guard let target, model.error == nil else { return }
-            guard let row = model.items.first(where: { $0.id == target.id && $0.bundleID == target.bundleID }),
-                  row.action == .install, row.offeredVersion == target.offeredVersion else {
-                model.error = "The update offer for \(target.name) changed. Review the refreshed list."
-                return
-            }
-            await model.install(withLiveRunningStatus(row))
         }
     }
 }
@@ -907,7 +969,8 @@ private struct UpdateSectionCard<Rows: View>: View {
     let count: Int
     let defaults: UpdateSectionExpansion.Defaults
     let headerAction: (title: String, run: () -> Void)?
-    let enableStoreUpdates: (() -> Void)?
+    let enableStoreUpdates: (action: () -> Void, isEnabled: Bool)?
+    var busyReason: String? = nil
     @ViewBuilder let rows: () -> Rows
     @State private var expansion = UpdateSectionExpansion()
 
@@ -956,9 +1019,11 @@ private struct UpdateSectionCard<Rows: View>: View {
                 }
 
                 if let enableStoreUpdates {
-                    Button("Enable In-App Updates", action: enableStoreUpdates)
+                    Button("Enable In-App Updates", action: enableStoreUpdates.action)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(!enableStoreUpdates.isEnabled)
+                        .help(!enableStoreUpdates.isEnabled ? (busyReason ?? "") : "")
                 }
                 if let headerAction {
                     Button(headerAction.title, action: headerAction.run)
@@ -989,10 +1054,13 @@ private struct UpdateCardRow: View {
     let isRunning: Bool
     let location: String?
     let showSourceBadge: Bool
-    let canInstall: Bool
+    let canActivate: Bool
     let canQueue: Bool
     let isAnotherInstalling: Bool
     let isQueued: Bool
+    let isCancellingInstall: Bool
+    let isStoppingBatch: Bool
+    let busyReason: String?
     let installProgress: InstallProgress?
     let failure: UpdatesModel.RowFailure?
     let isExpanded: Bool
@@ -1174,6 +1242,7 @@ private struct UpdateCardRow: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(!canEditWhitelist)
+                            .help(!canEditWhitelist ? (busyReason ?? "") : "")
                     }
                     if let onRevealInFinder {
                         Button("Show in Finder", action: onRevealInFinder)
@@ -1253,7 +1322,12 @@ private struct UpdateCardRow: View {
         HStack(spacing: 10) {
             if presentation.isInstalling {
                 HStack(spacing: 8) {
-                    if let fraction = installProgress?.fractionCompleted {
+                    if isCancellingInstall {
+                        ProgressView().controlSize(.small)
+                        Text("Cancelling…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else if let fraction = installProgress?.fractionCompleted {
                         VStack(alignment: .trailing, spacing: 3) {
                             Text(installProgress?.summary ?? "Downloading…")
                                 .font(.caption.weight(.medium))
@@ -1276,7 +1350,9 @@ private struct UpdateCardRow: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Cancel update")
+                    .disabled(isCancellingInstall)
+                    .opacity(isCancellingInstall ? 0.45 : 1)
+                    .help(isCancellingInstall ? "Cancelling update…" : "Cancel update")
                     .accessibilityLabel("Cancel update for \(item.name)")
                 }
             } else if isQueued {
@@ -1291,6 +1367,8 @@ private struct UpdateCardRow: View {
                             .font(.system(size: 9, weight: .bold))
                     }
                     .buttonStyle(.plain)
+                    .disabled(isStoppingBatch)
+                    .opacity(isStoppingBatch ? 0.45 : 1)
                     .help("Remove from queue")
                     .accessibilityLabel("Remove \(item.name) from queue")
                 }
@@ -1300,13 +1378,13 @@ private struct UpdateCardRow: View {
                 .background(EvergreenTheme.accent.opacity(0.11), in: Capsule())
             } else if isDirectUpgrade, let title = presentation.actionTitle {
                 let buttonTitle = (item.action == .install && isAnotherInstalling) ? "Queue" : title
-                let isButtonEnabled = item.action == .install ? canQueue : canInstall
                 Button(action: activate) {
                     Text(buttonTitle)
                         .frame(minWidth: 68)
                 }
                 .buttonStyle(RowPrimaryButtonStyle())
-                .disabled(!isButtonEnabled)
+                .disabled(!canActivate)
+                .help(!canActivate ? (busyReason ?? "") : "")
                 .accessibilityLabel("\(buttonTitle) for \(item.name)")
             } else {
                 if shouldShowStatusChip {
@@ -1314,11 +1392,6 @@ private struct UpdateCardRow: View {
                 }
                 if let title = presentation.actionTitle {
                     let buttonTitle = (item.action == .install && isAnotherInstalling) ? "Queue" : title
-                    let isButtonDisabled: Bool = {
-                        if item.action == .install { return !canQueue }
-                        if item.action == .enableStoreUpdates { return !canInstall }
-                        return false
-                    }()
                     Button(action: activate) {
                         Text(buttonTitle)
                             .lineLimit(1)
@@ -1326,7 +1399,8 @@ private struct UpdateCardRow: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .disabled(isButtonDisabled)
+                    .disabled(!canActivate)
+                    .help(!canActivate ? (busyReason ?? "") : "")
                     .accessibilityLabel("\(buttonTitle) for \(item.name)")
                 }
             }
@@ -1395,29 +1469,33 @@ private struct MicroBadge: View {
 // MARK: - Batch Confirmation Sheet
 
 private struct UpdateBatchReview: View {
+    let model: UpdatesModel
+    let busyReason: String?
     let primaryScope: UpdatesModel.Scope
     let primaryTargets: [UpdateItem]
     let secondaryTargets: [UpdateItem]
     let visibleIDs: Set<String>?
-    let confirm: ([UpdateItem]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var includeSecondary: Bool
     @State private var skipRunning = false
     @State private var excludedIDs: Set<String> = []
+    @State private var submissionError: String?
 
     init(
+        model: UpdatesModel,
+        busyReason: String?,
         primaryScope: UpdatesModel.Scope,
         primaryTargets: [UpdateItem],
         secondaryTargets: [UpdateItem],
         visibleIDs: Set<String>?,
-        initiallyIncludeSecondary: Bool,
-        confirm: @escaping ([UpdateItem]) -> Void
+        initiallyIncludeSecondary: Bool
     ) {
+        self.model = model
+        self.busyReason = busyReason
         self.primaryScope = primaryScope
         self.primaryTargets = primaryTargets
         self.secondaryTargets = secondaryTargets
         self.visibleIDs = visibleIDs
-        self.confirm = confirm
         _includeSecondary = State(initialValue: initiallyIncludeSecondary)
     }
 
@@ -1630,6 +1708,25 @@ private struct UpdateBatchReview: View {
                 .accessibilityLabel("Updates to install")
             }
 
+            if !model.canCheck {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(busyReason ?? "Wait for the current activity to finish.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let submissionError {
+                Label(submissionError, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
             HStack {
                 Text("\(selectedTargets.count) of \(activeTargets.count) selected")
                     .font(.caption)
@@ -1640,11 +1737,14 @@ private struct UpdateBatchReview: View {
                     .keyboardShortcut(.cancelAction)
                 Button(selectedTargets.count == activeTargets.count ? "Update All (\(selectedTargets.count))" : "Update \(selectedTargets.count)") {
                     let chosen = selectedTargets
-                    dismiss()
-                    confirm(chosen)
+                    if model.startInstallSelection(chosen) {
+                        dismiss()
+                    } else {
+                        submissionError = busyReason ?? "Selected updates are no longer available to install."
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedTargets.isEmpty)
+                .disabled(selectedTargets.isEmpty || !model.canCheck)
                 .keyboardShortcut(.defaultAction)
             }
         }

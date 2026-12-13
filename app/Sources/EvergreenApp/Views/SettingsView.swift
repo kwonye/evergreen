@@ -67,8 +67,23 @@ private struct BehaviorSettingsView: View {
                     Button("Reload") { config.reload(); draft = config.settings }
                 }
             }
+            if model.activity.isBusy {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.busyReason ?? "An activity is in progress.")
+                                .font(.callout)
+                            Text("Settings can be changed once this finishes.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
             if schedule {
                 ScheduleFields(draft: $draft, hasPackageManagers: model.hasPackageManagers)
+                    .disabled(!model.canEditConfiguration)
                 UpcomingRunSection(model: model, settings: draft, pendingChange: isDirty)
                 Section {
                     Toggle(ScheduleSetupCopy.backgroundToggleTitle(appName: AppInfo.displayName), isOn: Binding(
@@ -78,7 +93,7 @@ private struct BehaviorSettingsView: View {
                             catch { saveError = error.localizedDescription }
                         }
                     ))
-                    .disabled(!model.backgroundUpdates.isAvailable)
+                    .disabled(!model.backgroundUpdates.isAvailable || !model.canEditConfiguration)
                     if model.backgroundUpdates.needsApproval {
                         Button(ScheduleSetupCopy.approvalTitle, action: model.backgroundUpdates.openLoginItemsSettings)
                     }
@@ -93,6 +108,7 @@ private struct BehaviorSettingsView: View {
                 }
             } else {
                 UpdateBehaviorFields(draft: $draft)
+                    .disabled(!model.canEditConfiguration)
                 AppManagementFields()
             }
             if !problems.isEmpty {
@@ -112,14 +128,19 @@ private struct BehaviorSettingsView: View {
                         Text("Fix the errors above to save.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                    } else if config.canEdit {
+                    } else if model.canEditConfiguration {
                         Text("Changes save automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if model.activity.isBusy {
+                        Text(model.busyReason ?? "Settings are locked while busy.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if isDirty {
                         Button("Revert") { draft = config.settings }
+                            .disabled(!model.canEditConfiguration)
                     }
                 }
             }
@@ -135,9 +156,12 @@ private struct BehaviorSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if schedule { model.backgroundUpdates.refresh() }
         }
+        .onChange(of: config.settings) { old, updated in
+            if draft == old { draft = updated }
+        }
         .onChange(of: draft) {
             guard initialized, draft != config.settings else { return }
-            if problems.isEmpty && config.canEdit {
+            if problems.isEmpty && model.canEditConfiguration {
                 save()
             } else {
                 saved = false
@@ -326,7 +350,7 @@ private struct GeneralSettingsView: View {
                         model.config.reload()
                         showingSetup = true
                     }
-                    .disabled(!model.isEngineReady)
+                    .disabled(!model.isEngineReady || model.activity.isBusy)
                 }
             }
             Section {
@@ -440,8 +464,8 @@ private struct GeneralSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack {
-                        if model.scheduler.isBusy {
-                            Text("Available when the current run finishes.")
+                        if model.activity.isBusy {
+                            Text(model.busyReason ?? "Available when the current activity finishes.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -450,8 +474,7 @@ private struct GeneralSettingsView: View {
                             model.stateDirectoryPath = draftStateFolder
                             Task { await model.bootstrap() }
                         }
-                        .disabled(model.engineState == .loading || model.scheduler.isBusy || model.updates.isBusy
-                                  || draftStateFolder == model.stateDirectoryPath)
+                        .disabled(model.activity.isBusy || draftStateFolder == model.stateDirectoryPath)
                     }
                 }
             }

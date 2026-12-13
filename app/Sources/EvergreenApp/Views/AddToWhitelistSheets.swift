@@ -7,6 +7,7 @@ struct AddPatternSheet: View {
     let inventory: InventoryModel
     /// The main window's undo manager (a sheet has its own).
     var undoManager: UndoManager?
+    var canEdit: Bool = true
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -22,7 +23,7 @@ struct AddPatternSheet: View {
         var seen = Set<String>()
         return inventory.matches(for: trimmed).filter { seen.insert($0.bundleID).inserted }
     }
-    private var canAdd: Bool { !trimmed.isEmpty && validation == nil && config.canEdit }
+    private var canAdd: Bool { !trimmed.isEmpty && validation == nil && config.canEdit && canEdit }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -96,6 +97,7 @@ struct AddRunningAppSheet: View {
     let config: ConfigModel
     let inventory: InventoryModel
     var undoManager: UndoManager?
+    var canEdit: Bool = true
     @Environment(\.dismiss) private var dismiss
     @State private var selection = Set<String>()
     @State private var filter = ""
@@ -145,7 +147,7 @@ struct AddRunningAppSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(selection.isEmpty || !config.canEdit)
+                .disabled(selection.isEmpty || !config.canEdit || !canEdit)
             }
         }
         .padding(20)

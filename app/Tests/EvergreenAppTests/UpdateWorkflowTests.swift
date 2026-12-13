@@ -184,4 +184,216 @@ struct UpdateWorkflowTests {
         updates.clearRecentUpdates(in: .all)
         #expect(updates.recentUpdates(in: .all).isEmpty)
     }
+
+    @Test func batchTargetsUseQueuedItemsAndSupportDequeueAndDeduplication() async {
+        let app = appModel()
+        let updates = app.updates
+        let alpha = appItem("Alpha")
+        let beta = appItem("Beta")
+        let gamma = appItem("Gamma")
+
+        var installedNames: [String] = []
+        var alphaStarted: CheckedContinuation<Void, Never>?
+        var releaseAlpha: CheckedContinuation<Void, Never>?
+
+        let runTask = Task { @MainActor in
+            await updates.performInstall([alpha, beta, gamma, beta], asBatch: true) { item in
+                installedNames.append(item.name)
+                if item.name == "Alpha" {
+                    alphaStarted?.resume()
+                    await withCheckedContinuation { releaseAlpha = $0 }
+                }
+                return updatedCopy(item)
+            }
+        }
+
+        await withCheckedContinuation { alphaStarted = $0 }
+        #expect(updates.isQueued(beta.id))
+        #expect(updates.isQueued(gamma.id))
+        #expect(!updates.canQueue(beta))
+        #expect(!updates.canQueue(gamma))
+        #expect(updates.batchProgress(in: .software)?.current == 1)
+        #expect(updates.batchProgress(in: .software)?.total == 3)
+
+        await updates.enqueue(beta)
+        #expect(updates.batchProgress(in: .software)?.total == 3)
+
+        updates.dequeue(beta.id)
+        #expect(!updates.isQueued(beta.id))
+        #expect(updates.batchProgress(in: .software)?.total == 2)
+
+        releaseAlpha?.resume()
+        await runTask.value
+
+        #expect(installedNames == ["Alpha", "Gamma"])
+        #expect(updates.queuedItems.isEmpty)
+        #expect(updates.installingID == nil)
+    }
+
+    @Test func stopAfterCurrentDisablesFurtherQueueingAndKeepsCancelEnabled() async {
+        let app = appModel()
+        let updates = app.updates
+        let alpha = appItem("Alpha")
+        let beta = appItem("Beta")
+        let gamma = appItem("Gamma")
+
+        var installedNames: [String] = []
+        var alphaStarted: CheckedContinuation<Void, Never>?
+        var releaseAlpha: CheckedContinuation<Void, Never>?
+
+        let runTask = Task { @MainActor in
+            await updates.performInstall([alpha, beta], asBatch: true) { item in
+                installedNames.append(item.name)
+                if item.name == "Alpha" {
+                    alphaStarted?.resume()
+                    await withCheckedContinuation { releaseAlpha = $0 }
+                }
+                return updatedCopy(item)
+            }
+        }
+
+        await withCheckedContinuation { alphaStarted = $0 }
+        #expect(updates.canQueue(gamma))
+        #expect(updates.canStopAfterCurrent)
+        #expect(updates.canCancelInstall)
+
+        updates.stopAfterCurrent()
+        #expect(updates.isStoppingAfterCurrent)
+        #expect(!updates.isCancellingInstall)
+        #expect(updates.isStoppingBatch)
+        #expect(!updates.canStopAfterCurrent)
+        #expect(!updates.canQueue(gamma))
+        #expect(updates.canCancelInstall)
+        #expect(updates.queuedItems.isEmpty)
+
+        await updates.enqueue(gamma)
+        #expect(updates.queuedItems.isEmpty)
+
+        releaseAlpha?.resume()
+        await runTask.value
+
+        #expect(installedNames == ["Alpha"])
+    }
+
+    @Test func cancelCurrentInstallDisablesCancelAndQueueAndClearsQueue() async {
+        let app = appModel()
+        let updates = app.updates
+        let alpha = appItem("Alpha")
+        let beta = appItem("Beta")
+        let gamma = appItem("Gamma")
+
+        var alphaStarted: CheckedContinuation<Void, Never>?
+        var releaseAlpha: CheckedContinuation<Void, Never>?
+
+        let runTask = Task { @MainActor in
+            await updates.performInstall([alpha, beta], asBatch: true) { item in
+                if item.name == "Alpha" {
+                    alphaStarted?.resume()
+                    await withCheckedContinuation { releaseAlpha = $0 }
+                    throw CancellationError()
+                }
+                return updatedCopy(item)
+            }
+        }
+
+        await withCheckedContinuation { alphaStarted = $0 }
+        updates.cancelCurrentInstall()
+        #expect(updates.isCancellingInstall)
+        #expect(!updates.isStoppingAfterCurrent)
+        #expect(updates.isStoppingBatch)
+        #expect(!updates.canCancelInstall)
+        #expect(!updates.canStopAfterCurrent)
+        #expect(!updates.canQueue(gamma))
+        #expect(updates.queuedItems.isEmpty)
+
+        releaseAlpha?.resume()
+        await runTask.value
+
+        #expect(updates.error == "Update All stopped. Any remaining apps can be updated later.")
+        #expect(updates.installingID == nil)
+    }
+
+    @Test func dismissErrorOnlyClearsMatchingErrorID() {
+        let app = appModel()
+        let updates = app.updates
+
+        updates.error = "First error"
+        let firstID = updates.errorID
+        #expect(firstID != nil)
+
+        updates.error = "Second error"
+        let secondID = updates.errorID
+        #expect(secondID != nil)
+        #expect(firstID != secondID)
+
+        updates.dismissError(id: firstID)
+        #expect(updates.error == "Second error")
+
+        updates.dismissError(id: secondID)
+        #expect(updates.error == nil)
+        #expect(updates.errorID == nil)
+    }
+
+    @Test func appModelActivityAndGatesTrackInstallStopAndCancel() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("evergreen-workflow-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var options = LaunchOptions()
+        options.snapshotDirectory = "/fixtures/snapshots"
+        options.configPath = tempDir.appendingPathComponent("config.json").path
+        let app = AppModel(launchOptions: options)
+        let savedStateDir = app.stateDirectoryPath
+        app.stateDirectoryPath = tempDir.path
+        defer { app.stateDirectoryPath = savedStateDir }
+
+        #expect(app.activity == .starting)
+        #expect(app.busyReason == "Starting Evergreen…")
+        #expect(!app.canEditConfiguration)
+        #expect(!app.canRefreshCurrentPane)
+        #expect(!app.canCheckForEvergreenUpdates)
+
+        await app.bootstrap()
+        #expect(app.activity == .idle)
+        #expect(app.busyReason == nil)
+        #expect(app.canEditConfiguration)
+
+        let updates = app.updates
+        let alpha = appItem("Alpha")
+        let beta = appItem("Beta")
+        var alphaStarted: CheckedContinuation<Void, Never>?
+        var releaseAlpha: CheckedContinuation<Void, Never>?
+
+        let runTask = Task { @MainActor in
+            await updates.performInstall([alpha, beta], asBatch: true) { item in
+                if item.name == "Alpha" {
+                    alphaStarted?.resume()
+                    await withCheckedContinuation { releaseAlpha = $0 }
+                }
+                return updatedCopy(item)
+            }
+        }
+
+        await withCheckedContinuation { alphaStarted = $0 }
+        #expect(app.activity == .installingUpdates(cancelling: false, stoppingAfterCurrent: false))
+        #expect(app.busyReason == "An update is in progress.")
+        #expect(app.isApplying)
+        #expect(!app.canEditConfiguration)
+        #expect(!app.canRefreshCurrentPane)
+        #expect(!app.canCheckForEvergreenUpdates)
+
+        updates.stopAfterCurrent()
+        #expect(app.activity == .installingUpdates(cancelling: false, stoppingAfterCurrent: true))
+        #expect(app.busyReason == "Finishing current update…")
+
+        updates.cancelCurrentInstall()
+        #expect(app.activity == .installingUpdates(cancelling: true, stoppingAfterCurrent: false))
+        #expect(app.busyReason == "Cancelling current update…")
+
+        releaseAlpha?.resume()
+        await runTask.value
+        #expect(app.activity == .idle)
+        #expect(!app.isApplying)
+        #expect(app.canEditConfiguration)
+    }
 }

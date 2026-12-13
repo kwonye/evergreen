@@ -6,7 +6,10 @@ import Observation
 @Observable
 final class ScheduledRunsModel {
     @ObservationIgnored private unowned let app: AppModel
-    @ObservationIgnored private var queuedRun: Date?
+    @ObservationIgnored private var queuedRun: Date? {
+        didSet { hasQueuedRun = queuedRun != nil }
+    }
+    private(set) var hasQueuedRun = false
     private(set) var isBusy = false
     private(set) var missed: ScheduleReminder? {
         didSet {
@@ -25,11 +28,11 @@ final class ScheduledRunsModel {
             queuedRun = nil
             return
         }
-        if let queuedRun, !isBusy && !app.updates.isBusy {
+        if let queuedRun, !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling {
             await runMissedNow(expectedAt: queuedRun)
             return
         }
-        if !isBusy, !app.updates.isBusy, let slot = try? await client.scheduledRunDue(),
+        if !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling, let slot = try? await client.scheduledRunDue(),
            await app.updateEvergreenBeforeRun(scheduledFor: slot) { return }
         app.backgroundUpdates.refresh()
         if app.backgroundUpdates.isEnabled {
@@ -42,10 +45,11 @@ final class ScheduledRunsModel {
             }
             return
         }
-        guard !isBusy, !app.updates.isBusy else { return }
+        guard !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling else { return }
         // The idle check is cheap. Only occupy the UI while a run or reminder check is due.
         do {
-            guard try await client.scheduleNeedsService(), !isBusy, !app.updates.isBusy, app.client === client else {
+            guard try await client.scheduleNeedsService(), !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling,
+                  app.client === client else {
                 missed = try? await client.pendingSchedule()
                 return
             }
@@ -67,8 +71,13 @@ final class ScheduledRunsModel {
         if ran { await app.updates.check() }
     }
 
+    func runQueuedIfReady() async {
+        guard let queuedRun, !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling else { return }
+        await runMissedNow(expectedAt: queuedRun)
+    }
+
     func runMissedNow(expectedAt: Date) async {
-        guard !isBusy, !app.updates.isBusy, let client = app.client else {
+        guard !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling, let client = app.client else {
             queuedRun = expectedAt
             return
         }

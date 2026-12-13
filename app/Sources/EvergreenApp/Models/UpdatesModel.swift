@@ -33,8 +33,13 @@ final class UpdatesModel {
         let updatedAt: Date
     }
 
+    enum InstallStopMode: Equatable {
+        case none, stopAfterCurrent, cancelling
+    }
+
     @ObservationIgnored private unowned let app: AppModel
     @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
     @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
     @ObservationIgnored private weak var cacheClient: EngineClient?
     @ObservationIgnored private var recentCheck: UpdateCheckCache?
@@ -43,24 +48,33 @@ final class UpdatesModel {
     private(set) var items: [UpdateItem] = []
     private(set) var state: LoadState = .idle
     private(set) var isChecking = false
+    private(set) var isCancellingCheck = false
+    private(set) var isEnablingStoreUpdates = false
+    private(set) var isFinalizingInstall = false
     private(set) var installingID: String?
     private(set) var installingScope: Scope?
     private(set) var installProgress: InstallProgress?
     private(set) var queuedItems: [UpdateItem] = []
-    private(set) var isStoppingBatch = false
+    private(set) var installStopMode: InstallStopMode = .none
+    var isStoppingAfterCurrent: Bool { installStopMode == .stopAfterCurrent }
+    var isCancellingInstall: Bool { installStopMode == .cancelling }
+    var isStoppingBatch: Bool { installStopMode != .none }
     private(set) var rowFailures: [String: RowFailure] = [:]
     private(set) var recentUpdates: [RecentUpdate] = []
-    private var batchProgress: (current: Int, total: Int)?
+    private var completedInBatch = 0
+    private var isBatchRun = false
     private(set) var checkedAt: Date?
     /// The alert on screen. Its actions belong to this one message, so dismissing the alert
     /// or showing another message can't carry them over.
     private struct PresentedError {
+        let id = UUID()
         var message: String
         var offersAppStore = false
         var offersHistory = false
     }
 
     private var presentedError: PresentedError?
+    var errorID: UUID? { presentedError?.id }
     var error: String? {
         get { presentedError?.message }
         set { presentedError = newValue.map { PresentedError(message: $0) } }
@@ -68,13 +82,20 @@ final class UpdatesModel {
     var offerAppStoreOnError: Bool { presentedError?.offersAppStore == true }
     var offerHistoryOnError: Bool { presentedError?.offersHistory == true }
 
+    func dismissError(id: UUID?) {
+        guard let id, presentedError?.id == id else { return }
+        presentedError = nil
+    }
+
     init(app: AppModel) { self.app = app }
 
-    var isBusy: Bool { isChecking || state.isLoading || installingID != nil }
-    var canCheck: Bool { !isBusy && app.isEngineReady && !app.scheduler.isBusy }
+    var isBusy: Bool { isChecking || state.isLoading || installingID != nil || isFinalizingInstall || isEnablingStoreUpdates }
+    var canCheck: Bool { !isBusy && app.isEngineReady && !app.scheduler.isBusy && !app.selfUpdate.isInstalling }
+    var canCancelCheck: Bool { isChecking && !isCancellingCheck && !isEnablingStoreUpdates }
+    var canCancelInstall: Bool { installingID != nil && !isCancellingInstall }
     var hasPendingQueue: Bool { !queuedItems.isEmpty }
     var canStopAfterCurrent: Bool {
-        installingID != nil && !isStoppingBatch && ((batchProgress.map { $0.current < $0.total } == true) || !queuedItems.isEmpty)
+        installingID != nil && installStopMode == .none && !queuedItems.isEmpty
     }
 
     func isQueued(_ id: String) -> Bool {
@@ -82,12 +103,45 @@ final class UpdatesModel {
     }
 
     func canQueue(_ item: UpdateItem) -> Bool {
-        item.action == .install && (app.isEngineReady || installingID != nil) && !app.scheduler.isBusy
-            && !isChecking && !state.isLoading && installingID != item.id && !isQueued(item.id)
+        item.action == .install
+            && !app.scheduler.isBusy
+            && !app.selfUpdate.isInstalling
+            && !isChecking
+            && !state.isLoading
+            && !isEnablingStoreUpdates
+            && !isFinalizingInstall
+            && installStopMode == .none
+            && (app.isEngineReady || installingID != nil)
+            && installingID != item.id
+            && !isQueued(item.id)
+    }
+
+    func canActivate(_ item: UpdateItem) -> Bool {
+        switch item.action {
+        case .install:
+            canQueue(item)
+        case .enableStoreUpdates:
+            canCheck && app.config.canEdit
+        case .openApp:
+            !isChecking && !state.isLoading && !app.scheduler.isBusy && !app.selfUpdate.isInstalling
+                && !isEnablingStoreUpdates && installingID != item.id
+        case .openSystemSettings, .openStore, .openRelease, .openLink:
+            installingID != item.id
+        case nil:
+            false
+        }
+    }
+
+    var activeBatchProgress: (current: Int, total: Int)? {
+        guard installingID != nil else { return nil }
+        let total = completedInBatch + 1 + queuedItems.count
+        guard isBatchRun || total > 1 else { return nil }
+        return (completedInBatch + 1, total)
     }
 
     func batchProgress(in scope: Scope) -> (current: Int, total: Int)? {
-        (scope == .all || installingScope == scope) ? batchProgress : nil
+        guard let progress = activeBatchProgress else { return nil }
+        return (scope == .all || installingScope == scope) ? progress : nil
     }
     func updateCount(in scope: Scope) -> Int {
         items.count {
@@ -123,37 +177,48 @@ final class UpdatesModel {
 
     func dequeue(_ id: String) {
         queuedItems.removeAll { $0.id == id }
-        if let current = batchProgress, current.total > current.current {
-            batchProgress = (current.current, max(current.current, current.total - 1))
-        }
+    }
+
+    func cancelCheck() {
+        guard canCancelCheck else { return }
+        isCancellingCheck = true
+        activeCheckTask?.cancel()
     }
 
     func cancelCurrentInstall() {
-        isStoppingBatch = true
+        guard canCancelInstall else { return }
+        installStopMode = .cancelling
         queuedItems.removeAll()
         activeInstallTask?.cancel()
     }
 
     func stopAfterCurrent() {
-        isStoppingBatch = true
+        guard canStopAfterCurrent else { return }
+        installStopMode = .stopAfterCurrent
         queuedItems.removeAll()
-        if let current = batchProgress {
-            batchProgress = (current.current, current.current)
-        }
     }
 
     func load() async {
         let needsInventory = state == .idle || cacheClient !== app.client
         if needsInventory {
             await reloadInventory()
-        } else if state == .loaded, !isBusy, displayedWhitelist != app.config.patterns {
+        } else {
+            await syncInventoryIfNeeded()
+        }
+        guard state == .loaded, launchCheckStarted else { return }
+        await check(automatic: true, reuseInventory: needsInventory)
+    }
+
+    func syncInventoryIfNeeded() async {
+        guard !isBusy, app.isEngineReady, !app.scheduler.isBusy else { return }
+        if state == .idle || cacheClient !== app.client {
+            await reloadInventory()
+        } else if state == .loaded, displayedWhitelist != app.config.patterns {
             // Whitelist edits invalidate affected rows without checking every app again.
             let previous = UpdateCheckCache(attemptedAt: Date(), checkedAt: checkedAt,
                                             items: items.filter { $0.status != .excluded })
             await reloadInventory(preserving: previous)
         }
-        guard state == .loaded, launchCheckStarted else { return }
-        await check(automatic: true, reuseInventory: needsInventory)
     }
 
     private func reloadInventory(preserving previous: UpdateCheckCache? = nil) async {
@@ -204,28 +269,40 @@ final class UpdatesModel {
     }
 
     private func startCheck(automatic: Bool, reuseInventory: Bool) -> Task<Void, Never>? {
-        guard !isChecking, installingID == nil, !app.scheduler.isBusy, let client = app.client else { return nil }
+        guard !isBusy, app.isEngineReady, !app.scheduler.isBusy, !app.selfUpdate.isInstalling,
+              let client = app.client else { return nil }
         if automatic, recentCheck?.allowsAutomaticCheck(at: Date()) == false { return nil }
         isChecking = true
+        isCancellingCheck = false
         error = nil
         // A check belongs to the app, so leaving the pane doesn't cancel it.
-        return Task { await performCheck(client, reuseInventory: reuseInventory) }
+        let task = Task { await performCheck(client, reuseInventory: reuseInventory) }
+        activeCheckTask = task
+        return task
     }
 
     private func performCheck(_ client: EngineClient, reuseInventory: Bool) async {
-        defer { isChecking = false }
+        defer {
+            isChecking = false
+            isCancellingCheck = false
+            activeCheckTask = nil
+            if !isEnablingStoreUpdates {
+                Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+            }
+        }
         let previousItems = items
         let previousDate = checkedAt
         if !reuseInventory { await reloadInventory() }
         guard state == .loaded else { return }
-        let started = Date()
-        let fingerprint = await client.updateConfigFingerprint()
-        let attempted = UpdateCheckCache(attemptedAt: started, checkedAt: previousDate ?? checkedAt,
-                                         items: previousItems.isEmpty ? items : previousItems)
-        recentCheck = attempted
-        try? await client.saveUpdateCheck(attempted, configFingerprint: fingerprint)
-        checkedAt = nil
         do {
+            try Task.checkCancellation()
+            let started = Date()
+            let fingerprint = await client.updateConfigFingerprint()
+            let attempted = UpdateCheckCache(attemptedAt: started, checkedAt: previousDate ?? checkedAt,
+                                             items: previousItems.isEmpty ? items : previousItems)
+            recentCheck = attempted
+            try? await client.saveUpdateCheck(attempted, configFingerprint: fingerprint)
+            checkedAt = nil
             try await client.checkForUpdates(items) { [weak self] result in
                 await self?.replace(result)
             }
@@ -234,10 +311,66 @@ final class UpdatesModel {
             recentCheck = completed
             try? await client.saveUpdateCheck(completed, configFingerprint: fingerprint)
         } catch is CancellationError {
+            checkedAt = previousDate
             return
         } catch {
+            checkedAt = previousDate
             self.error = "The check couldn’t finish. Try again."
         }
+    }
+
+    func enableStoreUpdates(for target: UpdateItem? = nil) async {
+        guard canCheck, app.config.canEdit, let client = app.client else { return }
+        isEnablingStoreUpdates = true
+        var settings = app.config.settings
+        settings.directAppStoreUpdates = true
+        guard app.config.save(settings: settings) else {
+            isEnablingStoreUpdates = false
+            return
+        }
+        isChecking = true
+        isCancellingCheck = false
+        error = nil
+        await performCheck(client, reuseInventory: false)
+        guard let target else {
+            isEnablingStoreUpdates = false
+            Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+            return
+        }
+        guard error == nil, state == .loaded else {
+            isEnablingStoreUpdates = false
+            Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+            return
+        }
+        guard let row = items.first(where: { $0.id == target.id && $0.bundleID == target.bundleID }),
+              row.action == .install, row.offeredVersion == target.offeredVersion else {
+            isEnablingStoreUpdates = false
+            error = "The update offer for \(target.name) changed. Review the refreshed list."
+            Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+            return
+        }
+        let resolvedTarget = Self.withLiveRunningStatus(row)
+        guard let task = startInstallTask([resolvedTarget], asBatch: false, client: client) else {
+            isEnablingStoreUpdates = false
+            Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+            return
+        }
+        isEnablingStoreUpdates = false
+        await task.value
+    }
+
+    static func liveRunningApps() -> Set<ApplicationIdentity> {
+        Set(NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated, app.activationPolicy != .prohibited,
+                  let id = app.bundleIdentifier, let url = app.bundleURL else { return nil }
+            return ApplicationIdentity(bundleID: id, path: url.path)
+        })
+    }
+
+    static func withLiveRunningStatus(_ item: UpdateItem, running: Set<ApplicationIdentity>? = nil) -> UpdateItem {
+        guard let path = item.path, let id = item.bundleID else { return item }
+        let apps = running ?? liveRunningApps()
+        return item.withRunningStatus(apps.contains(ApplicationIdentity(bundleID: id, path: path)))
     }
 
     func install(_ item: UpdateItem) async {
@@ -249,33 +382,52 @@ final class UpdatesModel {
         rowFailures.removeValue(forKey: item.id)
         if installingID != nil {
             queuedItems.append(item)
-            if let current = batchProgress {
-                batchProgress = (current.current, current.total + 1)
-            } else {
-                batchProgress = (1, 1 + queuedItems.count)
-            }
+            isBatchRun = true
             return
         }
-        await install([item], asBatch: false)
+        guard canCheck, let client = app.client,
+              let task = startInstallTask([item], asBatch: false, client: client) else { return }
+        await task.value
     }
 
     func installAll(_ approved: [UpdateItem], in scope: Scope) async {
+        guard canCheck, let client = app.client else { return }
         let current = Set(batchCandidates(in: scope).map(\.id))
-        await install(approved.filter { current.contains($0.id) }, asBatch: true)
+        let targets = deduplicated(approved.filter { current.contains($0.id) })
+        guard !targets.isEmpty, let task = startInstallTask(targets, asBatch: true, client: client) else { return }
+        await task.value
+    }
+
+    @discardableResult
+    func startInstallSelection(_ approved: [UpdateItem]) -> Bool {
+        guard canCheck, let client = app.client else { return false }
+        let current = Set(allBatchCandidates.map(\.id))
+        let selected = deduplicated(approved.filter { current.contains($0.id) })
+        guard !selected.isEmpty else { return false }
+        return startInstallTask(selected, asBatch: selected.count > 1, client: client) != nil
     }
 
     func installSelection(_ approved: [UpdateItem]) async {
+        guard canCheck, let client = app.client else { return }
         let current = Set(allBatchCandidates.map(\.id))
-        let selected = approved.filter { current.contains($0.id) }
-        guard !selected.isEmpty else { return }
-        await install(selected, asBatch: selected.count > 1)
+        let selected = deduplicated(approved.filter { current.contains($0.id) })
+        guard !selected.isEmpty,
+              let task = startInstallTask(selected, asBatch: selected.count > 1, client: client) else { return }
+        await task.value
     }
 
-    private func install(_ targets: [UpdateItem], asBatch: Bool) async {
-        guard canCheck, let first = targets.first, first.action == .install, let client = app.client else { return }
+    private func deduplicated(_ targets: [UpdateItem]) -> [UpdateItem] {
+        var seen = Set<String>()
+        return targets.filter { seen.insert($0.id).inserted }
+    }
+
+    private func startInstallTask(_ targets: [UpdateItem], asBatch: Bool, client: EngineClient) -> Task<Void, Never>? {
+        let deduped = deduplicated(targets)
+        guard let first = deduped.first, first.action == .install else { return nil }
+        configureInstallState(deduped, asBatch: asBatch)
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.performInstall(targets, asBatch: asBatch) { [weak self] target in
+            await self.runInstallLoop(first: first) { [weak self] target in
                 try await client.installUpdate(target) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         if self?.installingID == target.id {
@@ -284,56 +436,58 @@ final class UpdatesModel {
                     }
                 }
             }
+            self.activeInstallTask = nil
         }
         activeInstallTask = task
-        await task.value
-        activeInstallTask = nil
+        return task
+    }
+
+    private func configureInstallState(_ deduped: [UpdateItem], asBatch: Bool) {
+        guard let first = deduped.first else { return }
+        installingScope = Scope.packages.includes(first) ? .packages : .software
+        installingID = first.id
+        installProgress = InstallProgress(phase: .preparing)
+        queuedItems = Array(deduped.dropFirst())
+        installStopMode = .none
+        isBatchRun = asBatch || deduped.count > 1
+        completedInBatch = 0
+        error = nil
     }
 
     func performInstall(_ targets: [UpdateItem], asBatch: Bool,
                         using installer: (UpdateItem) async throws -> UpdateItem) async {
-        guard let first = targets.first else { return }
-        installingScope = Scope.packages.includes(first) ? .packages : .software
-        installingID = first.id
-        installProgress = InstallProgress(phase: .preparing)
-        isStoppingBatch = false
-        error = nil
+        let deduped = deduplicated(targets)
+        guard let first = deduped.first else { return }
+        configureInstallState(deduped, asBatch: asBatch)
+        await runInstallLoop(first: first, using: installer)
+    }
+
+    private func runInstallLoop(first: UpdateItem,
+                                using installer: (UpdateItem) async throws -> UpdateItem) async {
         defer {
             installingID = nil
             installingScope = nil
             installProgress = nil
-            batchProgress = nil
             queuedItems.removeAll()
-            isStoppingBatch = false
+            installStopMode = .none
+            isBatchRun = false
+            completedInBatch = 0
+            isFinalizingInstall = false
         }
-        var pending = targets
-        var completed = 0
-        var isBatchRun = asBatch
         var messages: [String] = []
         var offersAppStore = false
         var offersHistory = false
-        while true {
-            let item: UpdateItem
-            if !pending.isEmpty {
-                item = pending.removeFirst()
-            } else if !isStoppingBatch, !queuedItems.isEmpty {
-                item = queuedItems.removeFirst()
-                isBatchRun = true
-            } else {
+        var nextItem: UpdateItem? = first
+        while let item = nextItem {
+            if installStopMode == .cancelling || Task.isCancelled {
+                queuedItems.removeAll()
+                if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             }
-
             installingScope = Scope.packages.includes(item) ? .packages : .software
             installingID = item.id
             installProgress = InstallProgress(phase: .preparing)
             rowFailures.removeValue(forKey: item.id)
-
-            let remainingCount = pending.count + queuedItems.count
-            if isBatchRun || remainingCount > 0 {
-                batchProgress = (completed + 1, completed + 1 + remainingCount)
-            } else {
-                batchProgress = nil
-            }
 
             do {
                 let updated = try await installer(item)
@@ -355,19 +509,31 @@ final class UpdatesModel {
                 // A batch can't point to one app's History, so only a single install offers it.
                 offersHistory = !isBatchRun && recommendsHistory
             }
-            completed += 1
-            if isStoppingBatch {
-                pending.removeAll()
+            completedInBatch += 1
+            if installStopMode != .none {
                 queuedItems.removeAll()
                 break
             }
+            nextItem = queuedItems.isEmpty ? nil : queuedItems.removeFirst()
         }
-        await app.history.refresh()
-        await app.inventory.refresh()
+        isFinalizingInstall = true
+        installingID = nil
+        installingScope = nil
+        installProgress = nil
+        queuedItems.removeAll()
+        installStopMode = .none
+        isBatchRun = false
+        completedInBatch = 0
+        await Task { @MainActor [app] in
+            await app.history.refresh()
+            await app.inventory.refresh()
+        }.value
+        isFinalizingInstall = false
         if !messages.isEmpty {
             presentedError = PresentedError(message: messages.joined(separator: "\n\n"),
                                             offersAppStore: offersAppStore, offersHistory: offersHistory)
         }
+        Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
     }
 
     private func recordRecentUpdate(from before: UpdateItem, to after: UpdateItem) {

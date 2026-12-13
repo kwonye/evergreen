@@ -7,11 +7,15 @@ struct WhitelistView: View {
     let config: ConfigModel
     let inventory: InventoryModel
     let addRequest: Int
+    var canEdit: Bool = true
+    var busyReason: String? = nil
 
     @Environment(\.undoManager) private var undoManager
     @State private var selection = Set<String>()
     @State private var sheet: AddSheet?
     @State private var openPanelError: String?
+
+    private var isEditable: Bool { config.canEdit && canEdit }
 
     enum AddSheet: String, Identifiable {
         case runningApp, manual
@@ -31,14 +35,16 @@ struct WhitelistView: View {
                             Label("Remove", systemImage: "minus")
                         }
                         .help("Remove the selected entries (⌫)")
-                        .disabled(!config.canEdit)
+                        .disabled(!isEditable)
                     }
                 }
             }
             .sheet(item: $sheet) { sheet in
                 switch sheet {
-                case .runningApp: AddRunningAppSheet(config: config, inventory: inventory, undoManager: undoManager)
-                case .manual: AddPatternSheet(config: config, inventory: inventory, undoManager: undoManager)
+                case .runningApp:
+                    AddRunningAppSheet(config: config, inventory: inventory, undoManager: undoManager, canEdit: isEditable)
+                case .manual:
+                    AddPatternSheet(config: config, inventory: inventory, undoManager: undoManager, canEdit: isEditable)
                 }
             }
             .alert("Couldn’t Add App", isPresented: Binding(
@@ -49,7 +55,7 @@ struct WhitelistView: View {
                 Text(openPanelError ?? "")
             }
             .onChange(of: addRequest) {
-                if config.canEdit { sheet = .manual }
+                if isEditable { sheet = .manual }
             }
             .onChange(of: config.entries) {
                 selection.formIntersection(config.patterns)
@@ -83,14 +89,29 @@ struct WhitelistView: View {
                                 Label("Add Pattern…", systemImage: "asterisk")
                             }
                             .buttonStyle(HeroButtonStyle(prominent: false))
-                            .disabled(!config.canEdit)
+                            .disabled(!isEditable)
+                            .help(!isEditable ? (busyReason ?? "") : "")
 
                             Button(action: chooseInstalledApp) {
                                 Label("Add App…", systemImage: "plus")
                             }
                             .buttonStyle(HeroButtonStyle(prominent: true))
-                            .disabled(!config.canEdit)
+                            .disabled(!isEditable)
+                            .help(!isEditable ? (busyReason ?? "") : "")
                         }
+                    }
+
+                    if config.canEdit && !isEditable {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(busyReason ?? "Wait for the current activity to finish before editing the whitelist.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     if config.entries.isEmpty {
@@ -116,13 +137,13 @@ struct WhitelistView: View {
                                         Label("Running App…", systemImage: "macwindow")
                                     }
                                     .buttonStyle(.bordered)
-                                    .disabled(inventory.candidatesForWhitelist.isEmpty || !config.canEdit)
+                                    .disabled(inventory.candidatesForWhitelist.isEmpty || !isEditable)
 
                                     Button(action: chooseInstalledApp) {
                                         Label("Installed App…", systemImage: "folder")
                                     }
                                     .buttonStyle(RowPrimaryButtonStyle())
-                                    .disabled(!config.canEdit)
+                                    .disabled(!isEditable)
 
                                     Button {
                                         sheet = .manual
@@ -130,7 +151,7 @@ struct WhitelistView: View {
                                         Label("Bundle ID or Pattern…", systemImage: "asterisk")
                                     }
                                     .buttonStyle(.bordered)
-                                    .disabled(!config.canEdit)
+                                    .disabled(!isEditable)
                                 }
                             }
                             .padding(.vertical, 44)
@@ -149,14 +170,14 @@ struct WhitelistView: View {
                                 WhitelistRow(
                                     entry: entry,
                                     matches: inventory.matches(for: entry.pattern),
-                                    canEdit: config.canEdit,
+                                    canEdit: isEditable,
                                     remove: { config.remove([entry.pattern], undoManager: undoManager) }
                                 )
                                 .contextMenu {
                                     Button("Remove from Whitelist") {
                                         config.remove([entry.pattern], undoManager: undoManager)
                                     }
-                                    .disabled(!config.canEdit)
+                                    .disabled(!isEditable)
                                     Button("Copy") {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(entry.pattern, forType: .string)
@@ -188,11 +209,11 @@ struct WhitelistView: View {
             Label("Add", systemImage: "plus")
         }
         .help("Add to whitelist (⌘N for a bundle ID or pattern)")
-        .disabled(!config.canEdit)
+        .disabled(!isEditable)
     }
 
     private func removeSelected() {
-        guard config.canEdit, !selection.isEmpty else { return }
+        guard isEditable, !selection.isEmpty else { return }
         config.remove(selection, undoManager: undoManager)
         selection.removeAll()
     }

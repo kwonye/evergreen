@@ -36,13 +36,17 @@ struct ContentView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if let missed = model.scheduler.missed, relevant(missed) {
                         HStack(spacing: 12) {
-                            Image(systemName: "clock.badge.exclamationmark")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.orange)
+                            if model.scheduler.isBusy {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "clock.badge.exclamationmark")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.orange)
+                            }
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Scheduled update missed")
+                                Text(model.scheduler.isBusy ? "Running missed updates" : "Scheduled update missed")
                                     .font(.callout.weight(.medium))
-                                Text("Ready to run pending updates now.")
+                                Text(missedBannerSubtitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -52,7 +56,8 @@ struct ContentView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(!model.updates.canCheck)
+                            .disabled(!model.updates.canCheck || model.scheduler.hasQueuedRun)
+                            .help((!model.updates.canCheck ? model.busyReason : nil) ?? "")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
@@ -61,6 +66,22 @@ struct ContentView: View {
                             Rectangle().fill(.orange.opacity(0.22)).frame(height: 0.5)
                         }
                     }
+                }
+                .alert(updatesAlertTitle, isPresented: Binding(
+                    get: { model.updates.error != nil },
+                    set: { presented in
+                        if !presented { model.updates.dismissError(id: model.updates.errorID) }
+                    }
+                )) {
+                    if model.updates.offerAppStoreOnError {
+                        Button("Open App Store") { model.updates.openAppStore() }
+                    }
+                    if model.updates.offerHistoryOnError {
+                        Button("Show History") { model.updates.showHistory() }
+                    }
+                    Button("OK") { model.updates.dismissError(id: model.updates.errorID) }
+                } message: {
+                    Text(model.updates.error ?? "")
                 }
         }
         .task {
@@ -82,6 +103,17 @@ struct ContentView: View {
         } message: {
             Text(model.config.actionError ?? "")
         }
+    }
+
+    private var missedBannerSubtitle: String {
+        if model.scheduler.isBusy { return "Running scheduled updates…" }
+        if model.scheduler.hasQueuedRun { return "Queued to run when the current activity finishes." }
+        if model.activity.isBusy { return model.busyReason ?? "Available when the current activity finishes." }
+        return "Ready to run pending updates now."
+    }
+
+    private var updatesAlertTitle: String {
+        (model.selection ?? model.defaultUpdatesSection).title
     }
 
     private func relevant(_ reminder: ScheduleReminder) -> Bool {
@@ -112,15 +144,27 @@ struct ContentView: View {
             switch model.selection ?? model.defaultUpdatesSection {
             case .all:
                 UpdatesView(model: model.updates, config: model.config, scope: .all,
-                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
+                            hasPackageManagers: model.hasPackageManagers,
+                            activity: model.activity, busyReason: model.busyReason,
+                            canEditConfig: model.canEditConfiguration,
+                            pendingCombinedBatch: $model.pendingCombinedBatch)
             case .updates:
                 UpdatesView(model: model.updates, config: model.config, scope: .software,
-                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
+                            hasPackageManagers: model.hasPackageManagers,
+                            activity: model.activity, busyReason: model.busyReason,
+                            canEditConfig: model.canEditConfiguration,
+                            pendingCombinedBatch: $model.pendingCombinedBatch)
             case .packages:
                 UpdatesView(model: model.updates, config: model.config, scope: .packages,
-                            hasPackageManagers: model.hasPackageManagers, pendingCombinedBatch: $model.pendingCombinedBatch)
+                            hasPackageManagers: model.hasPackageManagers,
+                            activity: model.activity, busyReason: model.busyReason,
+                            canEditConfig: model.canEditConfiguration,
+                            pendingCombinedBatch: $model.pendingCombinedBatch)
             case .whitelist:
-                WhitelistView(config: model.config, inventory: model.inventory, addRequest: model.whitelistAddRequest)
+                WhitelistView(config: model.config, inventory: model.inventory,
+                              addRequest: model.whitelistAddRequest,
+                              canEdit: model.canEditConfiguration,
+                              busyReason: model.busyReason)
             case .history:
                 HistoryView(history: model.history, stateDirectory: model.stateDirectory,
                             reveal: model.revealStateDirectoryInFinder)
@@ -260,23 +304,17 @@ private struct EngineStatusFooter: View {
     }
 
     private var color: Color {
-        switch model.engineState {
-        case .ready:
-            if model.scheduler.isBusy || model.updates.isBusy { EvergreenTheme.accent }
-            else if model.scheduler.error != nil { .orange }
-            else { EvergreenTheme.accent }
-        case .loading: .yellow
+        switch model.activity {
+        case .starting: .yellow
+        case .idle: model.scheduler.error != nil ? .orange : EvergreenTheme.accent
+        default: EvergreenTheme.accent
         }
     }
 
     private var text: String {
-        switch model.engineState {
-        case .ready:
-            if model.updates.installingID != nil { return "Installing update…" }
-            if model.updates.isChecking { return "Checking for updates…" }
-            if !model.scheduler.isBusy, model.scheduler.error != nil { return "Schedule needs attention" }
-            return model.scheduler.isBusy ? "Scheduled updates…" : "Ready"
-        case .loading: return "Starting engine…"
+        if model.activity == .idle {
+            return model.scheduler.error != nil ? "Schedule needs attention" : "Ready"
         }
+        return model.busyReason ?? "Ready"
     }
 }

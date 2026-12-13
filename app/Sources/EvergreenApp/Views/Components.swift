@@ -159,6 +159,7 @@ struct ErrorStateView: View {
     let title: String
     let message: String
     var retryTitle = "Try Again"
+    var retryDisabled = false
     var retry: (() -> Void)?
 
     var body: some View {
@@ -170,6 +171,7 @@ struct ErrorStateView: View {
         } actions: {
             if let retry {
                 Button(retryTitle, action: retry)
+                    .disabled(retryDisabled)
             }
         }
     }

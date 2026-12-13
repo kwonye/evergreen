@@ -122,13 +122,13 @@ struct EvergreenCommands: Commands {
                 Task { await model.refreshCurrentPane() }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(!model.isEngineReady)
+            .disabled(!model.canRefreshCurrentPane)
 
             Divider()
 
             Button("Add Whitelist Pattern…") { model.whitelistAddRequest += 1 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(model.selection != .whitelist || !model.config.canEdit)
+                .disabled(model.selection != .whitelist || !model.canEditConfiguration)
 
             Button("Reveal Config in Finder") { model.revealConfigInFinder() }
             Button("Reveal Reports in Finder") { model.revealStateDirectoryInFinder() }
