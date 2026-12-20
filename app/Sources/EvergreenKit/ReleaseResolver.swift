@@ -18,6 +18,17 @@ enum ReleaseSource: Sendable {
         return false
     }
 
+    /// An explicit association, custom channel or vendor-specific build mapping
+    /// must not pick up a download from an unrelated release track.
+    var canSupplementDownload: Bool {
+        switch self {
+        case .github(_, explicit: false): true
+        case .electron(let feed, explicit: false): feed.channel == "latest"
+        case .productJSON(let feed): feed.quality == "stable"
+        default: false
+        }
+    }
+
     var repository: ReleaseRepository? {
         if case .github(let repo, _) = self { return repo }
         return nil
@@ -115,7 +126,7 @@ enum ReleaseResolver {
         publicCatalog: @Sendable () async -> HomebrewCatalog?
     ) async throws -> ResolvedRelease? {
         let architecture = ReleaseArtifact.preferredArchitecture(forAppAt: app.path)
-        return try await resolve(sources: sources) { source in
+        return try await resolve(sources: sources, installedVersion: installedVersion) { source in
             switch source {
             case .github(let repository, _):
                 guard let release = try await repository.latestRelease(architecture: architecture) else {
@@ -130,9 +141,11 @@ enum ReleaseResolver {
             case .vendor(let feed):
                 return try await feed.probe(for: app)
             case .publicCatalog:
-                guard let catalog = await publicCatalog(),
-                      let release = catalog.newerRelease(bundleID: app.bundleID, appPath: app.path,
-                                                         installed: installedVersion) else {
+                guard let catalog = await publicCatalog() else {
+                    throw EngineFailure("Couldn’t check for updates. Try again.")
+                }
+                guard let release = catalog.release(bundleID: app.bundleID, appPath: app.path,
+                                                    installed: installedVersion) else {
                     return .unavailable
                 }
                 return .resolved(release)
@@ -142,15 +155,31 @@ enum ReleaseResolver {
 
     static func resolve(
         sources: [ReleaseSource],
+        installedVersion: String,
         probe: @Sendable (ReleaseSource) async throws -> ReleaseProbeOutcome
     ) async throws -> ResolvedRelease? {
         var firstError: (any Error)?
+        var announcement: ResolvedRelease?
         for source in sources {
             try Task.checkCancellation()
+            if announcement != nil, !source.isPublicCatalog { continue }
             do {
                 switch try await probe(source) {
                 case .resolved(let release):
-                    return ResolvedRelease(source: source, release: release)
+                    let resolved = ResolvedRelease(source: source, release: release)
+                    if let announcement {
+                        // A feed may announce an update without a usable Mac archive.
+                        // The catalog may supply the missing bytes only for that exact version.
+                        // A leading v is a tag convention. Keep build suffixes significant.
+                        guard release.version.trimmingPrefix(/[vV]/) == announcement.release.version.trimmingPrefix(/[vV]/),
+                              case .sha256 = release.artifact?.checksum else { return announcement }
+                        return resolved
+                    }
+                    guard release.artifact == nil, source.canSupplementDownload,
+                          release.compare(to: installedVersion) == .orderedDescending else {
+                        return resolved
+                    }
+                    announcement = resolved
                 case .stopChannelMismatch:
                     return nil
                 case .unavailable:
@@ -162,6 +191,7 @@ enum ReleaseResolver {
                 if firstError == nil { firstError = error }
             }
         }
+        if let announcement { return announcement }
         if let firstError { throw firstError }
         return nil
     }

@@ -56,6 +56,19 @@ struct UpdateCatalogTests {
         #expect(UpdateCatalog.dockerStatus("An update is available") == .available)
     }
 
+    @Test func runtimeSparkleFeedsOnlyUseSupportedStableChannels() {
+        let tailscale = "io.tailscale.ipn.macsys"
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: tailscale, version: "1.106.5")?.absoluteString
+                == "https://pkgs.tailscale.com/stable/appcast.xml")
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: tailscale, version: "1.107.0") == nil)
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: "io.tailscale.ipn.macos", version: "1.106.5") == nil)
+        let ghostty = "com.mitchellh.ghostty"
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: ghostty, version: "1.4.0")?.absoluteString
+                == "https://release.files.ghostty.org/appcast.xml")
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: ghostty, version: "nightly") == nil)
+        #expect(BackendRegistry.stableSparkleFeed(bundleID: ghostty, version: "1.5.0-beta.1") == nil)
+    }
+
     @Test func chatGPTUsesTheFeedForTheInstalledArchitecture() {
         let arm = NSNumber(value: NSBundleExecutableArchitectureARM64)
         let intel = NSNumber(value: NSBundleExecutableArchitectureX86_64)
@@ -104,11 +117,148 @@ struct UpdateCatalogTests {
         }]
         """.utf8)
         let catalog = try HomebrewCatalog(data: data)
-        #expect(catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "2.0")?.version == "3.0")
-        #expect(catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "3.0") == nil)
-        #expect(catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "4.0") == nil)
-        #expect(catalog.newerRelease(bundleID: "com.other.app", appPath: "/Applications/Example.app", installed: "2.0") == nil)
-        #expect(catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Vendor App.app", installed: "2.0") == nil)
+        #expect(catalog.release(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "2.0")?.version == "3.0")
+        #expect(catalog.release(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "3.0")?.version == "3.0")
+        #expect(catalog.release(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "4.0")?.version == "3.0")
+        #expect(catalog.release(bundleID: "com.other.app", appPath: "/Applications/Example.app", installed: "2.0") == nil)
+        #expect(catalog.release(bundleID: "com.example.app", appPath: "/Applications/Vendor App.app", installed: "2.0") == nil)
+    }
+
+    @Test func exactCatalogMatchResolvesCurrentInstalledApps() async throws {
+        let rows: [[String: Any]] = [[
+            "version": "3.2,189", "deprecated": false, "disabled": false,
+            "artifacts": [["app": ["Sample.app"]], ["uninstall": [["quit": "com.example.App"]]]],
+        ]]
+        let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: rows))
+        for version in ["3.2", "3.3"] {
+            let result = try await ReleaseResolver.resolve(sources: [.publicCatalog], for: sample(),
+                                                           installedVersion: version) { catalog }
+            #expect(result?.release.version == "3.2")
+            #expect(result?.release.artifact == nil)
+        }
+        let unmatched = try await ReleaseResolver.resolve(sources: [.publicCatalog], for: sample(id: "different.app"),
+                                                          installedVersion: "3.2") { catalog }
+        #expect(unmatched == nil)
+    }
+
+    @Test func missingDownloadUsesOnlyMatchingVerifiedRelease() async throws {
+        let repo = try #require(ReleaseRepository("example/app"))
+        let sources: [ReleaseSource] = [.github(repo, explicit: false), .publicCatalog]
+        let artifact = try #require(ReleaseArtifact(url: URL(string: "https://example.com/Example.dmg"),
+                                                    sha256: String(repeating: "b", count: 64)))
+        for alternative in ["2.0.0", "2.1.0", "1.9.0", "2.0.0+4"] {
+            let resolved = try await ReleaseResolver.resolve(sources: sources, installedVersion: "1.0") { source in
+                if source.isPublicCatalog { return .resolved(PublishedRelease(version: alternative, artifact: artifact)) }
+                return .resolved(PublishedRelease(version: "v2.0.0", artifact: nil))
+            }
+            let matches = alternative == "2.0.0"
+            #expect(resolved?.release.version == (matches ? "2.0.0" : "v2.0.0"))
+            #expect(resolved?.release.artifact == (matches ? artifact : nil))
+        }
+        let rolling = try #require(ReleaseArtifact(catalogURL: artifact.url, hash: "no_check", format: nil))
+        let unpinned = try await ReleaseResolver.resolve(sources: sources, installedVersion: "1.0") { source in
+            .resolved(PublishedRelease(version: "2.0", artifact: source.isPublicCatalog ? rolling : nil))
+        }
+        #expect(unpinned?.release.artifact == nil)
+        #expect(unpinned?.source.repository == repo)
+    }
+
+    @Test func replacementRequiresAnExistingDirectoryInAWritableParent() throws {
+        let folder = temporaryURL()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = folder.appendingPathComponent("App.app")
+        let link = folder.appendingPathComponent("Link.app")
+        let file = folder.appendingPathComponent("File.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: app)
+        try Data().write(to: file)
+        #expect(ReleaseInstaller.canStageReplacement(at: app.path))
+        #expect(!ReleaseInstaller.canStageReplacement(at: link.path))
+        #expect(!ReleaseInstaller.canStageReplacement(at: file.path))
+        #expect(!ReleaseInstaller.canStageReplacement(at: folder.appendingPathComponent("Missing.app").path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        #expect(!ReleaseInstaller.canStageReplacement(at: app.path))
+    }
+
+    @Test func oldEditorNameRequiresPinnedProductionArchiveAndExactIdentity() throws {
+        let id = "com.todesktop.230313mzl4w4u92"
+        let hash = String(repeating: "a", count: 64)
+        let cask: [String: Any] = [
+            "token": "grok-build-app", "version": "3.4.5", "disabled": false, "deprecated": false,
+            "url": "https://downloads.cursor.com/production/build/Cursor.zip", "sha256": hash,
+            "artifacts": [["app": ["Grok Build.app"]], ["zap": [["trash": [
+                "~/Library/Preferences/\(id).plist",
+                "~/Library/Saved Application State/todesktop.com.ToDesktop-Installer.savedState",
+            ]]]]],
+        ]
+        for (override, allowed) in [([String: String](), true), (["sha256": "no_check"], false),
+                                    (["url": "https://example.com/production/build/Cursor.zip"], false),
+                                    (["token": "unrelated"], false)] {
+            let row = cask.merging(override) { _, new in new }
+            let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: [row]))
+            let path = "/Applications/Cursor.app"
+            let offer = catalog.release(bundleID: id, appPath: path, installed: "3.0.0")
+            #expect((offer?.artifact != nil) == allowed)
+            #expect(catalog.release(bundleID: id, appPath: path, installed: "3.0.0-beta.2") == nil)
+            #expect(catalog.release(bundleID: "other", appPath: path, installed: "3.0.0") == nil)
+            #expect(catalog.release(bundleID: id, appPath: "/Applications/Other.app", installed: "3.0.0") == nil)
+        }
+    }
+
+    @Test(arguments: [Int32(0), 2, 4])
+    func scheduledClosedSparkleAppInstallsOnlyUnattendedUpdates(probe: Int32) async throws {
+        let folder = temporaryURL()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = URL(fileURLWithPath: try #require(canonicalPath(folder.path)))
+        let bundle = root.appendingPathComponent("Closed.app")
+        let contents = bundle.appendingPathComponent("Contents")
+        let executable = contents.appendingPathComponent("MacOS/Sample")
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("fixture".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let info = ["SUFeedURL": "https://example.com/appcast.xml", "CFBundleIdentifier": "com.example.App",
+                    "CFBundleExecutable": "Sample", "CFBundleShortVersionString": "1.0", "CFBundleVersion": "10"]
+        let plist = contents.appendingPathComponent("Info.plist")
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: plist)
+        let config = root.appendingPathComponent("config.json")
+        let runner = UpdaterProcess(searchPath: root.path) { arguments, _ in
+            if arguments.first == "/usr/bin/codesign", arguments.last == bundle.path {
+                return processOutput(stderr: "TeamIdentifier=FIXTURE")
+            }
+            guard arguments.first == "/usr/bin/true" else { return processOutput(code: 1) }
+            if arguments.contains("--probe") {
+                #expect(arguments == ["/usr/bin/true", bundle.path, "--probe", "--user-agent-name", "Evergreen"])
+                return processOutput(code: probe)
+            }
+            #expect(probe == 0)
+            #expect(arguments == ["/usr/bin/true", bundle.path, "--check-immediately", "--user-agent-name", "Evergreen"])
+            var updated = info
+            updated["CFBundleShortVersionString"] = "2.0"
+            try PropertyListSerialization.data(fromPropertyList: updated, format: .xml, options: 0).write(to: plist)
+            return processOutput()
+        }
+        let running = sample(path: bundle.path, hints: ["sparkle"])
+        let app = ManagedApp(bundleID: running.bundleID, name: running.name, path: running.path,
+                             processes: [], metadata: running.metadata, stale: false)
+        try Data(#"{"sparkle_cli":"/usr/bin/true"}"#.utf8).write(to: config)
+        let catalog = try UpdateCatalog(configURL: config, stateDirectory: root, process: runner)
+        let result = try await catalog.scheduledReleases([app], only: [])
+        if probe == 0 {
+            #expect(result.map(\.status) == [.updated])
+            #expect(result.first?.after == "2.0")
+        } else if probe == 2 {
+            #expect(result.map(\.status) == [.unsupported])
+        } else {
+            #expect(result.isEmpty)
+        }
+        #expect(try await catalog.scheduledReleases([running], only: []).isEmpty)
+        #expect(try await catalog.scheduledReleases([app], only: ["another.id"]).isEmpty)
+        try Data(#"{"sparkle_cli":"/usr/bin/true","whitelist":["com.example.App"]}"#.utf8).write(to: config)
+        let excluded = try UpdateCatalog(configURL: config, stateDirectory: root, process: runner)
+        #expect(try await excluded.scheduledReleases([app], only: []).isEmpty)
     }
 
     @Test func publicCaskSkipsAmbiguousIdentitiesAndInconsistentVersions() throws {
@@ -126,7 +276,7 @@ struct UpdateCatalogTests {
         let candidates = [[cask, cask]] + alternatives.map { change in [cask.merging(change) { _, replacement in replacement }] }
         for entries in candidates {
             let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: entries))
-            #expect(catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "1.0") == nil)
+            #expect(catalog.release(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "1.0") == nil)
         }
     }
 
@@ -151,7 +301,7 @@ struct UpdateCatalogTests {
         for (changes, installable) in variants {
             let row = cask.merging(changes) { _, replacement in replacement }
             let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: [row]))
-            let release = try #require(catalog.newerRelease(bundleID: "com.example.app",
+            let release = try #require(catalog.release(bundleID: "com.example.app",
                                                            appPath: "/Applications/Example.app", installed: "2.0"))
             #expect(release.version == "3.0")
             #expect((release.artifact != nil) == installable)
@@ -170,29 +320,30 @@ struct UpdateCatalogTests {
         let catalogWithBuild = try catalog("Studio", "org.example.studio", "https://example.com/Studio.dmg",
                                            version: "9.9.0.4841", hash: hash)
         func offer(_ installed: String) -> PublishedRelease? {
-            catalogWithBuild.newerRelease(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: installed)
+            catalogWithBuild.release(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: installed)
         }
         #expect(offer("9.7.1")?.version == "9.9.0.4841")
         #expect(offer("9.7.1")?.alternateBundleVersion == "9.9.0")
-        #expect(offer("9.9.0") == nil)
+        #expect(offer("9.9.0")?.version == "9.9.0")
+        #expect(offer("9.9.0")?.artifact == nil)
         #expect(offer("9.9.0.4840")?.version == "9.9.0.4841")
         #expect(offer("9.9.0.4840")?.alternateBundleVersion == nil)
 
         for (query, format) in [("extension=zip", ReleaseArtifact.Format.zip), ("format=DMG", .dmg)] {
             let indexed = try catalog("Notes", "org.example.notes", "https://downloads.example.org/latest?" + query,
                                       version: "2.0", hash: hash)
-            let offer = indexed.newerRelease(bundleID: "org.example.notes", appPath: "/Applications/Notes.app", installed: "1.0")
+            let offer = indexed.release(bundleID: "org.example.notes", appPath: "/Applications/Notes.app", installed: "1.0")
             #expect(offer?.artifact?.format == format)
             #expect(offer?.artifact?.checksum == .sha256(hash))
         }
         let withBuild = try catalog("Studio", "org.example.studio", "https://example.com/Studio.dmg",
                                     version: "3.2,411", hash: hash)
-        #expect(withBuild.newerRelease(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: "3.1")?.version == "3.2")
+        #expect(withBuild.release(bundleID: "org.example.studio", appPath: "/Applications/Studio.app", installed: "3.1")?.version == "3.2")
         #expect(ReleaseRepository.compare("4215", installed: "999") == .orderedDescending)
         #expect(ReleaseRepository.compare("4215", installed: "4.0") == nil)
         let rolling = try catalog("Mixer", "org.example.mixer", "https://downloads.example.org/current.zip",
                                   version: "2.0", hash: "no_check")
-        let archive = rolling.newerRelease(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "1.0")
+        let archive = rolling.release(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "1.0")
         #expect(archive?.artifact?.checksum == .installedPublisher)
     }
 
@@ -236,7 +387,7 @@ struct UpdateCatalogTests {
         ]
         let data = try JSONSerialization.data(withJSONObject: [row])
         let catalog = try HomebrewCatalog(data: data, architecture: architecture)
-        let release = catalog.newerRelease(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "2.0")
+        let release = catalog.release(bundleID: "com.example.app", appPath: "/Applications/Example.app", installed: "2.0")
         #expect(release?.artifact?.url.lastPathComponent == "Example-\(architecture).dmg")
     }
 
@@ -249,7 +400,7 @@ struct UpdateCatalogTests {
             "variations": ["sonoma": ["url": "https://downloads.example.org/Mixer.dmg"]],
         ]
         let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: [row]), architecture: architecture)
-        let release = catalog.newerRelease(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "2.0")
+        let release = catalog.release(bundleID: "org.example.mixer", appPath: "/Applications/Mixer.app", installed: "2.0")
         #expect(release?.artifact?.url.lastPathComponent == (architecture == "arm64" ? "MixerARM64.dmg" : "Mixer.dmg"))
     }
 
@@ -399,11 +550,11 @@ struct UpdateCatalogTests {
             ],
         ]
         let catalog = try HomebrewCatalog(data: JSONSerialization.data(withJSONObject: rows))
-        #expect(catalog.newerRelease(bundleID: "com.example.chat", appPath: "/Applications/Chat.app", installed: "1.0")?.version == "2.0")
-        #expect(catalog.newerRelease(bundleID: "md.Notes", appPath: "/Applications/Notes.app", installed: "6.0")?.version == "6.1")
-        #expect(catalog.newerRelease(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.5")?.version == "3.0")
-        #expect(catalog.newerRelease(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.9.0-beta.1") == nil)
-        #expect(catalog.newerRelease(bundleID: "org.example.browser", appPath: "/Applications/Browser.app", installed: "150.0") == nil)
+        #expect(catalog.release(bundleID: "com.example.chat", appPath: "/Applications/Chat.app", installed: "1.0")?.version == "2.0")
+        #expect(catalog.release(bundleID: "md.Notes", appPath: "/Applications/Notes.app", installed: "6.0")?.version == "6.1")
+        #expect(catalog.release(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.5")?.version == "3.0")
+        #expect(catalog.release(bundleID: "com.example.editor", appPath: "/Applications/Editor.app", installed: "2.9.0-beta.1") == nil)
+        #expect(catalog.release(bundleID: "org.example.browser", appPath: "/Applications/Browser.app", installed: "150.0") == nil)
     }
 
     @Test func homebrewVariationTagsSelectArchitectureWithoutFilenameHints() throws {
@@ -429,10 +580,10 @@ struct UpdateCatalogTests {
         let data = try JSONSerialization.data(withJSONObject: [directoryArch, missingIntelHash])
         let arm = try HomebrewCatalog(data: data, architecture: "arm64")
         let intel = try HomebrewCatalog(data: data, architecture: "x64")
-        #expect(arm.newerRelease(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-arm/Hub.dmg")
-        #expect(intel.newerRelease(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-x64/Hub.dmg")
-        #expect(arm.newerRelease(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact?.checksum == .sha256(armHash))
-        #expect(intel.newerRelease(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact == nil)
+        #expect(arm.release(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-arm/Hub.dmg")
+        #expect(intel.release(bundleID: "com.example.hub", appPath: "/Applications/Hub.app", installed: "1.0")?.artifact?.url.path == "/darwin-x64/Hub.dmg")
+        #expect(arm.release(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact?.checksum == .sha256(armHash))
+        #expect(intel.release(bundleID: "com.example.runner", appPath: "/Applications/Runner.app", installed: "1.0")?.artifact == nil)
     }
 
     @Test(arguments: ["arm64", "x64"])
@@ -501,14 +652,14 @@ struct UpdateCatalogTests {
     @Test func releaseResolverFallsBackOnUnavailableAndStopsOnChannelMismatch() async throws {
         let repo = try #require(ReleaseRepository("owner/app"))
         let sources: [ReleaseSource] = [.github(repo, explicit: false), .publicCatalog]
-        let fallback = try await ReleaseResolver.resolve(sources: sources) { source in
+        let fallback = try await ReleaseResolver.resolve(sources: sources, installedVersion: "1.0") { source in
             if case .publicCatalog = source { return .resolved(PublishedRelease(version: "2.0", artifact: nil)) }
             return .unavailable
         }
         #expect(fallback?.source.isPublicCatalog == true)
         #expect(fallback?.release.version == "2.0")
 
-        let stopped = try await ReleaseResolver.resolve(sources: [.vendor(.firefox), .publicCatalog]) { source in
+        let stopped = try await ReleaseResolver.resolve(sources: [.vendor(.firefox), .publicCatalog], installedVersion: "1.0") { source in
             if case .vendor = source { return .stopChannelMismatch }
             Issue.record("Should not fall through after an explicit channel mismatch")
             return .resolved(PublishedRelease(version: "99.0", artifact: nil))
@@ -516,7 +667,7 @@ struct UpdateCatalogTests {
         #expect(stopped == nil)
 
         await #expect(throws: EngineFailure("offline")) {
-            _ = try await ReleaseResolver.resolve(sources: sources) { source in
+            _ = try await ReleaseResolver.resolve(sources: sources, installedVersion: "1.0") { source in
                 if case .publicCatalog = source { return .unavailable }
                 throw EngineFailure("offline")
             }

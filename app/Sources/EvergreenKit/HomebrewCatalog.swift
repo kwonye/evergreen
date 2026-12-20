@@ -117,6 +117,7 @@ struct HomebrewCatalog: Sendable {
                 let id = String(match.1)
                 let lowered = id.lowercased()
                 guard !lowered.hasPrefix("com.apple."),
+                      lowered != "todesktop.com.todesktop-installer",
                       !lowered.hasSuffix(".shipit"),
                       !lowered.hasSuffix(".plist"),
                       !lowered.hasSuffix(".savedstate") else { continue }
@@ -213,7 +214,7 @@ struct HomebrewCatalog: Sendable {
                 matches[identity, default: []].append(cask)
             }
         }
-        releases = matches.compactMapValues { candidates in
+        var indexed: [Identity: Entry] = matches.compactMapValues { candidates in
             let selected: (cask: Cask, stableOnly: Bool)?
             if candidates.count == 1, let only = candidates.first {
                 selected = (only, false)
@@ -238,25 +239,43 @@ struct HomebrewCatalog: Sendable {
             let release = PublishedRelease(version: version, artifact: cask.releaseArtifact(architecture: architecture))
             return Entry(release: release, stableOnly: stableOnly)
         }
+
+        // The stable editor changed its filename. Accept the old filename only
+        // for the same bundle ID and a pinned archive from its production channel.
+        let editorID = "com.todesktop.230313mzl4w4u92"
+        let old = Identity(bundleID: editorID, appName: "Cursor.app")
+        let current = Identity(bundleID: editorID, appName: "Grok Build.app")
+        if matches[old] == nil, matches[current]?.count == 1, matches[current]?.first?.token == "grok-build-app",
+           let release = indexed[current]?.release, let artifact = release.artifact, case .sha256 = artifact.checksum,
+           artifact.url.host == "downloads.cursor.com", artifact.url.port == nil, artifact.url.path.hasPrefix("/production/") {
+            indexed[old] = Entry(release: release, stableOnly: true)
+        }
+        releases = indexed
     }
 
     private static func looksLikePrerelease(_ version: String) -> Bool {
         version.lowercased().contains(/-(alpha|beta|canary|dev|insider|nightly|pre|preview|rc|tip)([.-]|$)/)
     }
 
-    func newerRelease(bundleID: String, appPath: String, installed: String) -> PublishedRelease? {
+    /// An exact, comparable listing is also a successful check when no update is needed.
+    func release(bundleID: String, appPath: String, installed: String) -> PublishedRelease? {
         let key = Identity(bundleID: bundleID, appName: (appPath as NSString).lastPathComponent)
         guard let entry = releases[key] else { return nil }
         if entry.stableOnly && Self.looksLikePrerelease(installed) { return nil }
         var release = entry.release
-        guard ReleaseRepository.compare(release.version, installed: installed) == .orderedDescending else { return nil }
+        guard let comparison = release.compare(to: installed) else { return nil }
+        guard comparison == .orderedDescending else {
+            return PublishedRelease(version: release.version, artifact: nil)
+        }
         // A pinned archive can include a catalog build suffix absent from the signed bundle version.
         // Preserve all four components for apps that already expose four components.
         if case .sha256 = release.artifact?.checksum,
            installed.wholeMatch(of: /[0-9]+\.[0-9]+\.[0-9]+/) != nil,
            let match = release.version.wholeMatch(of: /([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+/) {
             let marketing = String(match.1)
-            guard ReleaseRepository.compare(marketing, installed: installed) == .orderedDescending else { return nil }
+            guard ReleaseRepository.compare(marketing, installed: installed) == .orderedDescending else {
+                return PublishedRelease(version: marketing, artifact: nil)
+            }
             release.alternateBundleVersion = marketing
         }
         return release

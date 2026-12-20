@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import os
 
 /// Live progress reported while an interactive update is running.
 public struct InstallProgress: Sendable, Equatable {
@@ -306,7 +305,7 @@ struct UpdateCatalog: Sendable {
             guard scope != .brew, row.package == nil, !row.isMacAppStoreApp else { return nil }
             switch route {
             case .releases: return row
-            case .backend where !app.processes.isEmpty:
+            case .backend(let backend) where !app.processes.isEmpty || backend.kind == .sparkle:
                 return row
             default: return nil
             }
@@ -354,28 +353,20 @@ struct UpdateCatalog: Sendable {
                 var manual = item(for: app, registries: registries).0
                 manual.status = target.status
                 manual.offeredVersion = target.offeredVersion
-                let catalogUnavailable = OSAllocatedUnfairLock(initialState: false)
                 let resolved = try await ReleaseResolver.resolve(
                     sources: sources,
                     for: app,
                     installedVersion: target.installedVersion
-                ) {
-                    let catalog = await HomebrewCatalog.fetch()
-                    if catalog == nil { catalogUnavailable.withLock { $0 = true } }
-                    return catalog
-                }
-                guard let resolved else {
-                    if catalogUnavailable.withLock({ $0 }) {
-                        throw EngineFailure("Couldn’t confirm the release. Try again.")
-                    }
-                    manual.detail = sources.first?.installFallbackDetail ?? "Open the app to check for updates."
-                    return manual
-                }
+                ) { await HomebrewCatalog.fetch() }
+                guard let resolved else { throw EngineFailure("Couldn’t confirm the release. Check for updates again.") }
                 manual.repository = resolved.source.repository ?? manual.repository
                 manual.action = resolved.source.defaultAction
                 manual.detail = resolved.source.installFallbackDetail
                 manual.sourceLabel = resolved.source.sourceLabel(for: resolved.release)
-                guard resolved.release.version == target.offeredVersion else { return manual }
+                guard resolved.release.version == target.offeredVersion,
+                      resolved.release.compare(to: target.installedVersion) == .orderedDescending else {
+                    throw EngineFailure("This update changed. Check for updates again.")
+                }
                 do {
                     guard let staged = try await prepareRelease(resolved.release, for: app, progress: progress) else { return manual }
                     stagedRelease = staged
@@ -473,7 +464,8 @@ struct UpdateCatalog: Sendable {
             .handle(app, apply: true, revalidateSelection: true, confirmedUpdate: check)
     }
 
-    /// The scheduler holds the run lock. Every downloaded release uses the same installer as the Apps pane.
+    /// The scheduler holds the run lock. Running Sparkle apps are handled by
+    /// UpdateCoordinator with the original process identities from inventory.
     func scheduledReleases(_ installed: [ManagedApp], only: Set<String>) async throws -> [AppOutcome] {
         let eligible = installed.filter { app in
             (only.isEmpty || only.contains(app.bundleID)) && !app.isProtected && !config.whitelisted(app.bundleID) &&
@@ -482,21 +474,36 @@ struct UpdateCatalog: Sendable {
         }
         guard !eligible.isEmpty else { return [] }
         let registries = discoveredRegistries()
-        let releases: [(app: ManagedApp, sources: [ReleaseSource])] = eligible.compactMap {
-            guard let route = try? route(for: $0, registries: registries),
-                  case .releases(let sources) = route else { return nil }
-            return ($0, sources)
+        let candidates: [(app: ManagedApp, route: Route)] = eligible.compactMap { app in
+            guard let route = try? route(for: app, registries: registries) else { return nil }
+            switch route {
+            case .releases: return (app, route)
+            case .backend(let backend) where backend.kind == .sparkle && app.processes.isEmpty: return (app, route)
+            default: return nil
+            }
         }
         let publicCatalog: HomebrewCatalog?
-        if releases.contains(where: { $0.sources.contains(where: \.isPublicCatalog) }) {
+        if candidates.contains(where: {
+            guard case .releases(let sources) = $0.route else { return false }
+            return sources.contains(where: \.isPublicCatalog)
+        }) {
             publicCatalog = await HomebrewCatalog.fetch()
         } else {
             publicCatalog = nil
         }
         var outcomes: [AppOutcome] = []
-        for (app, sources) in releases {
+        for (app, route) in candidates {
             try Task.checkCancellation()
             do {
+                if case .backend(let backend) = route {
+                    let check = try backend.check(app, interactiveCatalog: true)
+                    guard check.state == .available else { continue }
+                    guard !check.requiresUserAction else { throw UpdateRequiresApp() }
+                    try Task.checkCancellation()
+                    outcomes.append(try installClosed(fingerprinted(app), using: backend, check: check))
+                    continue
+                }
+                guard case .releases(let sources) = route else { continue }
                 let installedVersion = app.metadata.version.isEmpty ? app.metadata.build : app.metadata.version
                 let resolved = try await ReleaseResolver.resolve(
                     sources: sources,

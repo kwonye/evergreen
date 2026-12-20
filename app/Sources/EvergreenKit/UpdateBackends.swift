@@ -304,9 +304,27 @@ struct BackendRegistry: Sendable {
     }
 
     private func knownSparkleFeed(for app: ManagedApp) -> URL? {
-        guard app.bundleID == "com.openai.codex", app.metadata.hints.contains("sparkle"),
-              let architectures = Bundle(path: app.path)?.executableArchitectures else { return nil }
-        return Self.chatGPTFeed(architectures: architectures)
+        guard app.metadata.hints.contains("sparkle"), !app.metadata.hints.contains("app-store") else { return nil }
+        if app.bundleID == "com.openai.codex", let architectures = Bundle(path: app.path)?.executableArchitectures {
+            return Self.chatGPTFeed(architectures: architectures)
+        }
+        guard let key = try? BundleMetadata.info(app.path)["SUPublicEDKey"] as? String,
+              Data(base64Encoded: key)?.count == 32 else { return nil }
+        return Self.stableSparkleFeed(bundleID: app.bundleID, version: app.metadata.version)
+    }
+
+    /// These standalone apps select their appcasts in code. Keep development
+    /// builds on their own channels and let Sparkle verify the signed enclosure.
+    static func stableSparkleFeed(bundleID: String, version: String) -> URL? {
+        guard let match = version.wholeMatch(of: /[0-9]+\.([0-9]+)\.[0-9]+/) else { return nil }
+        switch bundleID {
+        case "io.tailscale.ipn.macsys" where Int(match.1)?.isMultiple(of: 2) == true:
+            return URL(string: "https://pkgs.tailscale.com/stable/appcast.xml")
+        case "com.mitchellh.ghostty":
+            return URL(string: "https://release.files.ghostty.org/appcast.xml")
+        default:
+            return nil
+        }
     }
 
     // ChatGPT chooses its feed in code. Use the published feeds for its installed architectures.

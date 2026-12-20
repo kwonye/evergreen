@@ -184,8 +184,18 @@ struct ReleaseInstaller: Sendable {
         guard !app.isProtected, !app.metadata.version.isEmpty, !app.metadata.executable.isEmpty,
               !app.metadata.hints.contains("app-store"), canonicalPath(app.path) == app.path,
               ["/Applications", homeApps].contains(where: { parent == $0 || parent.hasPrefix($0 + "/") }),
-              access(parent, W_OK | X_OK) == 0, access(app.path, W_OK) == 0 else { return nil }
+              Self.canStageReplacement(at: app.path) else { return nil }
         return Self.installedPublisher(of: app)
+    }
+
+    /// The swap operates on directory entries. macOS may report a user-owned
+    /// app as non-writable until App Management authorizes the actual replacement.
+    static func canStageReplacement(at path: String) -> Bool {
+        let parent = (path as NSString).deletingLastPathComponent
+        var info = stat()
+        guard access(parent, W_OK | X_OK) == 0, lstat(path, &info) == 0,
+              info.st_mode & S_IFMT == S_IFDIR, info.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE) == 0 else { return false }
+        return (info.st_uid == geteuid() && info.st_mode & S_IWUSR != 0) || access(path, W_OK) == 0
     }
 
     /// Read identity from the signed executable and sealed Info.plist. The incumbent is only
@@ -483,6 +493,9 @@ struct StagedRelease: Sendable {
         }
         try Task.checkCancellation()
         guard renameatx_np(AT_FDCWD, bundle.path, AT_FDCWD, app.path, UInt32(RENAME_SWAP)) == 0 else {
+            if errno == EPERM || errno == EACCES {
+                throw EngineFailure("macOS denied the update. Allow Evergreen in System Settings → Privacy & Security → App Management, then try again.")
+            }
             throw EngineFailure("Couldn’t replace the installed app (error \(errno)).")
         }
     }
