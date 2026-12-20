@@ -27,7 +27,7 @@ public struct UpdateCheckCache: Codable, Sendable {
     public func restore(into inventory: [UpdateItem]) -> [UpdateItem] {
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         return inventory.map { item in
-            guard item.status == .readyToCheck, let cached = byID[item.id],
+            guard item.status == .readyToCheck, let cached = byID[item.id], cached.status != .managedElsewhere,
                   cached.bundleID == item.bundleID, cached.isMacAppStoreApp == item.isMacAppStoreApp,
                   cached.version == item.installedVersion, cached.build == item.installedBuild,
                   cached.repository == item.repository?.name,
@@ -49,12 +49,13 @@ public struct UpdateCheckCache: Codable, Sendable {
         let offeredVersion: String
         let detail: String
         let sourceLabel: String?
+        let catalogToken: String?
         let action: Action
 
         /// `brewPackageID` predates other package managers; Homebrew IDs are unchanged.
         enum CodingKeys: String, CodingKey {
             case id, bundleID, isMacAppStoreApp, version, build, repository, packageID = "brewPackageID"
-            case status, offeredVersion, detail, sourceLabel, action
+            case status, offeredVersion, detail, sourceLabel, catalogToken, action
         }
 
         init(_ item: UpdateItem) {
@@ -69,6 +70,11 @@ public struct UpdateCheckCache: Codable, Sendable {
             offeredVersion = item.offeredVersion
             detail = item.detail
             sourceLabel = item.sourceLabel.isEmpty ? nil : item.sourceLabel
+            if case .openRelease(let page) = item.action, HomebrewCatalog.listing(page.lastPathComponent) == page {
+                catalogToken = page.lastPathComponent
+            } else {
+                catalogToken = nil
+            }
             switch item.action {
             case .enableStoreUpdates: action = .enableStoreUpdates
             case .install: action = .install
@@ -85,7 +91,11 @@ public struct UpdateCheckCache: Codable, Sendable {
             result.detail = detail
             if let sourceLabel, !sourceLabel.isEmpty { result.sourceLabel = sourceLabel }
             switch action {
-            case .original: break
+            case .original:
+                if status == .newerRelease, item.action == .openApp, let catalogToken,
+                   let listing = HomebrewCatalog.listing(catalogToken) {
+                    result.action = .openRelease(listing)
+                }
             case .enableStoreUpdates: result.action = item.isMacAppStoreApp ? .enableStoreUpdates : item.action
             case .none: result.action = nil
             case .install: result.action = item.path != nil || item.packageCanUpgrade ? .install : item.action

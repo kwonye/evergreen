@@ -24,6 +24,16 @@ struct UpdateResultsPresentationTests {
         #expect(matches("example.compass") == [manual])
     }
 
+    @Test func managedInstallersLinkToInstructionsWithoutRerunningSetup() {
+        var installer = app("Setup", status: .readyToCheck)
+        UpdateManagement.hermesInstaller.describe(&installer)
+        let row = UpdateRowPresentation(item: installer, hasHeaderAction: false, isInstalling: false)
+        #expect(row.actionTitle == "Update Guide")
+        #expect(row.matches("installer"))
+        #expect(!row.matches("Check in App"))
+        #expect(installer.action != .openApp)
+    }
+
     @Test func searchesBrewStatusesAndVisibleActions() throws {
         let package = try #require(ManagedPackage(name: "pencil", kind: .formula))
         var item = UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,

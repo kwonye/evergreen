@@ -97,6 +97,13 @@ struct ElectronUpdateFeed: Sendable {
         case .github(let repository):
             guard let release = try await repository.latestStableRelease() else { return nil }
             let manifests = release.assets.filter { $0.name == "\(channel)-mac.yml" }
+            // Some apps publish signed Mac archives directly on their stable
+            // release. Never bypass a present manifest or a staged rollout.
+            if manifests.isEmpty, channel == "latest",
+               !release.assets.contains(where: { $0.name.lowercased().contains(/-mac\.ya?ml$/) }) {
+                let published = repository.publishedRelease(release, architecture: architecture)
+                return published.artifact == nil ? nil : published
+            }
             guard manifests.count == 1, let asset = manifests.first, let url = repository.assetURL(asset, in: release),
                   let (data, finalURL) = try await downloadManifest(url),
                   ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(finalURL.host ?? ""),

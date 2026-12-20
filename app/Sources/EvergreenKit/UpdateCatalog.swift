@@ -53,7 +53,7 @@ public struct UpdateInstallFailure: LocalizedError, Equatable, Sendable {
 
 public struct UpdateItem: Identifiable, Sendable, Equatable {
     public enum Status: String, Codable, Sendable, Equatable {
-        case readyToCheck, available, current, newerRelease, checkInApp, openUpdater, excluded, inconclusive, failed
+        case readyToCheck, available, current, newerRelease, checkInApp, managedElsewhere, openUpdater, excluded, inconclusive, failed
     }
 
     public enum Action: Sendable, Equatable {
@@ -78,6 +78,7 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     var packageCanUpgrade = false
     /// Why a package is left to the person, kept apart from `detail` so a check can show it again.
     var packageNote = ""
+    var management: UpdateManagement? = nil
     public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
     public internal(set) var installedBuild = ""
@@ -102,6 +103,7 @@ struct UpdateCatalog: Sendable {
         case backend(UpdateBackend)
         case system, store, app
         case releases([ReleaseSource])
+        case managed(UpdateManagement)
         case microsoft(String)
     }
 
@@ -208,6 +210,9 @@ struct UpdateCatalog: Sendable {
         let route = try scopedBackend(for: app, googleApps: registries.google)
         guard case .app = route else { return route }
         let sources = ReleaseResolver.sources(for: app, repositories: repositories, electronFeeds: electronFeeds)
+        if sources.count == 1, sources[0].isPublicCatalog, let management = UpdateManagement(app: app) {
+            return .managed(management)
+        }
         return sources.isEmpty ? .app : .releases(sources)
     }
 
@@ -245,6 +250,8 @@ struct UpdateCatalog: Sendable {
             return (item, .app)
         }
         switch route {
+        case .managed(let management):
+            management.describe(&item)
         case .app:
             item.status = .checkInApp
             item.action = .openApp
@@ -360,8 +367,8 @@ struct UpdateCatalog: Sendable {
                 ) { await HomebrewCatalog.fetch() }
                 guard let resolved else { throw EngineFailure("Couldn’t confirm the release. Check for updates again.") }
                 manual.repository = resolved.source.repository ?? manual.repository
-                manual.action = resolved.source.defaultAction
-                manual.detail = resolved.source.installFallbackDetail
+                manual.action = resolved.manualAction
+                manual.detail = resolved.manualDetail
                 manual.sourceLabel = resolved.source.sourceLabel(for: resolved.release)
                 guard resolved.release.version == target.offeredVersion,
                       resolved.release.compare(to: target.installedVersion) == .orderedDescending else {
@@ -942,7 +949,7 @@ struct UpdateCatalog: Sendable {
         var item = item
         do {
             switch route {
-            case .app, .system: break
+            case .app, .system, .managed: break
             case .releases(let sources):
                 let resolved = try await ReleaseResolver.resolve(
                     sources: sources,
@@ -961,13 +968,13 @@ struct UpdateCatalog: Sendable {
                 let source = resolved.source
                 let release = resolved.release
                 item.repository = source.repository ?? item.repository
-                item.action = source.defaultAction
+                item.action = resolved.manualAction
                 item.sourceLabel = source.sourceLabel(for: release)
                 if let comparison = release.compare(to: item.installedVersion) {
                     if comparison == .orderedDescending {
                         item.status = source.updateStatus
                         item.offeredVersion = release.version
-                        item.detail = source.checkDetail
+                        item.detail = resolved.manualDetail
                         offerReleaseInstall(release, for: app, item: &item)
                     } else {
                         item.status = .current

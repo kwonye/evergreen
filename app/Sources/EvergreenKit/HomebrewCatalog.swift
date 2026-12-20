@@ -78,7 +78,13 @@ struct HomebrewCatalog: Sendable {
     }
 
     private struct Cask: Decodable {
+        struct Dependencies: Decodable {
+            struct Architecture: Decodable { let type: String }
+            let arch: [Architecture]?
+        }
+
         struct Variation: Decodable {
+            let depends_on: Dependencies?
             let version: String?
             let artifacts: [Artifact]?
             let disabled: Bool?
@@ -87,6 +93,7 @@ struct HomebrewCatalog: Sendable {
             let sha256: String?
         }
 
+        let depends_on: Dependencies?
         let token: String?
         let version: String
         let deprecated: Bool
@@ -139,14 +146,36 @@ struct HomebrewCatalog: Sendable {
             return Identity(bundleID: bundleID, appName: appName)
         }
 
-        var hasMatchingMacVariations: Bool {
+        /// Homebrew publishes the default build plus overrides keyed by OS
+        /// and CPU. A version override must identify its own pinned archive.
+        func selected(architecture: String, macOS: Int) -> Cask? {
             let base = Self.identity(in: artifacts)
-            return (variations ?? [:]).allSatisfy { platform, variation in
-                platform.hasSuffix("_linux") ||
-                    (variation.version.map { $0 == version } != false &&
-                     variation.artifacts.map { Self.identity(in: $0) == base } != false &&
-                     variation.disabled != true && variation.deprecated != true)
-            }
+            let mac = (variations ?? [:]).filter { !$0.key.hasSuffix("_linux") }
+            guard mac.values.allSatisfy({ variant in
+                variant.artifacts.map { Self.identity(in: $0) == base } != false &&
+                    variant.disabled != true && variant.deprecated != true
+            }) else { return nil }
+            let names = [11: "big_sur", 12: "monterey", 13: "ventura", 14: "sonoma",
+                         15: "sequoia", 26: "tahoe", 27: "golden_gate"]
+            let arm = architecture == "arm64"
+            let target = names[macOS].flatMap { mac[arm ? "arm64_" + $0 : $0] }
+            if let supported = (target?.depends_on ?? depends_on)?.arch,
+               !supported.contains(where: { $0.type == (arm ? "arm" : "intel") }) { return nil }
+
+            let overrides = mac.values.filter { $0.version != nil && $0.version != version }
+            guard !overrides.isEmpty else { return self }
+            guard names[macOS] != nil, let url, let sha256, sha256.wholeMatch(of: /[0-9a-fA-F]{64}/) != nil,
+                  overrides.allSatisfy({ variant in
+                      variant.url != nil && variant.url != url &&
+                          variant.sha256?.wholeMatch(of: /[0-9a-fA-F]{64}/) != nil
+                  }) else { return nil }
+            let download = target?.url ?? url
+            guard let digest = target?.sha256 ?? (download == url ? sha256 : nil),
+                  digest.wholeMatch(of: /[0-9a-fA-F]{64}/) != nil,
+                  download != url || digest == sha256 else { return nil }
+            return Cask(depends_on: target?.depends_on ?? depends_on, token: token, version: target?.version ?? version,
+                        deprecated: deprecated, disabled: disabled, artifacts: target?.artifacts ?? artifacts,
+                        variations: nil, url: download, sha256: digest)
         }
 
         func releaseArtifact(architecture: String) -> ReleaseArtifact? {
@@ -156,11 +185,14 @@ struct HomebrewCatalog: Sendable {
                   let url else { return nil }
             func archive(_ download: URL, hash: String?) -> ReleaseArtifact? {
                 var format: ReleaseArtifact.Format?
-                if download.pathExtension.isEmpty {
+                if download.pathExtension.isEmpty || download.pathExtension.lowercased() == "php" {
                     let hints = URLComponents(url: download, resolvingAgainstBaseURL: false)?.queryItems?
                         .filter { ["extension", "format"].contains($0.name.lowercased()) } ?? []
-                    if hints.count == 1, let value = hints.first?.value {
-                        format = ReleaseArtifact.Format(rawValue: value.lowercased())
+                    if !hints.isEmpty {
+                        guard hints.count == 1, let value = hints.first?.value,
+                              ["zip", "dmg", "tar.gz", "tar.xz", "tar.bz2"].contains(value.lowercased()),
+                              let named = ReleaseArtifact.Format.named("app." + value) else { return nil }
+                        format = named
                     }
                 }
                 return ReleaseArtifact(catalogURL: download, hash: hash, format: format)
@@ -206,7 +238,8 @@ struct HomebrewCatalog: Sendable {
 
     private let releases: [Identity: Entry]
 
-    init(data: Data, architecture: String = ReleaseArtifact.nativeArchitecture) throws {
+    init(data: Data, architecture: String = ReleaseArtifact.nativeArchitecture,
+         macOS: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) throws {
         let casks = try JSONDecoder().decode([Cask].self, from: data)
         var matches: [Identity: [Cask]] = [:]
         for cask in casks where !cask.disabled && !cask.deprecated {
@@ -232,11 +265,13 @@ struct HomebrewCatalog: Sendable {
                     selected = nil
                 }
             }
-            guard let (cask, stableOnly) = selected, cask.hasMatchingMacVariations else { return nil }
+            guard let (candidate, stableOnly) = selected,
+                  let cask = candidate.selected(architecture: architecture, macOS: macOS) else { return nil }
             // Casks can publish a marketing version followed by comma-separated build or commit identifiers.
             let fields = cask.version.components(separatedBy: ",")
             let version = fields.count >= 2 && !fields[0].isEmpty ? fields[0] : cask.version
-            let release = PublishedRelease(version: version, artifact: cask.releaseArtifact(architecture: architecture))
+            let release = PublishedRelease(version: version, artifact: cask.releaseArtifact(architecture: architecture),
+                                           catalogPage: cask.token.flatMap(Self.listing))
             return Entry(release: release, stableOnly: stableOnly)
         }
 
@@ -251,6 +286,11 @@ struct HomebrewCatalog: Sendable {
             indexed[old] = Entry(release: release, stableOnly: true)
         }
         releases = indexed
+    }
+
+    static func listing(_ token: String) -> URL? {
+        guard token.wholeMatch(of: /[a-z0-9][a-z0-9+._@-]*/) != nil else { return nil }
+        return URL(string: "https://formulae.brew.sh/cask/" + token)
     }
 
     private static func looksLikePrerelease(_ version: String) -> Bool {

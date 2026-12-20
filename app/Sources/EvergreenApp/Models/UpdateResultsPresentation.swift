@@ -14,6 +14,7 @@ struct UpdateRowPresentation {
         case .current: item.isMacAppStoreApp ? "Latest listed" : "Up to date"
         case .newerRelease: "Newer release"
         case .checkInApp: "Unknown"
+        case .managedElsewhere: "Managed separately"
         case .openUpdater: item.isMacAppStoreApp ? "In App Store" : item.action == .install ? "Check and update" : "Check needed"
         case .excluded: "Excluded"
         case .inconclusive: "Check needed"
@@ -23,11 +24,13 @@ struct UpdateRowPresentation {
 
     var actionTitle: String? {
         guard !isInstalling, let action = item.action, !hasHeaderAction || action == .install || action == .enableStoreUpdates else { return nil }
+        if item.status == .managedElsewhere, case .openLink = action { return "Update Guide" }
         return action == .openApp && item.status == .checkInApp ? "Check in App" : action.title
     }
 
     func matches(_ search: String) -> Bool {
-        search.isEmpty || [item.name, item.bundleID, item.path, item.package?.manager.title, statusTitle, actionTitle]
+        search.isEmpty || [item.name, item.bundleID, item.path, item.package?.manager.title, statusTitle, actionTitle,
+                           item.status == .managedElsewhere ? item.detail : nil]
             .compactMap { $0 }
             .contains { $0.localizedCaseInsensitiveContains(search) }
     }

@@ -10,6 +10,10 @@ struct archive;
 struct archive_entry;
 extern struct archive *archive_read_new(void);
 extern int archive_read_support_format_zip_seekable(struct archive *);
+extern int archive_read_support_format_tar(struct archive *);
+extern int archive_read_support_filter_gzip(struct archive *);
+extern int archive_read_support_filter_bzip2(struct archive *);
+extern int archive_read_support_filter_xz(struct archive *);
 extern int archive_read_open_filename(struct archive *, const char *, size_t);
 extern int archive_read_next_header(struct archive *, struct archive_entry **);
 extern int archive_read_data_block(struct archive *, const void **, size_t *, int64_t *);
@@ -54,13 +58,22 @@ static bool relative_path(const char *path, size_t depth) {
     return true;
 }
 
-bool evergreen_extract_zip(const char *source, const char *destination) {
+static bool enable_reader(struct archive *reader, bool tar) {
+    if (!tar) return archive_read_support_format_zip_seekable(reader) == ARCHIVE_OK;
+    // Require built-in decompressors. Never run external filters.
+    return archive_read_support_format_tar(reader) == ARCHIVE_OK &&
+           archive_read_support_filter_gzip(reader) == ARCHIVE_OK &&
+           archive_read_support_filter_bzip2(reader) == ARCHIVE_OK &&
+           archive_read_support_filter_xz(reader) == ARCHIVE_OK;
+}
+
+bool evergreen_extract_archive(const char *source, const char *destination, bool tar) {
     const int64_t size_limit = INT64_C(8) * 1024 * 1024 * 1024;
     struct archive *reader = archive_read_new();
     struct archive *writer = archive_write_disk_new();
     bool success = false;
     if (!reader || !writer ||
-        archive_read_support_format_zip_seekable(reader) != ARCHIVE_OK ||
+        !enable_reader(reader, tar) ||
         archive_read_open_filename(reader, source, 65536) != ARCHIVE_OK ||
         archive_write_disk_set_options(writer, ARCHIVE_EXTRACT_SECURE_SYMLINKS |
                                                ARCHIVE_EXTRACT_SECURE_NODOTDOT) != ARCHIVE_OK) goto cleanup;

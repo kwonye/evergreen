@@ -94,7 +94,7 @@ struct UpdatesView: View {
         headerAction: (title: String, run: () -> Void)? = nil
     ) -> ResultSection {
         let rows = items.map {
-            UpdateRowPresentation(item: $0, hasHeaderAction: headerAction != nil,
+            UpdateRowPresentation(item: $0.showingOwnerStatus(in: model.items), hasHeaderAction: headerAction != nil,
                                   isInstalling: model.installingID == $0.id)
         }.filter { $0.matches(search) }
         return ResultSection(
@@ -392,7 +392,7 @@ struct UpdatesView: View {
                         let packageCount = items.count { $0.package != nil }
                         let store = items.count(where: \.isMacAppStoreApp)
                         let current = items.count { $0.status == .current && ($0.path != nil || $0.package != nil) }
-                        let manual = items.count { isManualOrOther($0) || ($0.package != nil && $0.status == .excluded) }
+                        let manual = items.count { isManualRelease($0) || isManualOrOther($0) || ($0.package != nil && $0.status == .excluded) }
 
                         HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
                         if updates > 0 {
@@ -435,7 +435,7 @@ struct UpdatesView: View {
                         let updates = model.updateCount(in: .software)
                         let store = items.count(where: \.isMacAppStoreApp)
                         let current = items.count { $0.path != nil && $0.status == .current }
-                        let manual = items.count { isManualOrOther($0) }
+                        let manual = items.count { isManualRelease($0) || isManualOrOther($0) }
 
                         HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
                         if updates > 0 {
@@ -532,6 +532,7 @@ struct UpdatesView: View {
             if scopedItems.contains(where: { $0.status == .newerRelease || $0.status == .checkInApp || $0.status == .openUpdater }) {
                 return "Some updates need a manual check"
             }
+            if scopedItems.contains(where: { $0.status == .managedElsewhere }) { return "No updates found for checked items" }
             return isPackages ? "All packages are up to date" : "Everything is up to date"
         }
         if isAll { return "All Updates" }
@@ -557,7 +558,7 @@ struct UpdatesView: View {
     }
 
     private func isManualOrOther(_ item: UpdateItem) -> Bool {
-        guard item.path != nil else { return false }
+        guard item.path != nil, item.status != .managedElsewhere else { return false }
         if item.isMacAppStoreApp {
             return item.status != .available && item.status != .newerRelease && item.status != .current
         }
@@ -637,6 +638,7 @@ struct UpdatesView: View {
                                     defaultExpanded: otherStore.contains { $0.status == .available } || !hasPending,
                                     headerAction: ("Open App Store", model.openAppStore)))
             list.append(makeSection("Up to date", items: currentApps + packagesCurrent, defaultExpanded: !hasPending))
+            list.append(makeSection("Managed separately", items: software.filter { $0.status == .managedElsewhere }, defaultExpanded: !hasPending))
             list.append(makeSection("Pinned & other", items: otherApps + packagesExcluded + packagesOther, defaultExpanded: !hasPending))
             return list
         }
@@ -734,6 +736,7 @@ struct UpdatesView: View {
                                     defaultExpanded: otherStore.contains { $0.status == .available } || !hasPending,
                                     headerAction: ("Open App Store", model.openAppStore)))
             list.append(makeSection("Up to date", items: currentApps, defaultExpanded: !hasPending))
+            list.append(makeSection("Managed separately", items: items.filter { $0.status == .managedElsewhere }, defaultExpanded: !hasPending))
             list.append(makeSection("Check in app & other", items: otherApps, defaultExpanded: !hasPending))
             return list
         }
@@ -1421,7 +1424,7 @@ private struct UpdateCardRow: View {
         case .current, .failed, .inconclusive, .readyToCheck: true
         case .available, .newerRelease: !isDirectUpgrade
         case .openUpdater: item.isMacAppStoreApp
-        case .checkInApp, .excluded: false
+        case .checkInApp, .managedElsewhere, .excluded: false
         }
     }
 
@@ -1444,7 +1447,7 @@ private struct UpdateCardRow: View {
         switch item.status {
         case .available, .newerRelease: "arrow.down.circle.fill"
         case .current: "checkmark.circle.fill"
-        case .checkInApp, .openUpdater: "arrow.up.right.circle"
+        case .checkInApp, .managedElsewhere, .openUpdater: "arrow.up.right.circle"
         case .failed: "exclamationmark.triangle.fill"
         case .excluded: "minus.circle"
         case .readyToCheck, .inconclusive: "circle.dashed"

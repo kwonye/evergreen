@@ -93,7 +93,8 @@ public struct ReleaseRepository: Sendable, Equatable {
     }
 
     func publishedRelease(_ release: Release, architecture: String = ReleaseArtifact.nativeArchitecture) -> PublishedRelease {
-        let selection = ReleaseArtifact.selectMacCandidate(from: release.assets, architecture: architecture, filename: \.name)
+        let selection = ReleaseArtifact.selectMacCandidate(from: release.assets, architecture: architecture,
+                                                           filename: \.name, isUsable: { downloadArtifact($0, in: release) != nil })
         let artifact = selection.selected.flatMap { downloadArtifact($0, in: release) }
         let version: String
         if release.tag_name.hasPrefix("release-") {

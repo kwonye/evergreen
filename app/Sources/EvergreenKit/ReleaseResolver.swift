@@ -37,7 +37,9 @@ enum ReleaseSource: Sendable {
     var defaultAction: UpdateItem.Action {
         switch self {
         case .github(let repo, _): .openRelease(repo.releasesURL)
-        case .electron, .productJSON, .vendor, .publicCatalog: .openApp
+        case .electron(let feed, _):
+            if case .github(let repo) = feed.source { .openRelease(repo.releasesURL) } else { .openApp }
+        case .vendor, .productJSON, .publicCatalog: .openApp
         }
     }
 
@@ -46,22 +48,6 @@ enum ReleaseSource: Sendable {
         case .github, .publicCatalog: .newerRelease
         case .vendor(.firefox): .newerRelease
         case .electron, .productJSON, .vendor: .available
-        }
-    }
-
-    var checkDetail: String {
-        switch self {
-        case .github: ""
-        case .publicCatalog: "Open the app to check whether this version is available."
-        case .electron, .productJSON, .vendor: "Open the app to finish updating."
-        }
-    }
-
-    var installFallbackDetail: String {
-        switch self {
-        case .github: "View the release to update this app."
-        case .publicCatalog: "Open the app to check for updates."
-        case .electron, .productJSON, .vendor: "Open the app to finish updating."
         }
     }
 
@@ -87,6 +73,20 @@ enum ReleaseSource: Sendable {
 struct ResolvedRelease: Sendable {
     let source: ReleaseSource
     let release: PublishedRelease
+
+    var manualAction: UpdateItem.Action {
+        switch source {
+        case .publicCatalog: release.catalogPage.map(UpdateItem.Action.openRelease) ?? .openApp
+        case .vendor(.firefox): .openRelease(URL(string: "https://www.mozilla.org/firefox/all/desktop-release/")!)
+        case .vendor(.androidStudio): .openRelease(URL(string: "https://developer.android.com/studio")!)
+        default: source.defaultAction
+        }
+    }
+
+    var manualDetail: String {
+        if case .openRelease = manualAction { return "View the release for installation options." }
+        return "Open the app to finish updating."
+    }
 }
 
 enum ReleaseResolver {
@@ -162,18 +162,22 @@ enum ReleaseResolver {
         var announcement: ResolvedRelease?
         for source in sources {
             try Task.checkCancellation()
-            if announcement != nil, !source.isPublicCatalog { continue }
+            if announcement != nil, !source.isPublicCatalog && !source.canSupplementDownload { continue }
             do {
                 switch try await probe(source) {
                 case .resolved(let release):
                     let resolved = ResolvedRelease(source: source, release: release)
-                    if let announcement {
-                        // A feed may announce an update without a usable Mac archive.
-                        // The catalog may supply the missing bytes only for that exact version.
-                        // A leading v is a tag convention. Keep build suffixes significant.
-                        guard release.version.trimmingPrefix(/[vV]/) == announcement.release.version.trimmingPrefix(/[vV]/),
-                              case .sha256 = release.artifact?.checksum else { return announcement }
-                        return resolved
+                    if let previous = announcement {
+                        // Other stable feeds may supply a pinned download for the
+                        // exact release. Ignore a tag prefix but preserve build suffixes.
+                        guard release.version.trimmingPrefix(/[vV]/) == previous.release.version.trimmingPrefix(/[vV]/)
+                        else { continue }
+                        if let artifact = release.artifact, artifact.checksum != .installedPublisher { return resolved }
+                        if release.artifact == nil, previous.manualAction == .openApp,
+                           case .openRelease = resolved.manualAction {
+                            announcement = resolved
+                        }
+                        continue
                     }
                     guard release.artifact == nil, source.canSupplementDownload,
                           release.compare(to: installedVersion) == .orderedDescending else {

@@ -17,6 +17,7 @@ struct PublishedRelease: Sendable {
         let offeredBuild: String
     }
     var buildMatch: BuildMatch? = nil
+    var catalogPage: URL? = nil
 
     func compare(to installed: String) -> ComparisonResult? {
         ReleaseRepository.compare(version, installed: buildMatch?.installedVersion ?? installed)
@@ -35,7 +36,37 @@ struct PublishedRelease: Sendable {
 }
 
 struct ReleaseArtifact: Sendable, Hashable {
-    enum Format: String, Sendable { case dmg, zip }
+    enum Format: Sendable {
+        case dmg, zip, tar, detect
+
+        static func named(_ filename: String) -> Self? {
+            let path = filename.lowercased()
+            if path.hasSuffix(".dmg") { return .dmg }
+            if path.hasSuffix(".zip") { return .zip }
+            if [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz", ".tbz2", ".txz"].contains(where: path.hasSuffix) {
+                return .tar
+            }
+            return nil
+        }
+
+        /// Only used after the catalog checksum passes. A download endpoint can
+        /// return HTML or a package installer even if it normally serves a Mac app.
+        func resolved(at file: URL) throws -> Self {
+            guard self == .detect else { return self }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let header = try handle.read(upToCount: 6) ?? Data()
+            if header.starts(with: [0x50, 0x4b, 0x03, 0x04]) { return .zip }
+            if header.starts(with: [0x1f, 0x8b]) || header.starts(with: [0x42, 0x5a, 0x68]) ||
+                header.starts(with: [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) { return .tar }
+            let length = try handle.seekToEnd()
+            if length >= 512 {
+                try handle.seek(toOffset: length - 512)
+                if try handle.read(upToCount: 4) == Data("koly".utf8) { return .dmg }
+            }
+            throw UpdateRequiresApp()
+        }
+    }
     enum Checksum: Hashable, Sendable {
         case sha256(String)
         case sha512(Data)
@@ -104,15 +135,15 @@ struct ReleaseArtifact: Sendable, Hashable {
             }
             return !matchesExactArchitecture(other, filename: name)
         }
-        let archives = compatible.filter { Format(rawValue: (filename($0) as NSString).pathExtension.lowercased()) != nil }
-        for format in [Format.dmg, .zip] {
-            let ofFormat = archives.filter { (filename($0) as NSString).pathExtension.lowercased() == format.rawValue }
+        let archives = compatible.filter { Format.named(filename($0)) != nil }
+        for format in [Format.dmg, .zip, .tar] {
+            let ofFormat = archives.filter { Format.named(filename($0)) == format }
             guard !ofFormat.isEmpty else { continue }
             let exact = ofFormat.filter { matchesExactArchitecture(architecture, filename: filename($0)) }
             let universal = ofFormat.filter { isUniversalFilename(filename($0)) }
-            let preferred = !exact.isEmpty ? exact : (!universal.isEmpty ? universal : ofFormat)
-            if preferred.count == 1, let chosen = preferred.first, isUsable(chosen) {
-                return (chosen, true)
+            let ranked = exact.isEmpty && universal.isEmpty ? [ofFormat] : [exact, universal]
+            for candidates in ranked where candidates.count == 1 {
+                if let chosen = candidates.first, isUsable(chosen) { return (chosen, true) }
             }
         }
         return (nil, !archives.isEmpty)
@@ -121,9 +152,11 @@ struct ReleaseArtifact: Sendable, Hashable {
     /// Only the public cask catalog can explicitly declare an unpinned rolling archive.
     init?(catalogURL url: URL, hash: String?, format: Format?) {
         if hash == "no_check" {
-            self.init(url: url, checksum: .installedPublisher, format: format, size: nil)
+            guard let known = format ?? Format.named(url.lastPathComponent), known == .dmg || known == .zip else { return nil }
+            self.init(url: url, checksum: .installedPublisher, format: known, size: nil)
         } else {
-            self.init(url: url, sha256: hash, format: format)
+            let opaque = url.pathExtension.isEmpty || url.pathExtension.lowercased() == "php"
+            self.init(url: url, sha256: hash, format: format ?? (opaque ? .detect : nil))
         }
     }
 
@@ -139,7 +172,7 @@ struct ReleaseArtifact: Sendable, Hashable {
     }
 
     private init?(url: URL?, checksum: Checksum, format: Format?, size: Int64?) {
-        guard let url, Self.isHTTPS(url), let format = format ?? Format(rawValue: url.pathExtension.lowercased()),
+        guard let url, Self.isHTTPS(url), let format = format ?? Format.named(url.lastPathComponent),
               size.map({ $0 > 0 }) ?? true else { return nil }
         self.url = url
         self.format = format
@@ -272,9 +305,11 @@ struct ReleaseInstaller: Sendable {
         var staged = false
         defer { if !staged { try? files.removeItem(at: directory) } }
         let copy = directory.appendingPathComponent(location.lastPathComponent)
-        switch format {
-        case .dmg: try copyDiskImage(file, to: copy, stagingDirectory: directory)
-        case .zip: try unpackZip(file, to: copy, stagingDirectory: directory)
+        let resolved = try format.resolved(at: file)
+        if resolved == .dmg {
+            try copyDiskImage(file, to: copy, stagingDirectory: directory)
+        } else {
+            try unpack(file, tar: resolved == .tar, to: copy, stagingDirectory: directory)
         }
         let offered = try verifyBundle(at: copy, app: app, release: release, team: team)
         guard try process.run(["/usr/sbin/spctl", "--assess", "--type", "execute", copy.path], 60).exitCode == 0 else {
@@ -285,11 +320,11 @@ struct ReleaseInstaller: Sendable {
         return StagedRelease(directory: directory, bundle: copy, version: offered, team: team, platform: platform)
     }
 
-    private func unpackZip(_ zip: URL, to copy: URL, stagingDirectory directory: URL) throws {
+    private func unpack(_ file: URL, tar: Bool, to copy: URL, stagingDirectory directory: URL) throws {
         let files = FileManager.default
         let unpacked = directory.appendingPathComponent("unpacked", isDirectory: true)
         try files.createDirectory(at: unpacked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        guard evergreen_extract_zip(zip.path, unpacked.path) else { throw UpdateRequiresApp() }
+        guard evergreen_extract_archive(file.path, unpacked.path, tar) else { throw UpdateRequiresApp() }
         let source = try appBundle(in: unpacked)
         guard let entries = files.enumerator(at: source, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
             throw UpdateRequiresApp()
