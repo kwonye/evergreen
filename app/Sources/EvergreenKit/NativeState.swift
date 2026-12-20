@@ -6,6 +6,8 @@ struct EngineFailure: LocalizedError, Equatable {
     let message: String
     var errorDescription: String? { message }
 
+    static let runActive = EngineFailure("Another Evergreen run is active")
+
     init(_ message: String) { self.message = message }
 }
 
@@ -47,7 +49,7 @@ struct NativeState: Sendable {
     }
 
     private func acquireLock() throws -> Int32 {
-        guard let fd = try lockIfFree() else { throw EngineFailure("Another Evergreen run is active") }
+        guard let fd = try lockIfFree() else { throw EngineFailure.runActive }
         return fd
     }
 

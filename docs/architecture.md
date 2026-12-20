@@ -16,7 +16,7 @@ Updater processes may fail, time out or require interaction. A timeout during in
 
 Signature checks are defense in depth, not a universal package trust system. The supported updater remains responsible for its feed/download authenticity and signature verification. There is no custom downloader or package extraction/install engine.
 
-Runtime state is local only, never uploaded. No telemetry, persistent credentials, login automation, LaunchAgent or cloud schedule is added. The CLI does not infer or bypass missing privileges.
+Runtime state is local only, never uploaded. The optional macOS login-session agent and foreground scheduler use the same local configuration, run lock and scheduled date marker. The CLI does not infer or bypass missing privileges.
 
 ## Known limitations
 
@@ -25,7 +25,7 @@ Runtime state is local only, never uploaded. No telemetry, persistent credential
 - Exact latest-version or in-memory version measurement is not universal. Reports name what was actually verified.
 - Homebrew catalog freshness and auto-updating cask behavior are Homebrew-controlled. Legacy metadata and nonstandard app directories are not automatically mapped.
 - `mas` can require login/permissions or change behavior by release; it is an optional third-party backend.
-- Sleep/offline/logged-out machines do not run at exactly 08:00. No wake scheduling.
+- Evergreen does not wake the Mac. The app and optional background agent check for the latest missed slot after wake or login. A missing network path or unavailable desktop inventory leaves that slot pending. Once an update can start, the date is recorded before any install to prevent duplicate attempts.
 - No automatic rollback or downgrade. Updater/publisher changes require review.
 - No preconfigured fully unattended Sparkle/mas dependencies or app-specific Electron feeds. Those need setup before download/install coverage expands beyond available backends.
 

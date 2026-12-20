@@ -121,7 +121,9 @@ struct UpdatesView: View {
                                retryDisabled: !model.canCheck) {
                     Task { await model.check() }
                 }
-            } else if (model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
+            } else if activity == .runningScheduledUpdates && scopedItems.isEmpty {
+                LoadingView(message: "Running scheduled updates…")
+            } else if (model.state == .idle || model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
                 LoadingView(message: isAll ? "Finding apps and packages…" : (isPackages ? "Finding packages…" : "Finding apps…"))
             } else {
                 ScrollView {
@@ -519,10 +521,17 @@ struct UpdatesView: View {
         if activity == .runningScheduledUpdates { return "Running scheduled updates…" }
         if activity == .installingSelfUpdate { return "Updating Evergreen…" }
         if model.isChecking { return model.isCancellingCheck ? "Stopping check…" : "Checking for updates…" }
+        if model.state.isLoading { return isPackages ? "Finding packages…" : "Reading installed software…" }
         if model.checkedAt != nil {
             let count = model.updateCount(in: scope)
             if count == 1 { return "1 update ready" }
             if count > 1 { return "\(count) updates ready" }
+            if scopedItems.contains(where: { $0.status == .failed || $0.status == .inconclusive || $0.status == .readyToCheck }) {
+                return "Some updates couldn’t be checked"
+            }
+            if scopedItems.contains(where: { $0.status == .newerRelease || $0.status == .checkInApp || $0.status == .openUpdater }) {
+                return "Some updates need a manual check"
+            }
             return isPackages ? "All packages are up to date" : "Everything is up to date"
         }
         if isAll { return "All Updates" }

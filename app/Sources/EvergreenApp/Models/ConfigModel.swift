@@ -105,6 +105,7 @@ final class ConfigModel {
             loadIssue = nil
             saveDiagnostic = nil
             // The engine reports `whitelisted` per app; refresh so badges reflect the new config.
+            app.updates.requestInventory()
             Task { await app.inventory.refresh() }
             return true
         } catch {

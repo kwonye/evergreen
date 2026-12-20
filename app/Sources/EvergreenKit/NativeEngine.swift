@@ -8,36 +8,50 @@ struct NativeEngine {
 
     var process = UpdaterProcess()
     var platform: (any ApplicationPlatform)?
+    var isPresent: @Sendable () -> Bool = UserPresence.isAtMac
 
     func execute(_ command: Command, apply: Bool = false, due: Bool = false, only: [String] = [], skip: [String] = [],
                  confirmed: [RunResult]? = nil, requireAutomaticRuns: Bool = false,
-                 scheduledFor: Date? = nil,
+                 scheduledFor: ScheduleSlot? = nil,
                  now: @escaping () -> Date = Date.init) async throws -> (data: Data, exitCode: Int32) {
         let state = NativeState(directory: stateDirectory)
         if command == .status { return (try state.status(), 0) }
         if apply && geteuid() == 0 { throw EngineFailure("Run as the logged-in desktop user, never root") }
-        let config = try EngineConfiguration(url: configURL, skip: skip)
-        let platform = self.platform ?? MacApplications(process: process, quitTimeout: config.quitTimeout)
         if command == .inventory {
+            let config = try EngineConfiguration(url: configURL, skip: skip)
+            let platform = self.platform ?? MacApplications(process: process, quitTimeout: config.quitTimeout)
             return (try NativeState.json(platform.inventory().map { $0.inventoryRow(config: configURL == nil ? nil : config) }), 0)
         }
         let run = { () async throws -> (Data, Int32) in
+            // A schedule can be edited between a wake notification and admission.
+            // Read it under the same lock that protects the once-per-date marker.
+            let config = try EngineConfiguration(url: configURL, skip: skip)
+            let platform = self.platform ?? MacApplications(process: process, quitTimeout: config.quitTimeout)
             let date = now()
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             let started = formatter.string(from: date).replacingOccurrences(of: "Z", with: "+00:00")
+            var scheduledApps: [ManagedApp]?
             if due {
                 if requireAutomaticRuns && !config.automaticRuns {
                     return (try NativeState.json(["status": "not_due", "timezone": config.timeZoneID, "hour": config.hour]), Int32(0))
                 }
-                if let scheduledFor, try state.latestScheduleSlot(at: date, config: config) != scheduledFor {
+                if let scheduledFor, try state.serviceSlot(at: date, config: config, isPresent: isPresent) != scheduledFor {
                     return (try NativeState.json(["status": "not_due"]), Int32(0))
                 }
-                let gate = try state.due(at: scheduledFor ?? date, config: config)
+                let gate = try state.due(at: scheduledFor?.date ?? date, config: config)
                 guard gate.isDue else {
                     return (try NativeState.json(["status": "not_due", "timezone": config.timeZoneID, "hour": config.hour]), Int32(0))
                 }
-                if apply { try state.consume(date: gate.localDate, startedAt: started) }
+                if apply {
+                    // At login the desktop inventory may not be ready yet. Discovery is
+                    // read-only. Claim the slot before the first possible updater action.
+                    if scheduledFor != nil, config.scheduleScope != .brew {
+                        scheduledApps = try platform.inventory()
+                        try Task.checkCancellation()
+                    }
+                    try state.consume(date: gate.localDate, startedAt: started)
+                }
             }
 
             let allowed = Set(only)
@@ -45,7 +59,8 @@ struct NativeEngine {
             var results: [AppOutcome] = []
             if scope != .brew {
                 do {
-                    results = try await appResults(platform: platform, config: config, apply: apply, due: due,
+                    let inventory = try scheduledApps ?? platform.inventory()
+                    results = try await appResults(inventory, platform: platform, config: config, apply: apply, due: due,
                                                    only: allowed, skip: skip, confirmed: confirmed)
                 } catch where scope == .both {
                     results = [AppOutcome(name: "Apps", bundleID: "apps", status: .failed, detail: error.localizedDescription)]
@@ -67,14 +82,15 @@ struct NativeEngine {
         return try await apply ? state.withAsyncLock(run) : run()
     }
 
-    private func appResults(platform: any ApplicationPlatform, config: EngineConfiguration, apply: Bool, due: Bool,
-                            only: Set<String>, skip: [String], confirmed: [RunResult]?) async throws -> [AppOutcome] {
+    private func appResults(_ inventory: [ManagedApp], platform: any ApplicationPlatform, config: EngineConfiguration,
+                            apply: Bool, due: Bool, only: Set<String>, skip: [String],
+                            confirmed: [RunResult]?) async throws -> [AppOutcome] {
         let registry = BackendRegistry(process: process, config: config, includeBundledSparkle: due && apply)
         let googleApps = due && apply ? registry.discoverGoogleApps() : [:]
         let coordinator = UpdateCoordinator(platform: platform, config: config) {
             try registry.backend(for: $0, googleApps: googleApps)
         }
-        let apps = try platform.inventory().filter { !due || registry.casks[$0.path] == nil }
+        let apps = inventory.filter { !due || registry.casks[$0.path] == nil }
         if let confirmed {
             let byIdentity = Dictionary(uniqueKeysWithValues: apps.map { ($0.identity, $0) })
             return confirmed.map { target in

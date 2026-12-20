@@ -132,6 +132,12 @@ import Testing
             == ["Keep Evergreen Dev open at that time, or turn on background updates below."])
     }
 
+    @Test func enablingAfterScheduledTimeSkipsEvenTheFirstHalfHour() {
+        let result = preview(settings(), now: "2026-12-08T08:10:00Z", changed: "2026-12-08T08:05:00Z")
+        #expect(result.adjustments.first == .setAfterTime(scheduledAt: date("2026-12-08T08:00:00Z")))
+        #expect(result.nextRun == date("2026-12-09T08:00:00Z"))
+    }
+
     @Test func previewReadsTheEnginesRunStateAndMatchesItsGate() async throws {
         let root = temporaryURL()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

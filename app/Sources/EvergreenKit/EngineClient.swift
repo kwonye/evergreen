@@ -46,12 +46,15 @@ public actor EngineClient {
     }
 
     private func invoke(_ command: NativeEngine.Command, apply: Bool = false, only: [String] = [],
-                        confirmed: [RunResult]? = nil, automatic: Bool = false, scheduledFor: Date? = nil) async throws
+                        confirmed: [RunResult]? = nil, automatic: Bool = false, scheduledFor: ScheduleSlot? = nil) async throws
         -> (data: Data, exitCode: Int32) {
         do {
             return try await NativeEngine(configURL: configURL, stateDirectory: stateDirectory, process: .forGUI())
                 .execute(command, apply: apply, due: automatic, only: only, confirmed: confirmed,
                          requireAutomaticRuns: automatic, scheduledFor: scheduledFor)
+        } catch let error as EngineFailure where error == .runActive && scheduledFor?.automatic == true {
+            // The other scheduler or a manual run owns the lock. Reevaluate on the next tick.
+            return (try NativeState.json(["status": "not_due"]), 0)
         } catch {
             throw EngineError.failed(detail: error.localizedDescription)
         }
@@ -88,8 +91,7 @@ public actor EngineClient {
     }
 
     public func automaticRunIsDue() throws -> Bool {
-        let config = try EngineConfiguration(url: configURL)
-        return try config.automaticRuns && NativeState(directory: stateDirectory).due(at: Date(), config: config).isDue
+        try scheduledRunDue() != nil
     }
 
     /// Holds the run lock so no run starts, for example while Evergreen replaces itself. Nil while a run is active
@@ -100,7 +102,15 @@ public actor EngineClient {
 
     /// The engine rechecks the opt-in and uses the same run lock and date marker as the CLI.
     public func runAutomatically(scheduledFor: Date? = nil) async throws -> RunOutcome? {
-        let result = try await invoke(.run, apply: true, automatic: true, scheduledFor: scheduledFor)
+        let config = try EngineConfiguration(url: configURL)
+        guard let slot = try NativeState(directory: stateDirectory).serviceSlot(at: Date(), config: config),
+              slot.automatic, scheduledFor == nil || slot.date == scheduledFor else { return nil }
+        guard await Self.networkReady() else { return nil }
+        return try await runScheduled(slot)
+    }
+
+    func runScheduled(_ slot: ScheduleSlot) async throws -> RunOutcome? {
+        let result = try await invoke(.run, apply: true, automatic: true, scheduledFor: slot)
         let report = try decode(RunReport.self, from: result.data, command: .run)
         return report.status == "not_due" ? nil : RunOutcome(report: report, exitCode: result.exitCode)
     }
@@ -125,6 +135,10 @@ public actor EngineClient {
     public func cachedUpdateCheck() -> (check: UpdateCheckCache, matchesConfig: Bool)? {
         guard let data = try? Data(contentsOf: updateCheckURL),
               let cached = try? JSONDecoder().decode(CachedCheck.self, from: data) else { return nil }
+        // A completed run can change offers even when the visible app version didn't change.
+        let latest = stateDirectory.appendingPathComponent("latest.json")
+        if let saved = try? latest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           saved >= cached.check.attemptedAt { return nil }
         return (cached.check, cached.configPath == configURL.path && cached.configFingerprint == updateConfigFingerprint())
     }
 

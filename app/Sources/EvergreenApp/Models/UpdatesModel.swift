@@ -38,12 +38,11 @@ final class UpdatesModel {
     }
 
     @ObservationIgnored private unowned let app: AppModel
-    @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
     @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
     @ObservationIgnored private weak var cacheClient: EngineClient?
-    @ObservationIgnored private var recentCheck: UpdateCheckCache?
-    @ObservationIgnored private var launchCheckStarted = false
+    @ObservationIgnored private var refreshQueue = UpdateRefreshQueue()
+    @ObservationIgnored private var automaticChecksEnabled = false
     @ObservationIgnored private var displayedWhitelist: [String] = []
     private(set) var items: [UpdateItem] = []
     private(set) var state: LoadState = .idle
@@ -199,123 +198,126 @@ final class UpdatesModel {
     }
 
     func load() async {
-        let needsInventory = state == .idle || cacheClient !== app.client
-        if needsInventory {
-            await reloadInventory()
-        } else {
-            await syncInventoryIfNeeded()
+        if app.launchOptions.snapshotDirectory != nil {
+            if state == .idle { await reloadInventory() }
+            return
         }
-        guard state == .loaded, launchCheckStarted else { return }
-        await check(automatic: true, reuseInventory: needsInventory)
+        await syncInventoryIfNeeded()
     }
 
     func syncInventoryIfNeeded() async {
-        guard !isBusy, app.isEngineReady, !app.scheduler.isBusy else { return }
-        if state == .idle || cacheClient !== app.client {
-            await reloadInventory()
-        } else if state == .loaded, displayedWhitelist != app.config.patterns {
-            // Whitelist edits invalidate affected rows without checking every app again.
-            let previous = UpdateCheckCache(attemptedAt: Date(), checkedAt: checkedAt,
-                                            items: items.filter { $0.status != .excluded })
-            await reloadInventory(preserving: previous)
-        }
+        guard app.launchOptions.snapshotDirectory == nil else { return }
+        if cacheClient !== app.client, !isBusy, state.errorMessage == nil { requestCheck() }
+        if state == .loaded, displayedWhitelist != app.config.patterns { requestInventory() }
+        refreshIfNeeded()
     }
 
-    private func reloadInventory(preserving previous: UpdateCheckCache? = nil) async {
-        guard let client = app.client else { return }
-        await app.refreshPackageManagerAvailability()
-        if let loading {
-            await loading.value
-            return
-        }
-        state = .loading
-        let task = Task {
-            do {
-                let patterns = app.config.patterns
-                let inventory = try await client.updateInventory()
-                displayedWhitelist = patterns
-                if cacheClient !== client {
-                    let cached = await client.cachedUpdateCheck()
-                    recentCheck = cached?.check
-                    checkedAt = cached?.matchesConfig == true ? cached?.check.checkedAt : nil
-                    items = cached?.matchesConfig == true ? cached?.check.restore(into: inventory) ?? inventory : inventory
-                    cacheClient = client
-                } else {
-                    items = previous?.restore(into: inventory) ?? inventory
-                }
-                state = .loaded
-            } catch {
-                state = .failed("Evergreen couldn’t read your installed apps or configuration.")
-            }
-        }
-        loading = task
-        await task.value
-        loading = nil
+    func enableAutomaticChecks() {
+        automaticChecksEnabled = true
+        refreshIfNeeded()
     }
+
+    func requestCheck() { refreshQueue.request(.check) }
+    func requestInventory() { refreshQueue.request(.inventory) }
 
     func check() async {
-        await check(automatic: false, reuseInventory: false)
-    }
-
-    func checkOnLaunch() {
-        guard !launchCheckStarted else { return }
-        launchCheckStarted = true
-        // Opening the app is a new check. Pane-driven checks use the cooldown.
-        _ = startCheck(automatic: false, reuseInventory: state == .loaded && cacheClient === app.client)
-    }
-
-    private func check(automatic: Bool, reuseInventory: Bool) async {
-        await startCheck(automatic: automatic, reuseInventory: reuseInventory)?.value
-    }
-
-    private func startCheck(automatic: Bool, reuseInventory: Bool) -> Task<Void, Never>? {
-        guard !isBusy, app.isEngineReady, !app.scheduler.isBusy, !app.selfUpdate.isInstalling,
-              let client = app.client else { return nil }
-        if automatic, recentCheck?.allowsAutomaticCheck(at: Date()) == false { return nil }
-        isChecking = true
-        isCancellingCheck = false
+        guard canCheck, app.launchOptions.snapshotDirectory == nil else { return }
+        automaticChecksEnabled = true
         error = nil
-        // A check belongs to the app, so leaving the pane doesn't cancel it.
-        let task = Task { await performCheck(client, reuseInventory: reuseInventory) }
-        activeCheckTask = task
-        return task
+        requestCheck()
+        await refreshIfNeeded()?.value
     }
 
-    private func performCheck(_ client: EngineClient, reuseInventory: Bool) async {
+    @discardableResult
+    func refreshIfNeeded() -> Task<Void, Never>? {
+        guard let client = app.client,
+              let job = refreshQueue.takeIfReady(automaticChecksEnabled && canCheck, at: Date()) else { return nil }
+        // The app owns the task so leaving the pane doesn't cancel a refresh.
+        switch job {
+        case .check:
+            isChecking = true
+            isCancellingCheck = false
+            let task = Task { await performCheck(client) }
+            activeCheckTask = task
+            return task
+        case .inventory:
+            state = .loading
+            return Task {
+                let previous = UpdateCheckCache(attemptedAt: Date(), checkedAt: checkedAt,
+                                                items: items.filter { $0.status != .excluded })
+                await reloadInventory(preserving: previous)
+                // Only unchanged rows may inherit a previous check.
+                if state == .loaded, items.contains(where: { $0.status == .readyToCheck }) {
+                    checkedAt = nil
+                    requestCheck()
+                }
+                refreshIfNeeded()
+            }
+        }
+    }
+
+    @discardableResult
+    private func reloadInventory(preserving previous: UpdateCheckCache? = nil) async -> [UpdateItem]? {
+        guard let client = app.client else { return nil }
+        state = .loading
+        await app.refreshPackageManagerAvailability()
+        do {
+            let patterns = app.config.patterns
+            let inventory = try await client.updateInventory()
+            displayedWhitelist = patterns
+            if cacheClient !== client, let cached = await client.cachedUpdateCheck(), cached.matchesConfig,
+               let completed = cached.check.checkedAt, !cached.check.allowsAutomaticCheck(at: Date()) {
+                items = cached.check.restore(into: inventory)
+                if !isChecking, !items.contains(where: { $0.status == .readyToCheck }) { checkedAt = completed }
+            } else {
+                items = previous?.restore(into: inventory) ?? inventory
+            }
+            cacheClient = client
+            state = .loaded
+            // Use fresh actions for discovery even if we can show a cached row while checking.
+            return inventory
+        } catch {
+            checkedAt = nil
+            items = []
+            state = .failed("Evergreen couldn’t read your installed apps or configuration.")
+            return nil
+        }
+    }
+
+    private func performCheck(_ client: EngineClient) async {
         defer {
             isChecking = false
             isCancellingCheck = false
             activeCheckTask = nil
             if !isEnablingStoreUpdates {
-                Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+                Task { @MainActor [weak self] in
+                    await self?.app.scheduler.runQueuedIfReady()
+                    self?.refreshIfNeeded()
+                }
             }
         }
-        let previousItems = items
-        let previousDate = checkedAt
-        if !reuseInventory { await reloadInventory() }
-        guard state == .loaded else { return }
+        checkedAt = nil
+        let started = Date()
+        let fingerprint = await client.updateConfigFingerprint()
+        guard let inventory = await reloadInventory() else { return }
+        let attempted = UpdateCheckCache(attemptedAt: started, checkedAt: nil, items: inventory)
+        try? await client.saveUpdateCheck(attempted, configFingerprint: fingerprint)
         do {
             try Task.checkCancellation()
-            let started = Date()
-            let fingerprint = await client.updateConfigFingerprint()
-            let attempted = UpdateCheckCache(attemptedAt: started, checkedAt: previousDate ?? checkedAt,
-                                             items: previousItems.isEmpty ? items : previousItems)
-            recentCheck = attempted
-            try? await client.saveUpdateCheck(attempted, configFingerprint: fingerprint)
-            checkedAt = nil
-            try await client.checkForUpdates(items) { [weak self] result in
+            try await client.checkForUpdates(inventory) { [weak self] result in
                 await self?.replace(result)
+            }
+            try Task.checkCancellation()
+            guard await client.updateConfigFingerprint() == fingerprint, refreshQueue.pending != .check else {
+                requestCheck()
+                return
             }
             checkedAt = Date()
             let completed = UpdateCheckCache(attemptedAt: started, checkedAt: checkedAt, items: items)
-            recentCheck = completed
             try? await client.saveUpdateCheck(completed, configFingerprint: fingerprint)
-        } catch is CancellationError {
-            checkedAt = previousDate
-            return
         } catch {
-            checkedAt = previousDate
-            self.error = "The check couldn’t finish. Try again."
+            items = inventory
+            if !(error is CancellationError) { self.error = "The check couldn’t finish. Try again." }
         }
     }
 
@@ -331,19 +333,21 @@ final class UpdatesModel {
         isChecking = true
         isCancellingCheck = false
         error = nil
-        await performCheck(client, reuseInventory: false)
+        await performCheck(client)
         guard let target else {
             isEnablingStoreUpdates = false
             Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
             return
         }
-        guard error == nil, state == .loaded else {
+        guard error == nil, state == .loaded, checkedAt != nil else {
+            if error == nil, state == .loaded {
+                error = "The update list changed. Review it again before installing."
+            }
             isEnablingStoreUpdates = false
             Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
             return
         }
-        guard let row = items.first(where: { $0.id == target.id && $0.bundleID == target.bundleID }),
-              row.action == .install, row.offeredVersion == target.offeredVersion else {
+        guard let row = items.first(where: { Self.matchesOffer($0, target) }), row.action == .install else {
             isEnablingStoreUpdates = false
             error = "The update offer for \(target.name) changed. Review the refreshed list."
             Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
@@ -392,8 +396,7 @@ final class UpdatesModel {
 
     func installAll(_ approved: [UpdateItem], in scope: Scope) async {
         guard canCheck, let client = app.client else { return }
-        let current = Set(batchCandidates(in: scope).map(\.id))
-        let targets = deduplicated(approved.filter { current.contains($0.id) })
+        let targets = reviewedTargets(approved, in: batchCandidates(in: scope))
         guard !targets.isEmpty, let task = startInstallTask(targets, asBatch: true, client: client) else { return }
         await task.value
     }
@@ -401,19 +404,37 @@ final class UpdatesModel {
     @discardableResult
     func startInstallSelection(_ approved: [UpdateItem]) -> Bool {
         guard canCheck, let client = app.client else { return false }
-        let current = Set(allBatchCandidates.map(\.id))
-        let selected = deduplicated(approved.filter { current.contains($0.id) })
+        let selected = reviewedTargets(approved, in: allBatchCandidates)
         guard !selected.isEmpty else { return false }
         return startInstallTask(selected, asBatch: selected.count > 1, client: client) != nil
     }
 
     func installSelection(_ approved: [UpdateItem]) async {
         guard canCheck, let client = app.client else { return }
-        let current = Set(allBatchCandidates.map(\.id))
-        let selected = deduplicated(approved.filter { current.contains($0.id) })
+        let selected = reviewedTargets(approved, in: allBatchCandidates)
         guard !selected.isEmpty,
               let task = startInstallTask(selected, asBatch: selected.count > 1, client: client) else { return }
         await task.value
+    }
+
+    static func matchesOffer(_ live: UpdateItem, _ reviewed: UpdateItem) -> Bool {
+        live.id == reviewed.id && live.bundleID == reviewed.bundleID && live.package == reviewed.package
+            && live.installedVersion == reviewed.installedVersion && live.installedBuild == reviewed.installedBuild
+            && live.offeredVersion == reviewed.offeredVersion && live.isMacAppStoreApp == reviewed.isMacAppStoreApp
+            && live.repository == reviewed.repository
+    }
+
+    private func reviewedTargets(_ approved: [UpdateItem], in candidates: [UpdateItem]) -> [UpdateItem] {
+        let current = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        guard approved.allSatisfy({ item in
+            guard let live = current[item.id] else { return false }
+            return Self.matchesOffer(live, item)
+        }) else {
+            error = "The update list changed. Review it again before installing."
+            return []
+        }
+        // The installer also checks that the reviewed running state still matches.
+        return deduplicated(approved)
     }
 
     private func deduplicated(_ targets: [UpdateItem]) -> [UpdateItem] {
@@ -533,7 +554,11 @@ final class UpdatesModel {
             presentedError = PresentedError(message: messages.joined(separator: "\n\n"),
                                             offersAppStore: offersAppStore, offersHistory: offersHistory)
         }
-        Task { @MainActor [weak self] in await self?.app.scheduler.runQueuedIfReady() }
+        requestInventory()
+        Task { @MainActor [weak self] in
+            await self?.app.scheduler.runQueuedIfReady()
+            self?.refreshIfNeeded()
+        }
     }
 
     private func recordRecentUpdate(from before: UpdateItem, to after: UpdateItem) {

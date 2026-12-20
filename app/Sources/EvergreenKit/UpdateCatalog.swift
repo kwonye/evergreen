@@ -81,6 +81,7 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     var packageNote = ""
     public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
+    public internal(set) var installedBuild = ""
     public internal(set) var isRunning: Bool
     public let isMacAppStoreApp: Bool
     public internal(set) var repository: ReleaseRepository?
@@ -224,7 +225,8 @@ struct UpdateCatalog: Sendable {
     private func item(for app: ManagedApp, registries: AppRegistries) -> (UpdateItem, Route) {
         var item = UpdateItem(name: app.name, bundleID: app.bundleID, path: app.path,
                               installedVersion: app.metadata.version.isEmpty ? app.metadata.build : app.metadata.version,
-                              isRunning: !app.processes.isEmpty, isMacAppStoreApp: app.metadata.hints.contains("app-store"),
+                              installedBuild: app.metadata.build, isRunning: !app.processes.isEmpty,
+                              isMacAppStoreApp: app.metadata.hints.contains("app-store"),
                               repository: repository(for: app),
                               status: .readyToCheck, action: nil)
         if let name = registry.casks[app.path], !item.isMacAppStoreApp {
@@ -333,6 +335,8 @@ struct UpdateCatalog: Sendable {
             let registries = discoveredRegistries()
             guard let discovered = try platform.installedApps().first(where: { $0.path == path && $0.bundleID == target.bundleID }),
                   !discovered.isProtected, !config.whitelisted(discovered.bundleID), target.isRunning == !discovered.processes.isEmpty,
+                  discovered.metadata.build == target.installedBuild,
+                  discovered.metadata.hints.contains("app-store") == target.isMacAppStoreApp,
                   (discovered.metadata.version.isEmpty ? discovered.metadata.build : discovered.metadata.version) == target.installedVersion
             else { throw EngineFailure("This app changed. Check for updates again.") }
             let app = try fingerprinted(discovered)
@@ -428,7 +432,8 @@ struct UpdateCatalog: Sendable {
                 result = UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
                                     package: target.package,
                                     installedVersion: outcome.after.isEmpty ? target.installedVersion : outcome.after,
-                                    isRunning: target.isRunning, isMacAppStoreApp: target.isMacAppStoreApp,
+                                    installedBuild: outcome.afterBuild, isRunning: target.isRunning,
+                                    isMacAppStoreApp: target.isMacAppStoreApp,
                                     repository: target.repository,
                                     status: .current, action: nil, sourceLabel: target.sourceLabel)
                 if outcome.status == .unchanged || (outcome.status == .checkedAndRelaunched && outcome.updateOutcome != "no_update") {
@@ -801,7 +806,8 @@ struct UpdateCatalog: Sendable {
         ]), at: date)
         if let installerError { throw installerError }
         return UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
-                          installedVersion: outcome.after, isRunning: wasRunning, isMacAppStoreApp: true,
+                          installedVersion: outcome.after, installedBuild: outcome.afterBuild,
+                          isRunning: wasRunning, isMacAppStoreApp: true,
                           repository: target.repository, status: .current, action: .openStore,
                           detail: "Update installed.", sourceLabel: target.sourceLabel)
     }

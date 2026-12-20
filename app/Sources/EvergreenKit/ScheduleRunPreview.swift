@@ -140,12 +140,12 @@ public struct ScheduleRunPreview: Equatable, Sendable {
             let predates = scheduleChangedAt.map { $0 <= latest } ?? true
             if alreadyRan {
                 if calendar.isDate(latest, inSameDayAs: now) { adjustments.append(.alreadyRan(scheduledAt: latest)) }
+            } else if !predates {
+                if calendar.isDate(latest, inSameDayAs: now) { adjustments.append(.setAfterTime(scheduledAt: latest)) }
             } else if now.timeIntervalSince(latest) < ScheduleReminder.window {
                 adjustments.append(.startingNow(scheduledAt: latest))
                 later = Array(upcoming.prefix(laterRunCount))
                 next = latest
-            } else if !predates {
-                if calendar.isDate(latest, inSameDayAs: now) { adjustments.append(.setAfterTime(scheduledAt: latest)) }
             } else if !settings.catchUpMissedRuns {
                 adjustments.append(.missedRunReminder(scheduledAt: latest))
             } else if let upcoming = next, upcoming.timeIntervalSince(now) < ScheduleReminder.catchUpLead {
@@ -290,7 +290,7 @@ extension EngineClient {
                                                hasPackageManagers: Bool, runsInBackground: Bool,
                                                now: Date = Date()) -> ScheduleRunPreview {
         let changed = pendingChange ? now
-            : try? configURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            : try? configURL.resolvingSymlinksInPath().resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         return ScheduleRunPreview(settings: settings, now: now,
                                   lastRunDate: NativeState(directory: stateDirectory).lastScheduledRunDate(),
                                   scheduleChangedAt: changed, hasPackageManagers: hasPackageManagers,

@@ -11,6 +11,7 @@ final class ScheduledRunsModel {
     }
     private(set) var hasQueuedRun = false
     private(set) var isBusy = false
+    private(set) var waitingForNetwork = false
     private(set) var missed: ScheduleReminder? {
         didSet {
             NSApp.dockTile.badgeLabel = missed.map { String($0.updateCount) }
@@ -24,6 +25,8 @@ final class ScheduledRunsModel {
     func runScheduledIfDue() async {
         guard app.isEngineReady, let client = app.client else { return }
         if !app.config.settings.automaticRuns {
+            waitingForNetwork = false
+            error = nil
             missed = nil
             queuedRun = nil
             return
@@ -32,27 +35,28 @@ final class ScheduledRunsModel {
             await runMissedNow(expectedAt: queuedRun)
             return
         }
-        if !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling, let slot = try? await client.scheduledRunDue(),
-           await app.updateEvergreenBeforeRun(scheduledFor: slot) { return }
-        app.backgroundUpdates.refresh()
-        if app.backgroundUpdates.isEnabled {
-            missed = try? await client.pendingSchedule()
-            let lastRun = app.history.latest?.startedAt
-            await app.history.refresh()
-            if let finishedRun = app.history.latest?.startedAt, finishedRun != lastRun {
-                await app.inventory.refresh()
-                await app.updates.check()
-            }
-            return
-        }
         guard !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling else { return }
+        app.backgroundUpdates.refresh()
         // The idle check is cheap. Only occupy the UI while a run or reminder check is due.
         do {
             guard try await client.scheduleNeedsService(), !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling,
                   app.client === client else {
+                waitingForNetwork = false
                 missed = try? await client.pendingSchedule()
                 return
             }
+            // An enabled login item may not have launched yet. Both schedulers use the
+            // same lock and schedule marker, so the open app can safely catch up first.
+            if let slot = try await client.scheduledRunDue() {
+                guard await EngineClient.networkReady() else {
+                    waitingForNetwork = true
+                    missed = nil
+                    return
+                }
+                waitingForNetwork = false
+                if await app.updateEvergreenBeforeRun(scheduledFor: slot) { return }
+            }
+            guard !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling, app.client === client else { return }
         } catch {
             self.error = error.localizedDescription
             return
@@ -61,6 +65,7 @@ final class ScheduledRunsModel {
         var ran = false
         do {
             let result = try await client.serviceSchedule()
+            waitingForNetwork = result.waitingForNetwork
             missed = result.reminder
             if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
             ran = await record(result.outcome)
@@ -68,7 +73,8 @@ final class ScheduledRunsModel {
             self.error = error.localizedDescription
         }
         isBusy = false
-        if ran { await app.updates.check() }
+        if ran { app.updates.requestCheck() }
+        app.updates.refreshIfNeeded()
     }
 
     func runQueuedIfReady() async {
@@ -81,8 +87,15 @@ final class ScheduledRunsModel {
             queuedRun = expectedAt
             return
         }
-        queuedRun = nil
         isBusy = true
+        guard await EngineClient.networkReady() else {
+            queuedRun = expectedAt
+            waitingForNetwork = true
+            isBusy = false
+            return
+        }
+        waitingForNetwork = false
+        queuedRun = nil
         var ran = false
         do {
             ran = await record(try await client.runMissedSchedule(expectedAt: expectedAt))
@@ -91,7 +104,8 @@ final class ScheduledRunsModel {
             self.error = error.localizedDescription
         }
         isBusy = false
-        if ran { await app.updates.check() }
+        if ran { app.updates.requestCheck() }
+        app.updates.refreshIfNeeded()
     }
 
     private func record(_ outcome: RunOutcome?) async -> Bool {

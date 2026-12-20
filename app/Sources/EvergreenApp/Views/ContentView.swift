@@ -313,6 +313,7 @@ private struct EngineStatusFooter: View {
 
     private var text: String {
         if model.activity == .idle {
+            if model.scheduler.waitingForNetwork { return "Waiting for network" }
             return model.scheduler.error != nil ? "Schedule needs attention" : "Ready"
         }
         return model.busyReason ?? "Ready"

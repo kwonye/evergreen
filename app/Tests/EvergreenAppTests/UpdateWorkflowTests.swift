@@ -33,6 +33,17 @@ struct UpdateWorkflowTests {
                    detail: "Update installed.", sourceLabel: item.sourceLabel)
     }
 
+    @Test func reviewedOfferDoesNotFollowAChangedInstallationOrRelease() {
+        let target = appItem("Example")
+        var rebuilt = target
+        rebuilt.installedBuild = "3"
+        #expect(UpdatesModel.matchesOffer(target, target))
+        #expect(!UpdatesModel.matchesOffer(rebuilt, target))
+        #expect(!UpdatesModel.matchesOffer(appItem("Example", offered: "2.1"), target))
+        #expect(!UpdatesModel.matchesOffer(appItem("Example", store: true), target))
+        #expect(!UpdatesModel.matchesOffer(brewItem("Example", version: "1.1"), brewItem("Example")))
+    }
+
     @Test func rowFailuresRecordDismissAndClearOnRetry() async {
         let app = appModel()
         let updates = app.updates
@@ -342,6 +353,7 @@ struct UpdateWorkflowTests {
         var options = LaunchOptions()
         options.snapshotDirectory = "/fixtures/snapshots"
         options.configPath = tempDir.appendingPathComponent("config.json").path
+        options.pane = "updates"
         let app = AppModel(launchOptions: options)
         let savedStateDir = app.stateDirectoryPath
         app.stateDirectoryPath = tempDir.path

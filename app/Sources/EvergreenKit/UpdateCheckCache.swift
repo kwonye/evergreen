@@ -14,7 +14,12 @@ public struct UpdateCheckCache: Codable, Sendable {
     }
 
     public func allowsAutomaticCheck(at now: Date) -> Bool {
-        let elapsed = now.timeIntervalSince(attemptedAt)
+        Self.allowsAutomaticCheck(after: attemptedAt, at: now)
+    }
+
+    fileprivate static func allowsAutomaticCheck(after attempt: Date?, at now: Date) -> Bool {
+        guard let attempt else { return true }
+        let elapsed = now.timeIntervalSince(attempt)
         return elapsed < 0 || elapsed >= Self.automaticCooldown
     }
 
@@ -23,7 +28,9 @@ public struct UpdateCheckCache: Codable, Sendable {
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         return inventory.map { item in
             guard item.status == .readyToCheck, let cached = byID[item.id],
-                  cached.version == item.installedVersion, cached.repository == item.repository?.name,
+                  cached.bundleID == item.bundleID, cached.isMacAppStoreApp == item.isMacAppStoreApp,
+                  cached.version == item.installedVersion, cached.build == item.installedBuild,
+                  cached.repository == item.repository?.name,
                   cached.packageID == item.package?.id else { return item }
             return cached.restore(into: item)
         }
@@ -32,7 +39,10 @@ public struct UpdateCheckCache: Codable, Sendable {
     private struct Row: Codable {
         enum Action: String, Codable { case original, none, install, enableStoreUpdates, openApp }
         let id: String
+        let bundleID: String?
+        let isMacAppStoreApp: Bool
         let version: String
+        let build: String
         let repository: String?
         let packageID: String?
         let status: UpdateItem.Status
@@ -43,12 +53,16 @@ public struct UpdateCheckCache: Codable, Sendable {
 
         /// `brewPackageID` predates other package managers; Homebrew IDs are unchanged.
         enum CodingKeys: String, CodingKey {
-            case id, version, repository, packageID = "brewPackageID", status, offeredVersion, detail, sourceLabel, action
+            case id, bundleID, isMacAppStoreApp, version, build, repository, packageID = "brewPackageID"
+            case status, offeredVersion, detail, sourceLabel, action
         }
 
         init(_ item: UpdateItem) {
             id = item.id
+            bundleID = item.bundleID
+            isMacAppStoreApp = item.isMacAppStoreApp
             version = item.installedVersion
+            build = item.installedBuild
             repository = item.repository?.name
             packageID = item.package?.id
             status = item.status
@@ -79,5 +93,30 @@ public struct UpdateCheckCache: Codable, Sendable {
             }
             return result
         }
+    }
+}
+
+/// Coalesce work while an install, inventory load or check is in flight. A new run
+/// report requires a full check even if the previous check just started.
+package struct UpdateRefreshQueue {
+    package enum Job { case inventory, check }
+
+    package private(set) var pending: Job?
+    private var lastAttempt: Date?
+
+    package init() {}
+
+    package mutating func request(_ job: Job) {
+        if pending != .check { pending = job }
+    }
+
+    package mutating func takeIfReady(_ ready: Bool, at now: Date) -> Job? {
+        guard ready else { return nil }
+        defer { pending = nil }
+        if pending == .check || UpdateCheckCache.allowsAutomaticCheck(after: lastAttempt, at: now) {
+            lastAttempt = now
+            return .check
+        }
+        return pending
     }
 }

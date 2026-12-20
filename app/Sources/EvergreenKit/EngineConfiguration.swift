@@ -9,6 +9,7 @@ struct EngineConfiguration: Sendable {
     let weekday: ScheduleWeekday
     let automaticRuns: Bool
     let catchUpMissedRuns: Bool
+    let modifiedAt: Date?
     let scheduleScope: ScheduleScope
     let quitTimeout: TimeInterval
     let restartCurrent: Bool
@@ -58,6 +59,8 @@ struct EngineConfiguration: Sendable {
         weekday = schedule.weekday
         automaticRuns = schedule.automaticRuns
         catchUpMissedRuns = schedule.catchUpMissedRuns
+        modifiedAt = automaticRuns ? try? url?.resolvingSymlinksInPath()
+            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate : nil
         scheduleScope = schedule.scheduleScope
         self.timeZone = timeZone
         timeZoneID = zone

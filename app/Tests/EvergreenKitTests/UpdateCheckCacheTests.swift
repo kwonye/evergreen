@@ -21,6 +21,41 @@ struct UpdateCheckCacheTests {
         #expect(await reopened.cachedUpdateCheck()?.matchesConfig == false)
     }
 
+    @Test func reportSavedAfterCheckStartedInvalidatesTheDiskCache() async throws {
+        let directory = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = EngineClient(configURL: directory.appendingPathComponent("config.json"), stateDirectory: directory)
+        let state = NativeState(directory: directory)
+        let start = Date().addingTimeInterval(-60)
+        try state.save(NativeState.json(["apply": true, "results": []] as [String: Any]))
+        let stale = UpdateCheckCache(attemptedAt: start, checkedAt: Date(), items: [])
+        try await client.saveUpdateCheck(stale, configFingerprint: "")
+        #expect(await client.cachedUpdateCheck() == nil)
+        let fresh = UpdateCheckCache(attemptedAt: Date().addingTimeInterval(1), checkedAt: nil, items: [])
+        try await client.saveUpdateCheck(fresh, configFingerprint: "")
+        #expect(await client.cachedUpdateCheck()?.matchesConfig == true)
+    }
+
+    @Test func backgroundReportDuringScanForcesOneFreshCheckWhenIdle() {
+        let launch = Date(timeIntervalSince1970: 10_000)
+        var queue = UpdateRefreshQueue()
+        #expect(queue.takeIfReady(true, at: launch) == .check)
+        queue.request(.inventory)
+        queue.request(.check)
+        queue.request(.check)
+        queue.request(.inventory)
+        #expect(queue.takeIfReady(false, at: launch.addingTimeInterval(10)) == nil)
+        let completed = launch.addingTimeInterval(20)
+        #expect(queue.takeIfReady(true, at: completed) == .check)
+        #expect(queue.takeIfReady(true, at: completed) == nil)
+        queue.request(.inventory)
+        #expect(queue.takeIfReady(true, at: completed.addingTimeInterval(1_000)) == .inventory)
+        #expect(queue.takeIfReady(true, at: completed.addingTimeInterval(3_599)) == nil)
+        #expect(queue.takeIfReady(true, at: completed.addingTimeInterval(3_600)) == .check)
+        queue.request(.check)
+        #expect(queue.takeIfReady(true, at: completed.addingTimeInterval(3_601)) == .check)
+    }
+
     @Test func restoreKeepsLiveIdentityAndExclusions() {
         func item(_ version: String, running: Bool, status: UpdateItem.Status, action: UpdateItem.Action?) -> UpdateItem {
             UpdateItem(name: "Example", bundleID: "example.app", path: "/Applications/Example.app",
@@ -33,6 +68,15 @@ struct UpdateCheckCacheTests {
         let restored = snapshot.restore(into: [inventory])[0]
         #expect(restored.isRunning)
         #expect(restored.action == .install)
+        for (bundle, store) in [("other.app", false), ("example.app", true)] {
+            let replacement = UpdateItem(name: "Replacement", bundleID: bundle, path: inventory.path,
+                                         installedVersion: "1.0", isRunning: false, isMacAppStoreApp: store,
+                                         repository: nil, status: .readyToCheck, action: nil)
+            #expect(snapshot.restore(into: [replacement]) == [replacement])
+        }
+        var rebuilt = inventory
+        rebuilt.installedBuild = "102"
+        #expect(snapshot.restore(into: [rebuilt]) == [rebuilt])
         let changed = item("2.0", running: true, status: .readyToCheck, action: nil)
         let excluded = item("1.0", running: true, status: .excluded, action: nil)
         #expect(snapshot.restore(into: [changed, excluded]) == [changed, excluded])

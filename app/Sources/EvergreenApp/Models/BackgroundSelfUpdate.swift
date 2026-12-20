@@ -48,6 +48,7 @@ extension BackgroundSelfUpdate {
     /// What the background agent does before a scheduled run that's due now.
     static func decision(client: EngineClient) async -> Decision {
         guard AppUpdater.installsAutomatically, let slot = try? await client.scheduledRunDue() else { return .run }
+        guard await EngineClient.networkReady() else { return .later }
         let bundleID = Bundle.main.bundleIdentifier ?? AppInfo.bundleIdentifier
         let appIsOpen = {
             NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {

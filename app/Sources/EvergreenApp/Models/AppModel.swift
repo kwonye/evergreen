@@ -1,6 +1,7 @@
 import AppKit
 import EvergreenKit
 import Foundation
+import Network
 import Observation
 
 enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
@@ -137,6 +138,11 @@ final class AppModel {
 
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var scheduleTask: Task<Void, Never>?
+    @ObservationIgnored private var networkTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var refreshQueued = false
+    @ObservationIgnored private var lastReturn: Date?
+    @ObservationIgnored private var configFingerprint: String?
 
     var hasCompletedSetup: Bool { UserDefaults.standard.bool(forKey: DefaultsKey.setupCompleted) }
 
@@ -173,16 +179,63 @@ final class AppModel {
             appUpdater = AppUpdater { [weak self] version, install in
                 self?.selfUpdate.ready(version: version) { self?.replaceEvergreen(using: install) }
             }
-            updates.checkOnLaunch()
             watchForReturn()
             scheduleTask = Task { [weak self] in
                 while !Task.isCancelled, self != nil {
-                    await self?.scheduler.runScheduledIfDue()
+                    await self?.refresh()
                     self?.selfUpdate.installIfQuiet()
                     try? await Task.sleep(for: .seconds(30))
                 }
             }
+            networkTask = Task { [weak self] in
+                var disconnected = false
+                for await path in NWPathMonitor() {
+                    guard let self else { return }
+                    if disconnected && path.status == .satisfied {
+                        self.updates.requestCheck()
+                        await self.refresh()
+                    }
+                    disconnected = path.status != .satisfied
+                }
+            }
         }
+    }
+
+    func refreshOnReturn(afterWake: Bool = false) {
+        guard scheduleTask != nil else { return }
+        let now = Date()
+        if afterWake || lastReturn.map({ now.timeIntervalSince($0) >= 30 }) != false {
+            updates.requestInventory()
+            lastReturn = now
+            if selection == .whitelist { Task { await inventory.refresh() } }
+        }
+        Task { await refresh() }
+    }
+
+    /// Check for work before starting a potentially long availability scan. The launch
+    /// agent and CLI can finish runs even when automatic updates are disabled in this app.
+    private func refresh() async {
+        guard let client else { return }
+        guard !refreshing else {
+            refreshQueued = true
+            return
+        }
+        refreshing = true
+        defer { refreshing = false }
+        repeat {
+            refreshQueued = false
+            let fingerprint = await client.updateConfigFingerprint()
+            if let configFingerprint, fingerprint != configFingerprint {
+                config.reload()
+                // Enabling Store updates already checks the saved configuration and
+                // verifies its fingerprint before acting on the approved offer.
+                if !updates.isEnablingStoreUpdates { updates.requestCheck() }
+            }
+            configFingerprint = fingerprint
+            await scheduler.runScheduledIfDue()
+            await history.refresh(ifChangedOnly: true)
+            updates.enableAutomaticChecks()
+        } while refreshQueued
     }
 
     @ObservationIgnored private var returnObservers: [NSObjectProtocol] = []
@@ -191,10 +244,14 @@ final class AppModel {
     /// notice within 30 seconds; these start the check right away on wake, unlock and fast user switching.
     private func watchForReturn() {
         let check: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor in await self?.scheduler.runScheduledIfDue() }
+            Task { @MainActor in self?.refreshOnReturn(afterWake: true) }
         }
         let workspace = NSWorkspace.shared.notificationCenter
         returnObservers = [
+            NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
+                                                   queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshOnReturn() }
+            },
             workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: check),
             workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main,
                                   using: check),
@@ -443,7 +500,10 @@ final class AppModel {
         client = nil
         config.reload()
 
-        client = EngineClient(configURL: configStore.url, stateDirectory: stateDirectory)
+        let newClient = EngineClient(configURL: configStore.url, stateDirectory: stateDirectory)
+        client = newClient
+        configFingerprint = await newClient.updateConfigFingerprint()
+        updates.requestCheck()
         engineState = .ready
         async let inventoryLoad: Void = inventory.refresh()
         async let historyLoad: Void = history.refresh()

@@ -48,7 +48,7 @@ struct MenuBarPanel: View {
                             .background(.white.opacity(0.92), in: Capsule())
                     }
                 }
-                Text(runStatus.message)
+                Text(model.scheduler.waitingForNetwork ? "Scheduled updates are waiting for a network connection." : runStatus.message)
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.80))
                     .fixedSize(horizontal: false, vertical: true)
@@ -164,7 +164,7 @@ struct MenuBarPanel: View {
         .task {
             let wasReady = model.isEngineReady
             await model.startIfNeeded()
-            if wasReady && !model.isApplying { await model.history.refresh() }
+            if wasReady { model.refreshOnReturn() }
         }
     }
 

@@ -3,6 +3,64 @@ import Testing
 @testable import EvergreenKit
 
 @Suite struct ScheduleMonitorTests {
+    @Test func scheduleMustPredateTheSlotAndStillMatchAtAdmission() async throws {
+        let root = temporaryURL()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = root.appendingPathComponent("config.json")
+        let now = date("2026-11-26T18:00:00Z")
+        let state = NativeState(directory: root)
+        let client = EngineClient(configURL: config, stateDirectory: root)
+        try Data(#"{"automatic_runs":true,"hour":8,"timezone":"UTC"}"#.utf8).write(to: config)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: config.path)
+        #expect(try await !client.scheduleNeedsService(at: now))
+        try FileManager.default.setAttributes([.modificationDate: date("2026-11-24T00:00:00Z")], ofItemAtPath: config.path)
+        let slot = try #require(try state.serviceSlot(at: now, config: EngineConfiguration(url: config), isPresent: { true }))
+        let platform = FakePlatform([])
+        let engine = NativeEngine(configURL: config, stateDirectory: root, platform: platform, isPresent: { true })
+        for settings in [
+            #"{"timezone":"UTC","automatic_runs":false}"#,
+            #"{"timezone":"UTC","automatic_runs":true,"catch_up_missed_runs":false}"#,
+            #"{"timezone":"UTC","automatic_runs":true,"schedule_scope":"both"}"#,
+        ] {
+            try Data(settings.utf8).write(to: config)
+            try FileManager.default.setAttributes([.modificationDate: date("2026-11-24T00:00:00Z")], ofItemAtPath: config.path)
+            let changed = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                                   scheduledFor: slot, now: { now })
+            #expect(try JSONDecoder().decode(RunReport.self, from: changed.data).status == "not_due")
+        }
+        #expect(platform.events.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("schedule.json").path))
+    }
+
+    @Test func unavailableLoginInventoryDoesNotConsumeAnAutomaticRun() async throws {
+        let root = temporaryURL()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = root.appendingPathComponent("config.json")
+        try Data(#"{"automatic_runs":true,"timezone":"UTC"}"#.utf8).write(to: config)
+        try FileManager.default.setAttributes([.modificationDate: date("2026-11-24T00:00:00Z")], ofItemAtPath: config.path)
+        let now = date("2026-11-26T12:00:00Z")
+        let state = NativeState(directory: root)
+        let slot = try #require(try state.serviceSlot(at: now, config: EngineConfiguration(url: config), isPresent: { true }))
+        let platform = FakePlatform([])
+        let engine = NativeEngine(configURL: config, stateDirectory: root, process: UpdaterProcess(searchPath: root.path),
+                                  platform: platform, isPresent: { true })
+        platform.inventoryError = EngineFailure("Desktop not ready")
+        await #expect(throws: EngineFailure("Desktop not ready")) {
+            try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true, scheduledFor: slot, now: { now })
+        }
+        #expect(try state.serviceSlot(at: now, config: EngineConfiguration(url: config), isPresent: { true }) == slot)
+        platform.inventoryError = nil
+        let recovered = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                                 scheduledFor: slot, now: { now })
+        #expect(try JSONDecoder().decode(RunReport.self, from: recovered.data).apply)
+        let duplicate = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                                 scheduledFor: slot, now: { now })
+        #expect(try JSONDecoder().decode(RunReport.self, from: duplicate.data).status == "not_due")
+        #expect(platform.events == ["inventory", "inventory"])
+    }
+
     @Test func missedRunOnlyNotifiesWhenUpdatesCanRun() async throws {
         let root = temporaryURL()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -70,7 +128,7 @@ private actor RunRecorder {
 
         func service(at time: String, present: Bool, recorder: RunRecorder) async throws -> ScheduleTick {
             try await client.serviceSchedule(clock: { date(time) }, isPresent: { present },
-                                             run: { await recorder.record($0); return nil }) { _ in
+                                             run: { await recorder.record($0.date); return nil }) { _ in
                 Issue.record("Catching up never needs a reminder check")
                 return 0
             }
@@ -78,6 +136,45 @@ private actor RunRecorder {
     }
 
     private let daily = #"{"automatic_runs":true,"hour":8,"minute":0,"timezone":"UTC","schedule_scope":"apps"}"#
+
+    @Test func reconnectAfterWakeRunsOnlyTheLatestSlot() async throws {
+        let fixture = try Fixture(daily)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let recorder = RunRecorder()
+        let offline = try await fixture.client.serviceSchedule(
+            clock: { date("2026-11-26T09:00:00Z") }, isPresent: { true }, networkReady: { false },
+            run: { await recorder.record($0.date); return nil }
+        ) { _ in Issue.record("Unexpected offline probe"); return 0 }
+        #expect(offline.waitingForNetwork)
+        #expect(await recorder.slots.isEmpty)
+        _ = try await fixture.service(at: "2026-11-26T09:01:00Z", present: true, recorder: recorder)
+        #expect(await recorder.slots == [date("2026-11-26T08:00:00Z")])
+    }
+
+    @Test func unlockedSessionClaimsOneMissedSlotAcrossRestarts() async throws {
+        let fixture = try Fixture(daily)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let now = date("2026-11-26T12:00:00Z")
+        let state = fixture.client.stateDirectory
+        let attempt: @Sendable (ScheduleSlot) async throws -> RunOutcome? = { slot in
+            let engine = NativeEngine(configURL: fixture.configURL, stateDirectory: state,
+                                      process: UpdaterProcess(searchPath: fixture.root.path),
+                                      platform: FakePlatform([]), isPresent: { true })
+            let result = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                                  scheduledFor: slot, now: { now })
+            return RunOutcome(report: try JSONDecoder().decode(RunReport.self, from: result.data), exitCode: result.exitCode)
+        }
+        // A fresh client each time models the login item exiting and starting again.
+        for (present, shouldRun) in [(false, false), (true, true), (true, false)] {
+            let tick = try await fixture.client.serviceSchedule(clock: { now }, isPresent: { present }, run: attempt) { _ in
+                Issue.record("A missed automatic run should never become a reminder")
+                return 0
+            }
+            #expect((tick.outcome?.report.apply == true) == shouldRun)
+        }
+        #expect(NativeState(directory: state).lastScheduledRunDate() == "2026-11-26")
+        #expect(HistoryStore.runs(in: state).count == 1)
+    }
 
     @Test func missedRunWaitsUntilSomeoneIsBackThenRunsOnce() async throws {
         let fixture = try Fixture(daily)
@@ -110,6 +207,14 @@ private actor RunRecorder {
 
         _ = try await fixture.service(at: "2026-11-27T05:59:00Z", present: true, recorder: recorder)
         #expect(await recorder.slots == [date("2026-11-26T08:00:00Z")])
+    }
+
+    @Test func enablingInsideTheWindowDoesNotBackfillTheEarlierTime() async throws {
+        let fixture = try Fixture(daily, changedAt: "2026-11-26T08:05:00Z")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let recorder = RunRecorder()
+        _ = try await fixture.service(at: "2026-11-26T08:10:00Z", present: true, recorder: recorder)
+        #expect(await recorder.slots.isEmpty)
     }
 
     @Test func turningTheScheduleOnLateDoesNotStartTheEarlierRun() async throws {
