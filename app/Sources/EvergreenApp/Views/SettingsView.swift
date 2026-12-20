@@ -432,6 +432,17 @@ private struct GeneralSettingsView: View {
             } footer: {
                 Text("With the Dock icon hidden, open \(AppInfo.displayName) from the menu bar.")
             }
+            if model.telemetry.isConfigured {
+                @Bindable var telemetry = model.telemetry
+                Section {
+                    Toggle("Share anonymous usage", isOn: $telemetry.isEnabled)
+                        .accessibilityIdentifier("settings.telemetry")
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("Evergreen sends PostHog a random ID, the Evergreen version, app launches, panes viewed, setup completion, and update outcomes with approximate counts. Your app and package names, paths, settings, and reports stay on this Mac.")
+                }
+            }
             Section {
                 DisclosureGroup("Advanced") {
                     LabeledContent("Configuration file") {

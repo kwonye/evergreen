@@ -10,6 +10,8 @@
 #   KEYCHAIN           Optional keychain file holding NOTARY_PROFILE (used by the release workflow).
 #                      Set together with a Developer ID identity to notarize and staple.
 #   SPARKLE_FEED_URL   HTTPS appcast URL to enable Evergreen self-updates.
+#   POSTHOG_PROJECT_TOKEN  Public phc_ project token for --release only.
+#   POSTHOG_HOST       PostHog Cloud ingestion host (defaults to US).
 #   ARCHS              Architectures to build (default: "arm64 x86_64").
 set -eu
 cd "$(dirname "$0")/.."
@@ -29,6 +31,22 @@ ARCHS="${ARCHS:-arm64 x86_64}"
 IDENTITY=-
 if [ "$NAME" = Evergreen ]; then
     IDENTITY="${CODESIGN_IDENTITY:--}"
+    if [ -n "${POSTHOG_PROJECT_TOKEN:-}" ]; then
+        case "$POSTHOG_PROJECT_TOKEN" in
+            *[!a-zA-Z0-9_-]*) valid=false ;;
+            phc_????*) valid=true ;;
+            *) valid=false ;;
+        esac
+        if [ "$valid" != true ]; then
+            printf 'error: POSTHOG_PROJECT_TOKEN must be a public phc_ project token\n' >&2
+            exit 1
+        fi
+        POSTHOG_HOST="${POSTHOG_HOST:-https://us.i.posthog.com}"
+        case "$POSTHOG_HOST" in
+            https://us.i.posthog.com|https://eu.i.posthog.com) ;;
+            *) printf 'error: POSTHOG_HOST must be the US or EU PostHog ingestion host\n' >&2; exit 1 ;;
+        esac
+    fi
 fi
 MIN_MACOS=14.0
 MACOS_SDK="$(xcrun --sdk macosx --show-sdk-version)"
@@ -76,6 +94,8 @@ cp "$BIN_DIR/evergreen" "$APP/Contents/Helpers/evergreen"
 ln -s evergreen "$APP/Contents/Helpers/daybreak"
 cp "$BIN_DIR/evergreen-store-installer" "$APP/Contents/Helpers/evergreen-store-installer"
 cp "app/Resources/$ICON.icns" "$APP/Contents/Resources/$ICON.icns"
+ditto "$BIN_DIR/PostHog_PostHog.bundle" "$APP/Contents/Resources/PostHog_PostHog.bundle"
+cp app/.build/checkouts/posthog-ios/LICENSE "$APP/Contents/Resources/PostHog-LICENSE.txt"
 sh scripts/build-sparkle.sh "$ROOT/.build/sparkle" "$ARCHS" "$MIN_MACOS" "$IDENTITY" \
     "$APP/Contents/Helpers" "$APP/Contents/Resources" "$APP/Contents/Frameworks" "$BUNDLE_ID"
 YEAR="$(date +%Y)"
@@ -116,6 +136,10 @@ if [ "$NAME" = Evergreen ] && [ -n "${SPARKLE_FEED_URL:-}" ]; then
     plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$PLIST"
     plutil -insert SUEnableAutomaticChecks -bool YES "$PLIST"
     plutil -insert SUAutomaticallyUpdate -bool YES "$PLIST"
+fi
+if [ "$NAME" = Evergreen ] && [ -n "${POSTHOG_PROJECT_TOKEN:-}" ]; then
+    plutil -insert PostHogProjectToken -string "$POSTHOG_PROJECT_TOKEN" "$APP/Contents/Info.plist"
+    plutil -insert PostHogHost -string "$POSTHOG_HOST" "$APP/Contents/Info.plist"
 fi
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 printf 'APPL????' > "$APP/Contents/PkgInfo"

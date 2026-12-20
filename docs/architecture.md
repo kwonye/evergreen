@@ -16,7 +16,11 @@ Updater processes may fail, time out or require interaction. A timeout during in
 
 Signature checks are defense in depth, not a universal package trust system. The supported updater remains responsible for its feed/download authenticity and signature verification. There is no custom downloader or package extraction/install engine.
 
-Runtime state is local only, never uploaded. The optional macOS login-session agent and foreground scheduler use the same local configuration, run lock and scheduled date marker. The CLI does not infer or bypass missing privileges.
+Engine configuration, inventory and reports stay local. The optional macOS login-session agent and foreground scheduler use the same local configuration, run lock and scheduled date marker. The CLI does not infer or bypass missing privileges.
+
+Only the GUI links PostHog. The release build embeds the public project token and regional ingestion host in the signed app. The app checks the local `telemetryEnabled` preference before starting the SDK. Sharing defaults to on and can be disabled in Settings → General → Privacy. The CLI, background schedule agent, snapshots and unconfigured builds send no events.
+
+`TelemetryClient` filters events and properties before queueing. It sends a random identifier, Evergreen version, build variant, launches, pane selections, setup completion and outcomes of checks, installs and foreground scheduled runs. Counts are grouped into 0, 1, 2–5, 6–20 and 21+. Person profiles, IP geolocation, automatic screen capture, session replay and crash reporting are disabled.
 
 ## Known limitations
 

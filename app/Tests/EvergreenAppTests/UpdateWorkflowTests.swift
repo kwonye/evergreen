@@ -352,6 +352,8 @@ struct UpdateWorkflowTests {
 
         var options = LaunchOptions()
         options.snapshotDirectory = "/fixtures/snapshots"
+        // This test exercises the Apps refresh gate. History can refresh during an install.
+        options.pane = "apps"
         options.configPath = tempDir.appendingPathComponent("config.json").path
         options.pane = "updates"
         let app = AppModel(launchOptions: options)

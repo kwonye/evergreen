@@ -71,6 +71,7 @@ final class ScheduledRunsModel {
             ran = await record(result.outcome)
         } catch {
             self.error = error.localizedDescription
+            app.telemetry.capture(.scheduleFinished, ["outcome": "failed"])
         }
         isBusy = false
         if ran { app.updates.requestCheck() }
@@ -102,6 +103,7 @@ final class ScheduledRunsModel {
             missed = try await client.pendingSchedule()
         } catch {
             self.error = error.localizedDescription
+            if !ran { app.telemetry.capture(.scheduleFinished, ["outcome": "failed"]) }
         }
         isBusy = false
         if ran { app.updates.requestCheck() }
@@ -110,6 +112,7 @@ final class ScheduledRunsModel {
 
     private func record(_ outcome: RunOutcome?) async -> Bool {
         guard let outcome else { return false }
+        app.telemetry.capture(.scheduleFinished, ["outcome": outcome.needsAttention ? "needs_attention" : "completed"])
         error = outcome.needsAttention ? "Some scheduled updates need attention. See History for details." : nil
         await app.history.refresh()
         await app.inventory.refresh()

@@ -158,6 +158,7 @@ final class AppModel {
 
     func completeSetup() {
         UserDefaults.standard.set(true, forKey: DefaultsKey.setupCompleted)
+        telemetry.capture(.setupCompleted)
     }
 
     /// Starts the engine, the launch check, Evergreen's own updater and the schedule loop once. Every caller,
@@ -291,6 +292,7 @@ final class AppModel {
 
     let configStore: ConfigStore
     let launchOptions: LaunchOptions
+    let telemetry: TelemetryClient
     let loginItem = LoginItemModel()
     let backgroundUpdates = LoginItemModel(agentPlist: AppInfo.scheduleAgentPlist)
     private(set) var appUpdater: AppUpdater?
@@ -450,6 +452,7 @@ final class AppModel {
         let defaults = UserDefaults.standard
         Self.migrateDaybreakPreferences(defaults)
         self.launchOptions = launchOptions
+        telemetry = TelemetryClient(launchOptions: launchOptions)
         configStore = ConfigStore(url: launchOptions.configPath.map { URL(fileURLWithPath: $0) } ?? ConfigStore.defaultURL)
         let menuBar = defaults.object(forKey: DefaultsKey.menuBar) as? Bool ?? true
         let hideDock = menuBar && (defaults.object(forKey: DefaultsKey.hideDock) as? Bool ?? true)

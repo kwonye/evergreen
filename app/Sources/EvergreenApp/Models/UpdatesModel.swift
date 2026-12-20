@@ -299,7 +299,10 @@ final class UpdatesModel {
         checkedAt = nil
         let started = Date()
         let fingerprint = await client.updateConfigFingerprint()
-        guard let inventory = await reloadInventory() else { return }
+        guard let inventory = await reloadInventory() else {
+            app.telemetry.capture(.checkFinished, ["outcome": Task.isCancelled ? "cancelled" : "failed"])
+            return
+        }
         let attempted = UpdateCheckCache(attemptedAt: started, checkedAt: nil, items: inventory)
         try? await client.saveUpdateCheck(attempted, configFingerprint: fingerprint)
         do {
@@ -315,9 +318,17 @@ final class UpdatesModel {
             checkedAt = Date()
             let completed = UpdateCheckCache(attemptedAt: started, checkedAt: checkedAt, items: items)
             try? await client.saveUpdateCheck(completed, configFingerprint: fingerprint)
+            app.telemetry.capture(.checkFinished, [
+                "outcome": "completed", "available": TelemetryClient.bucket(updateCount(in: .all)),
+            ])
         } catch {
             items = inventory
-            if !(error is CancellationError) { self.error = "The check couldn’t finish. Try again." }
+            if error is CancellationError {
+                app.telemetry.capture(.checkFinished, ["outcome": "cancelled"])
+            } else {
+                self.error = "The check couldn’t finish. Try again."
+                app.telemetry.capture(.checkFinished, ["outcome": "failed"])
+            }
         }
     }
 
@@ -498,9 +509,11 @@ final class UpdatesModel {
         var messages: [String] = []
         var offersAppStore = false
         var offersHistory = false
+        var cancelled = false
         var nextItem: UpdateItem? = first
         while let item = nextItem {
             if installStopMode == .cancelling || Task.isCancelled {
+                cancelled = true
                 queuedItems.removeAll()
                 if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
@@ -515,6 +528,7 @@ final class UpdatesModel {
                 replace(updated)
                 recordRecentUpdate(from: item, to: updated)
             } catch is CancellationError {
+                cancelled = true
                 queuedItems.removeAll()
                 if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
@@ -537,6 +551,11 @@ final class UpdatesModel {
             }
             nextItem = queuedItems.isEmpty ? nil : queuedItems.removeFirst()
         }
+        let stopped = cancelled || installStopMode != .none
+        app.telemetry.capture(.installFinished, [
+            "outcome": stopped ? "cancelled" : (messages.isEmpty ? "completed" : "failed"),
+            "batch": isBatchRun, "count": TelemetryClient.bucket(completedInBatch),
+        ])
         isFinalizingInstall = true
         installingID = nil
         installingScope = nil

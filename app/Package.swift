@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -8,6 +8,11 @@ let package = Package(
         .executable(name: "EvergreenApp", targets: ["EvergreenApp"]),
         .executable(name: "evergreen", targets: ["EvergreenCLI"]),
         .executable(name: "evergreen-store-installer", targets: ["EvergreenStoreInstaller"]),
+    ],
+    dependencies: [
+        // Empty traits skip session replay, crash reports, and surveys. Those can include
+        // window contents or local paths; Evergreen sends only the events it builds itself.
+        .package(url: "https://github.com/PostHog/posthog-ios.git", exact: "4.1.1", traits: []),
     ],
     targets: [
         .binaryTarget(
@@ -21,8 +26,11 @@ let package = Package(
         .target(name: "EvergreenArchive", linkerSettings: [.linkedLibrary("archive")]),
         .target(name: "EvergreenKit", dependencies: ["EvergreenStoreBridge", "EvergreenArchive"]),
         .executableTarget(name: "EvergreenCLI", dependencies: ["EvergreenKit"]),
-        .executableTarget(name: "EvergreenApp", dependencies: ["EvergreenKit", "Sparkle"],
-                          linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
+        .executableTarget(name: "EvergreenApp", dependencies: [
+            "EvergreenKit",
+            "Sparkle",
+            .product(name: "PostHog", package: "posthog-ios"),
+        ], linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
         .executableTarget(name: "EvergreenStoreInstaller", dependencies: ["EvergreenKit"]),
         .testTarget(name: "EvergreenKitTests", dependencies: ["EvergreenKit", "EvergreenArchive"]),
         .testTarget(name: "EvergreenAppTests", dependencies: ["EvergreenApp", "EvergreenKit"]),

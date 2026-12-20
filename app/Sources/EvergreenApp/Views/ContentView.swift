@@ -96,6 +96,11 @@ struct ContentView: View {
             if model.launchOptions.openSettings { openSettings() }
         }
         .onChange(of: model.settingsRequest) { openSettings() }
+        .onChange(of: model.selection, initial: true) {
+            if let pane = model.selection {
+                model.telemetry.capture(.paneViewed, ["pane": pane.rawValue])
+            }
+        }
         .alert("Couldn’t Update Whitelist", isPresented: Binding(
             get: { model.config.actionError != nil }, set: { if !$0 { model.config.actionError = nil } })
         ) {

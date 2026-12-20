@@ -78,11 +78,15 @@ Run `./scripts/build-app.sh --release` to build `.build/Evergreen.app` and `.bui
 | `CODESIGN_IDENTITY` | Signing identity, e.g. `Developer ID Application: Name (TEAMID)`. Unset: ad-hoc (local use only) |
 | `NOTARY_PROFILE` | `notarytool` keychain profile (`xcrun notarytool store-credentials`). With a Developer ID identity: notarize, staple, re-zip and check with `spctl` |
 | `SPARKLE_FEED_URL` | HTTPS appcast URL to enable Evergreen self-updates |
+| `POSTHOG_PROJECT_TOKEN` | Public PostHog project token (`phc_…`) embedded in release builds. Omit it for a local build without analytics. Never supply a personal API key. |
+| `POSTHOG_HOST` | Cloud ingestion host, either `https://us.i.posthog.com` (default) or `https://eu.i.posthog.com` |
 | `ARCHS` | Architectures to build (default `arm64 x86_64`) |
 
 Generate the production icon with `swift scripts/make-icon.swift app/Resources/AppIcon.icns` and the purple development icon with `swift scripts/make-icon.swift --dev app/Resources/AppIconDev.icns`. Packaging uses the checked-in icons. For QA, the app accepts `--pane updates|running|whitelist|history`, `--appearance light|dark`, `--settings [general|behavior]` and `--snapshot DIR` (renders its own windows to PNGs, then quits). None of these can apply updates.
 
 ## CI and releases
+
+The official release workflow reads `POSTHOG_PROJECT_TOKEN` and optional `POSTHOG_HOST` from GitHub Actions repository secrets only when publishing. The token is public in the signed app. Verify the project and region under PostHog project settings before configuring it. Publishing from `kwonye/evergreen` requires the token. Pull request builds and Evergreen Dev omit analytics configuration.
 
 CI uses Xcode 27.2. The Release workflow runs the versioning and Swift tests, builds the universal app and CLI, verifies the bundle and bundled CLI, and uploads the ZIP. Pull requests get an ad-hoc build. Pushes to `main` that change app code, build scripts, examples, the version file, or workflows automatically publish a stable release after the checks pass.
 

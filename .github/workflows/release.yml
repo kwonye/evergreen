@@ -64,9 +64,10 @@ jobs:
         run: |
           sh scripts/tests/release-version.sh
           swift test --package-path app
-      - name: Check required signing secrets
+      - name: Check required publishing secrets
         if: steps.version.outputs.publish == 'true'
         env:
+          POSTHOG_PROJECT_TOKEN: ${{ secrets.POSTHOG_PROJECT_TOKEN }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -75,6 +76,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           missing=""
+          if [ "$GITHUB_REPOSITORY" = kwonye/evergreen ] && [ -z "$POSTHOG_PROJECT_TOKEN" ]; then
+            missing="$missing POSTHOG_PROJECT_TOKEN"
+          fi
           for name in SPARKLE_PRIVATE_KEY MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
             if [ -z "${!name}" ]; then missing="$missing $name"; fi
           done
@@ -120,12 +124,18 @@ jobs:
       - name: Build release ZIP
         if: steps.version.outputs.version != ''
         env:
+          POSTHOG_PROJECT_TOKEN: ${{ steps.version.outputs.publish == 'true' && secrets.POSTHOG_PROJECT_TOKEN || '' }}
+          POSTHOG_HOST: ${{ steps.version.outputs.publish == 'true' && secrets.POSTHOG_HOST || '' }}
           SPARKLE_FEED_URL: ${{ steps.version.outputs.publish == 'true' && format('{0}/{1}/releases/latest/download/appcast.xml', github.server_url, github.repository) || '' }}
         run: ./scripts/build-app.sh --release
       - name: Verify release bundle and CLI
         if: steps.version.outputs.version != ''
         run: |
           codesign --verify --deep --strict --verbose=2 .build/Evergreen.app
+          if [ "${{ steps.version.outputs.publish }}" = true ] && [ "$GITHUB_REPOSITORY" = kwonye/evergreen ]; then
+            plutil -extract PostHogProjectToken raw .build/Evergreen.app/Contents/Info.plist > /dev/null
+            plutil -extract PostHogHost raw .build/Evergreen.app/Contents/Info.plist > /dev/null
+          fi
           env -i PATH=/usr/bin:/bin .build/Evergreen.app/Contents/Helpers/evergreen status --config "$RUNNER_TEMP/evergreen-config.json" --state-dir "$RUNNER_TEMP/evergreen-state"
           unzip -t ".build/dist/Evergreen-$VERSION.zip"
       - name: Verify notarization
