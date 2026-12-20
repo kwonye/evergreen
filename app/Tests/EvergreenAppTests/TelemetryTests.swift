@@ -82,8 +82,7 @@ struct TelemetryTests {
         #expect(!client(info, defaults: defaults).isEnabled)
         telemetry.isEnabled = true
         telemetry.capture(.paneViewed, ["pane": "packages", "path": "/private/fixture.app"])
-        telemetry.flush()
-        let resumed = try await upload(at: 1)
+        let resumed = try await upload(at: 1, flushing: telemetry)
         #expect(resumed.map { $0["event"] as? String } == ["pane_viewed"])
         let props = try #require(resumed.first?["properties"] as? [String: Any])
         #expect(props["pane"] as? String == "packages")
@@ -95,9 +94,12 @@ struct TelemetryTests {
         #expect(options["process_person_profile"] as? Bool == false)
     }
 
-    private func upload(at index: Int) async throws -> [[String: Any]] {
+    private func upload(at index: Int, flushing client: TelemetryClient? = nil) async throws -> [[String: Any]] {
         for _ in 0..<100 {
             if PostHogStub.uploads.count > index { break }
+            // The SDK skips flushes while handling the previous response. Simulate the next
+            // timer tick for the resumed event without capturing it again.
+            client?.flush()
             try await Task.sleep(for: .milliseconds(50))
         }
         try #require(PostHogStub.uploads.count > index)
