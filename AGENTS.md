@@ -24,3 +24,11 @@ The [Evergreen marketplace](.agents/plugins/marketplace.json) and [project confi
 | --- | --- |
 | Evergreen macOS QA | [Verify Evergreen UI](plugins/evergreen-macos-qa/skills/verify-evergreen-ui/SKILL.md) |
 | Evergreen Maintenance | [Verify Evergreen updaters](plugins/evergreen-maintenance/skills/verify-evergreen-updaters/SKILL.md), [Package Evergreen](plugins/evergreen-maintenance/skills/package-evergreen/SKILL.md) |
+
+## Agent workflow
+
+- Start from current `origin/main` in an isolated checkout; preserve unrelated work. One lead owns the outcome and integration, delegates independent tasks only, and serializes heavy builds on the signing Mac. Fetch again before any authorized fast-forward push; never force-push or bypass hooks.
+- Specify the user outcome and observable acceptance criteria, not an implementation recipe. Read [product principles](docs/PRODUCT.md), [design principles](docs/DESIGN.md), and [security boundaries](docs/SECURITY.md) before choosing tradeoffs.
+- Use [verify](.agents/skills/verify/SKILL.md) before committing behavior changes; [review](.agents/skills/review/SKILL.md) for independent correctness/security review, [simplify](.agents/skills/simplify/SKILL.md) for bounded cleanup, and [release](.agents/skills/release/SKILL.md) before pushing release-triggering paths. These are provider-neutral; Claude entry points load the same instructions.
+- Use [maintenance routines](docs/AGENT_WORKFLOW.md) for repeatable engineering work. Measure a baseline and the same post-change metric; stop at the acceptance gate or time budget. Distinguish verified outcomes, skips, and untested scope.
+- Documentation-only changes require link/path and diff checks, not a distribution build. Do not claim product behavior was tested if it was not. Never use a real app update, OS update, or distribution release as a routine test.
