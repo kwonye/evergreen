@@ -109,6 +109,100 @@ import Testing
     }
 }
 
+@Suite struct ScheduleProtectionEditsTests {
+    private let slot = date("2026-11-26T08:00:00Z")
+    private let now = date("2026-11-26T09:00:00Z")
+    private let edit = date("2026-11-26T08:45:00Z")
+
+    private func makeStore(at root: URL) throws -> ConfigStore {
+        let store = ConfigStore(url: root.appendingPathComponent("config.json"))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try Data(#"{"automatic_runs":true,"hour":8,"timezone":"UTC"}"#.utf8).write(to: store.url)
+        try setModified(store, to: date("2026-11-25T07:00:00Z"))
+        return store
+    }
+
+    private func setModified(_ store: ConfigStore, to date: Date) throws {
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: store.url.path)
+    }
+
+    @Test func addingProtectionKeepsOneAutomaticRunAndExcludesTheProtectedApp() async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let state = NativeState(directory: root.appendingPathComponent("state"))
+        let client = EngineClient(configURL: store.url, stateDirectory: state.directory)
+        let app = sample()
+        #expect(try await client.scheduledRunDue(at: now, isPresent: { true }) == slot)
+
+        try store.update { try $0.addWhitelistPattern(app.bundleID) }
+        try setModified(store, to: edit)
+        let settings = try store.update { try $0.addWhitelistPattern("com.example.Other") }.settings()
+        try setModified(store, to: edit.addingTimeInterval(60))
+        #expect(try await client.scheduledRunDue(at: now, isPresent: { true }) == slot)
+        let preview = client.scheduleRunPreview(for: settings, hasPackageManagers: false, runsInBackground: true, now: now)
+        #expect(preview.adjustments.first == .missedRunWaiting(scheduledAt: slot))
+
+        let config = try EngineConfiguration(url: store.url)
+        let pending = try #require(try state.serviceSlot(at: now, config: config, isPresent: { true }))
+        let platform = FakePlatform([app])
+        let runner = UpdaterProcess(searchPath: root.path) { arguments, _ in
+            if arguments.contains("--print-tickets") { return processOutput() }
+            Issue.record("Unexpected updater invocation for a protected app")
+            throw EngineFailure("Unexpected updater invocation")
+        }
+        let engine = NativeEngine(configURL: store.url, stateDirectory: state.directory,
+                                  process: runner, platform: platform, isPresent: { true })
+        let ran = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                           scheduledFor: pending, now: { now })
+        let report = try JSONDecoder().decode(RunReport.self, from: ran.data)
+        #expect(report.apply)
+        #expect(report.results.map(\.status) == [.excluded])
+        #expect(platform.events == ["inventory"])
+        #expect(try await client.scheduledRunDue(at: now, isPresent: { true }) == nil)
+    }
+
+    enum Edit: CaseIterable, Sendable {
+        case removeProtection, replaceProtection, scheduleTime, expandScope, disableSchedule, restartPolicy, externalEdit
+    }
+
+    @Test(arguments: Edit.allCases) func otherEditsCannotReuseTheOldConsent(_ change: Edit) async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let app = "com.example.App"
+        try store.update { try $0.addWhitelistPattern(app) }
+        try setModified(store, to: edit)
+        let client = EngineClient(configURL: store.url, stateDirectory: root.appendingPathComponent("state"))
+        #expect(try await client.scheduledRunDue(at: now, isPresent: { true }) == slot)
+
+        if change == .externalEdit {
+            // A hand edit may leave the private metadata in the file. A different document
+            // cannot use the date recorded for the prior protection-only change.
+            var document = try store.load()
+            try document.removeWhitelistPattern(app)
+            try store.save(document)
+        } else {
+            try store.update { document in
+                switch change {
+                case .removeProtection: try document.removeWhitelistPattern(app)
+                case .replaceProtection:
+                    try document.removeWhitelistPattern(app)
+                    try document.addWhitelistPattern("com.example.Other")
+                    try document.addWhitelistPattern("com.example.StillMore")
+                case .scheduleTime: document.root["minute"] = .int(15)
+                case .expandScope: document.root["schedule_scope"] = .string("both")
+                case .disableSchedule: document.root["automatic_runs"] = .bool(false)
+                case .restartPolicy: document.root["restart_unmanaged"] = .bool(true)
+                case .externalEdit: Issue.record("Handled above")
+                }
+            }
+        }
+        try setModified(store, to: edit.addingTimeInterval(60))
+        #expect(try await client.scheduledRunDue(at: now, isPresent: { true }) == nil)
+    }
+}
+
 private actor RunRecorder {
     private(set) var slots: [Date] = []
     func record(_ slot: Date) { slots.append(slot) }

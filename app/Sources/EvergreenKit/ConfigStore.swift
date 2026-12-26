@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum ConfigError: Error, LocalizedError, Equatable {
@@ -105,8 +106,7 @@ public struct EngineSettings: Sendable, Equatable {
     }
 }
 
-/// A parsed configuration document. Every key is preserved; only the keys the UI owns are
-/// ever modified (`whitelist`, `exclude` on removal, and the scalar settings).
+/// A parsed configuration document. The app preserves unrecognized settings when editing it.
 public struct ConfigDocument: Sendable, Equatable {
     public var root: [String: JSONValue]
 
@@ -135,6 +135,46 @@ public struct ConfigDocument: Sendable, Equatable {
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         data.append(0x0A)
         return data
+    }
+
+    // Keep this metadata in the same atomic write as the protection changes. Its digest binds
+    // it to the exact configuration, so changes made by other writers fall back to file mtime.
+    private static let scheduleAnchorKey = "_evergreen_schedule_anchor"
+
+    func scheduleChangedAt(fileModifiedAt: Date?) -> Date? {
+        guard let fileModifiedAt,
+              case .object(let anchor)? = root[Self.scheduleAnchorKey],
+              let timestamp = anchor["timestamp"]?.numberValue,
+              timestamp.isFinite, timestamp <= fileModifiedAt.timeIntervalSince1970,
+              let digest = anchor["configuration"]?.stringValue,
+              digest == protectionRevisionDigest() else { return fileModifiedAt }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+
+    fileprivate mutating func recordProtectionEdit(from previous: ConfigDocument, fileModifiedAt: Date?) {
+        root.removeValue(forKey: Self.scheduleAnchorKey)
+        guard let settings = try? previous.settings(), settings.automaticRuns, settings.catchUpMissedRuns,
+              let date = previous.scheduleChangedAt(fileModifiedAt: fileModifiedAt) else { return }
+
+        // Adding protection can only narrow an already authorized automatic run. Changing any
+        // other setting, or removing even one protection, must never bring a missed run back.
+        let ignoredKeys: Set<String> = ["whitelist", "exclude", Self.scheduleAnchorKey]
+        guard root.filter({ !ignoredKeys.contains($0.key) }) == previous.root.filter({ !ignoredKeys.contains($0.key) }),
+              let before = try? previous.whitelistEntries().map(\.pattern),
+              let after = try? whitelistEntries().map(\.pattern),
+              Set(before).isStrictSubset(of: Set(after)),
+              let digest = protectionRevisionDigest() else { return }
+        root[Self.scheduleAnchorKey] = .object([
+            "timestamp": .double(date.timeIntervalSince1970),
+            "configuration": .string(digest),
+        ])
+    }
+
+    private func protectionRevisionDigest() -> String? {
+        var document = self
+        document.root.removeValue(forKey: Self.scheduleAnchorKey)
+        guard let data = try? document.serialized() else { return nil }
+        return SHA256.hash(data: data).description
     }
 
     // MARK: Whitelist
@@ -307,6 +347,10 @@ public struct ConfigStore: Sendable {
 
     public var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
 
+    var modificationDate: Date? {
+        try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
     /// Missing file → empty document. Unparseable file → throws (and is never overwritten).
     public func load() throws -> ConfigDocument {
         let data: Data
@@ -336,8 +380,10 @@ public struct ConfigStore: Sendable {
     public func update(_ change: (inout ConfigDocument) throws -> Void) throws -> ConfigDocument {
         var document = try load()
         let before = document
+        let fileModifiedAt = modificationDate
         try change(&document)
         if document != before {
+            document.recordProtectionEdit(from: before, fileModifiedAt: fileModifiedAt)
             try save(document)
         }
         return document

@@ -56,7 +56,7 @@ extension NativeState {
                      isPresent: () -> Bool = UserPresence.isAtMac) throws -> ScheduleSlot? {
         guard config.automaticRuns, config.scheduleScope != .brew || EngineClient.hasPackageManagers,
               let slot = try latestScheduleSlot(at: now, config: config),
-              let modified = config.modifiedAt, modified <= slot else { return nil }
+              let changed = config.scheduleChangedAt, changed <= slot else { return nil }
         let onTime = now.timeIntervalSince(slot) < ScheduleReminder.window
         if !onTime && config.catchUpMissedRuns {
             if let next = nextScheduleSlot(after: now, config: config),

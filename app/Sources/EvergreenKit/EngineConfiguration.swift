@@ -9,7 +9,7 @@ struct EngineConfiguration: Sendable {
     let weekday: ScheduleWeekday
     let automaticRuns: Bool
     let catchUpMissedRuns: Bool
-    let modifiedAt: Date?
+    let scheduleChangedAt: Date?
     let scheduleScope: ScheduleScope
     let quitTimeout: TimeInterval
     let restartCurrent: Bool
@@ -52,15 +52,17 @@ struct EngineConfiguration: Sendable {
               let timeZone = TimeZone(identifier: zone), timeZone.identifier == zone || zone.contains("/") || zone == "UTC" else {
             throw EngineFailure("timezone must be a valid IANA timezone")
         }
-        let schedule = try ConfigDocument(root: object).settings()
+        let document = ConfigDocument(root: object)
+        let schedule = try document.settings()
         guard (0...59).contains(schedule.minute) else { throw EngineFailure("minute must be an integer from 0 through 59") }
         minute = schedule.minute
         cadence = schedule.cadence
         weekday = schedule.weekday
         automaticRuns = schedule.automaticRuns
         catchUpMissedRuns = schedule.catchUpMissedRuns
-        modifiedAt = automaticRuns ? try? url?.resolvingSymlinksInPath()
-            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate : nil
+        scheduleChangedAt = automaticRuns
+            ? document.scheduleChangedAt(fileModifiedAt: url.flatMap { ConfigStore(url: $0).modificationDate })
+            : nil
         scheduleScope = schedule.scheduleScope
         self.timeZone = timeZone
         timeZoneID = zone

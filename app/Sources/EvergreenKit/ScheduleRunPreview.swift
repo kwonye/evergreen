@@ -289,8 +289,7 @@ extension EngineClient {
     public nonisolated func scheduleRunPreview(for settings: EngineSettings, pendingChange: Bool = false,
                                                hasPackageManagers: Bool, runsInBackground: Bool,
                                                now: Date = Date()) -> ScheduleRunPreview {
-        let changed = pendingChange ? now
-            : try? configURL.resolvingSymlinksInPath().resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let changed = pendingChange ? now : try? EngineConfiguration(url: configURL).scheduleChangedAt
         return ScheduleRunPreview(settings: settings, now: now,
                                   lastRunDate: NativeState(directory: stateDirectory).lastScheduledRunDate(),
                                   scheduleChangedAt: changed, hasPackageManagers: hasPackageManagers,

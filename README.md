@@ -30,7 +30,7 @@ In the menu bar, the Evergreen icon shows what’s running, when the last run st
 
 ## Choose when apps can restart
 
-- **Protect apps you don’t want interrupted.** Add them to **Whitelist** and Evergreen will skip them, including during **Update All**.
+- **Protect apps you don’t want interrupted.** Add them to **Whitelist** and Evergreen will skip them, including during **Update All**. If missed runs are set to catch up automatically, adding protection won’t cancel a pending run for your other apps.
 - **Run on your schedule.** In **Settings → Schedule**, enable automatic runs for Apps, Packages, or both. Enable **Run in background when Evergreen is closed** to keep the schedule active while you’re signed in. Evergreen runs within 30 minutes of the scheduled time. If your Mac was asleep, off or locked then, Evergreen runs the missed updates as soon as the Mac is awake and unlocked, unless the next scheduled run is less than two hours away. If the network is still reconnecting, Evergreen waits and retries. To be reminded instead, turn off **Run missed updates when you’re back**; Evergreen then offers **Run Updates Now** when there are updates it can install. Click **Missed Run Notifications…** to allow those reminders. If you previously denied permission, the button opens macOS notification settings, where you can allow notifications for Evergreen.
 - **Review what will restart.** Scheduled runs can restart already-up-to-date apps unless you turn that off. Apps without a supported updater are left alone by default; you can opt in to restarting them to activate updates they’ve already downloaded.
 
