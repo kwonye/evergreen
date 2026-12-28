@@ -56,6 +56,7 @@ struct UpdateBackend: Sendable {
             case 0: return UpdateCheck(state: .available, detail: "Sparkle found an update")
             case 2 where interactiveCatalog:
                 return UpdateCheck(state: .available, detail: "Open the app to review this upgrade.", requiresUserAction: true)
+            case 2: throw UpdateRequiresApp()
             case 4: return UpdateCheck(state: .current, detail: "Sparkle reports no update")
             default: throw EngineFailure("Sparkle probe exited \(result.exitCode); needs attention")
             }
@@ -121,7 +122,8 @@ struct UpdateBackend: Sendable {
             let result = try process.run(arguments, 900)
             switch result.exitCode {
             case 0: return ("completed", "")
-            case 3 where interactiveInstallation, 8 where interactiveInstallation: throw UpdateRequiresApp()
+            case 3: throw UpdateRequiresApp()
+            case 8 where interactiveInstallation: throw UpdateRequiresApp()
             case 4: return ("no_update", "No update was offered at install time")
             case 5 where interactiveInstallation: throw CancellationError()
             default: throw EngineFailure("Sparkle install exited \(result.exitCode); needs attention")
@@ -147,6 +149,29 @@ struct UpdateBackend: Sendable {
             _ = try process.checked(expand(applyArguments, app: app), 900)
         }
         return nil
+    }
+
+    /// A successful installer exit does not prove the offer was consumed. Never
+    /// invoke an installer a second time as a verification step.
+    func remainingUpdate(_ app: ManagedApp) -> String? {
+        do {
+            switch kind {
+            case .sparkle:
+                let result = try check(app, interactiveCatalog: true)
+                if result.requiresUserAction { return result.detail }
+                if result.state == .current { return nil }
+            case .docker:
+                let output = try process.checked([executable, "desktop", "update", "--check-only"], 120)
+                guard let status = UpdateCatalog.dockerStatus(output) else {
+                    return "Couldn’t confirm whether the update finished."
+                }
+                if status == .current { return nil }
+            default: return nil
+            }
+            return "An update is still available. Check for updates again."
+        } catch {
+            return "Couldn’t confirm whether the update finished."
+        }
     }
 
     func verifyHealth() throws {

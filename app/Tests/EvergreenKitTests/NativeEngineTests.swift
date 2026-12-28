@@ -248,13 +248,25 @@ import Testing
         #expect(commands.withLock { $0.map { $0[2] } } == ["--probe"])
     }
 
-    @Test func sparkleNoUpdateStillVerifies() throws {
+    @Test(arguments: [true, false])
+    func sparkleNoUpdateStillVerifies(stillOffered: Bool) throws {
         let app = sample()
         let platform = FakePlatform([app])
-        let runner = UpdaterProcess { argv, _ in processOutput(code: argv[2] == "--probe" ? 0 : 4) }
+        let installs = OSAllocatedUnfairLock(initialState: 0)
+        let runner = UpdaterProcess { argv, _ in
+            if argv[2] == "--probe" {
+                return processOutput(code: installs.withLock { $0 == 0 } || stillOffered ? 0 : 4)
+            }
+            installs.withLock { $0 += 1 }
+            return processOutput(code: 4)
+        }
         let coordinator = try makeCoordinator(platform) { _ in UpdateBackend(kind: .sparkle, process: runner, executable: "/sparkle") }
         let result = coordinator.handle(app, apply: true)
-        #expect(result.status == .checkedAndRelaunched)
+        #expect(result.status == (stillOffered ? .deferred : .checkedAndRelaunched))
+        if stillOffered {
+            #expect(UpdateCatalog.installFailureMessage(for: result).contains("still available"))
+        }
+        #expect(installs.withLock { $0 } == 1)
         #expect(result.updateOutcome == "no_update")
         #expect(result.newPIDs == [20])
         #expect(platform.events.contains("signature"))
@@ -283,6 +295,7 @@ import Testing
         #expect(coordinator.handle(app, apply: true).status == .failed)
         #expect(platform.events.contains("signature"))
         #expect(platform.events.contains("relaunch") == valid)
+        #expect(platform.events.contains("verify") == valid)
     }
 
     @Test func originalProcessMustStillBeRunning() throws {

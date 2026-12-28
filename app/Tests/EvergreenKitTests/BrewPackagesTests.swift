@@ -81,3 +81,51 @@ struct BrewPackagesTests {
         #expect(report.results.first?.status == (installsOffer ? .updated : .failed))
     }
 }
+
+extension BrewPackagesTests {
+    @Test func scheduledToolsUpgradeOnlyStandaloneCasksOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let brew = root.appendingPathComponent("brew")
+        try Data().write(to: brew)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+        let config = root.appendingPathComponent("config.json")
+        try Data(#"{"hour":0,"minute":0,"schedule_scope":"packages","automatic_runs":true}"#.utf8).write(to: config)
+        let commands = OSAllocatedUnfairLock(initialState: [String]())
+        let runner = UpdaterProcess(searchPath: root.path) { args, _ in
+            let output: String
+            switch args {
+            case [brew.path, "--caskroom"]: output = root.appendingPathComponent("Caskroom").path
+            case [brew.path, "info", "--json=v2", "--installed"]:
+                let done = commands.withLock { $0 }
+                output = """
+                {"formulae":[],"casks":[
+                  {"token":"android-commandlinetools","installed":"\(done.contains("android-commandlinetools") ? "2" : "1")",
+                   "artifacts":[{"binary":["sdkmanager"]},{"artifact":["cmdline-tools"],"target":"/opt/homebrew/share/android-commandlinetools/cmdline-tools/latest"}]},
+                  {"token":"ngrok","installed":"\(done.contains("ngrok") ? "2" : "1")","artifacts":[{"binary":["ngrok"]},
+                   {"generate_completions_from_executable":["ngrok"]},{"postflight_steps":[{"steps":[
+                   {"type":"set_permissions","permissions":"0755","paths":[{"base":"staged_path","path":"ngrok"}]}]}]}]},
+                  {"token":"other","installed":"1","artifacts":[{"binary":["other"]},{"artifact":["Other.app"],"target":"/Applications/Other.app"}]}
+                ]}
+                """
+            case [brew.path, "outdated", "--json=v2"]:
+                output = #"{"formulae":[],"casks":[{"name":"android-commandlinetools","current_version":"2"},{"name":"ngrok","current_version":"2"},{"name":"other","current_version":"2"}]}"#
+            default:
+                #expect(Array(args.dropLast()) == ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1",
+                                                    brew.path, "upgrade", "--cask", "--no-quit"])
+                commands.withLock { $0.append(args.last ?? "") }
+                output = ""
+            }
+            return ProcessOutput(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+        }
+        let engine = NativeEngine(configURL: config, stateDirectory: root, process: runner)
+        let first = try await engine.execute(.run, apply: true, due: true)
+        let report = try JSONDecoder().decode(RunReport.self, from: first.data)
+        #expect(report.count(.updated) == 2)
+        #expect(report.count(.unsupported) == 1)
+        #expect(RunOutcome(report: report, exitCode: first.exitCode).scheduledReviewCount == 0)
+        _ = try await engine.execute(.run, apply: true, due: true)
+        #expect(commands.withLock { $0 } == ["android-commandlinetools", "ngrok"])
+    }
+}

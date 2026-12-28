@@ -178,10 +178,11 @@ struct UpdateCoordinator {
             }
             if try platform.current(app).isEmpty { try platform.relaunch(app) }
             let (metadata, pids) = try platform.verify(app, since: started, target: check.target)
+            recoveryNeeded = false
             result.after = metadata.version
             result.afterBuild = metadata.build
             result.newPIDs = pids
-            result.verification = "Fresh primary PID and launch time, verified executable path, and installed bundle version (not in-memory version introspection)"
+            result.verification = "Verified a fresh primary process after launch, its executable path and the installed bundle version."
             try backend.verifyHealth()
 
             let changed = (metadata.version, metadata.build, metadata.fingerprint)
@@ -189,6 +190,9 @@ struct UpdateCoordinator {
             if check.state == .unknown {
                 result.status = .restartOnlyUnverified
                 result.detail = "Staged updates may have applied; latest-version availability is unknown"
+            } else if check.state == .available, let remaining = backend.remainingUpdate(app) {
+                result.status = .deferred
+                result.detail = "App relaunched. " + remaining
             } else if result.updateOutcome == "no_update" {
                 result.status = .checkedAndRelaunched
                 result.detail += "; app relaunched and verified, no upgrade claimed"
@@ -223,8 +227,14 @@ struct UpdateCoordinator {
             do {
                 if try platform.current(app).isEmpty {
                     if installStarted, let signer { try platform.checkSignature(app, expectedTeam: signer) }
+                    let recoveryStart = Date()
                     try platform.relaunch(app)
-                    result.detail += "; reopen requested after incomplete update"
+                    let (metadata, pids) = try platform.verify(app, since: recoveryStart, target: "")
+                    result.newPIDs = pids
+                    result.after = metadata.version
+                    result.afterBuild = metadata.build
+                    result.verification = "Verified a fresh process after recovery."
+                    result.detail += "; app reopened after incomplete update"
                 }
             } catch {
                 result.detail += "; reopen failed: \(error.localizedDescription)"

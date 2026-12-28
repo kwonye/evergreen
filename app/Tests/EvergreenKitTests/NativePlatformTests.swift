@@ -94,7 +94,7 @@ import Testing
             return processOutput(code: args.contains("--interactive") ? 0 : 3)
         }
         var backend = UpdateBackend(kind: .sparkle, process: runner, executable: "/sparkle")
-        #expect(throws: EngineFailure.self) { try backend.apply(app) }
+        #expect(throws: UpdateRequiresApp.self) { try backend.apply(app) }
         backend.interactiveInstallation = true
         #expect(try backend.apply(app)?.outcome == "completed")
         #expect(commands.withLock { $0.map { $0.contains("--interactive") } } == [false, true])

@@ -18,7 +18,12 @@ final class ScheduledRunsModel {
             if let oldValue, oldValue.scheduledAt != missed?.scheduledAt { ScheduleNotifications.clear(oldValue) }
         }
     }
-    var error: String?
+    private(set) var reviewCount = 0
+    private var scheduleError: String?
+    var error: String? {
+        if let scheduleError { return scheduleError }
+        return reviewCount > 0 ? "Some scheduled updates need attention. See History for details." : nil
+    }
 
     init(app: AppModel) { self.app = app }
 
@@ -26,7 +31,8 @@ final class ScheduledRunsModel {
         guard app.isEngineReady, let client = app.client else { return }
         if !app.config.settings.automaticRuns {
             waitingForNetwork = false
-            error = nil
+            scheduleError = nil
+            reviewCount = 0
             missed = nil
             queuedRun = nil
             return
@@ -39,7 +45,9 @@ final class ScheduledRunsModel {
         app.backgroundUpdates.refresh()
         // The idle check is cheap. Only occupy the UI while a run or reminder check is due.
         do {
-            guard try await client.scheduleNeedsService(), !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling,
+            let needsService = try await client.scheduleNeedsService()
+            scheduleError = nil
+            guard needsService, !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling,
                   app.client === client else {
                 waitingForNetwork = false
                 missed = try? await client.pendingSchedule()
@@ -58,7 +66,8 @@ final class ScheduledRunsModel {
             }
             guard !isBusy, !app.updates.isBusy, !app.selfUpdate.isInstalling, app.client === client else { return }
         } catch {
-            self.error = error.localizedDescription
+            reviewCount = 0
+            scheduleError = error.localizedDescription
             return
         }
         isBusy = true
@@ -70,7 +79,8 @@ final class ScheduledRunsModel {
             if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
             ran = await record(result.outcome)
         } catch {
-            self.error = error.localizedDescription
+            reviewCount = 0
+            scheduleError = error.localizedDescription
             app.telemetry.capture(.scheduleFinished, ["outcome": "failed"])
         }
         isBusy = false
@@ -102,7 +112,8 @@ final class ScheduledRunsModel {
             ran = await record(try await client.runMissedSchedule(expectedAt: expectedAt))
             missed = try await client.pendingSchedule()
         } catch {
-            self.error = error.localizedDescription
+            reviewCount = 0
+            scheduleError = error.localizedDescription
             if !ran { app.telemetry.capture(.scheduleFinished, ["outcome": "failed"]) }
         }
         isBusy = false
@@ -112,8 +123,9 @@ final class ScheduledRunsModel {
 
     private func record(_ outcome: RunOutcome?) async -> Bool {
         guard let outcome else { return false }
-        app.telemetry.capture(.scheduleFinished, ["outcome": outcome.needsAttention ? "needs_attention" : "completed"])
-        error = outcome.needsAttention ? "Some scheduled updates need attention. See History for details." : nil
+        app.telemetry.capture(.scheduleFinished, ["outcome": outcome.scheduledReviewCount > 0 ? "needs_attention" : "completed"])
+        scheduleError = nil
+        reviewCount = outcome.scheduledReviewCount
         await app.history.refresh()
         await app.inventory.refresh()
         return true

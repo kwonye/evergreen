@@ -207,7 +207,7 @@ struct UpdateCatalogTests {
         }
     }
 
-    @Test(arguments: [Int32(0), 2, 4])
+    @Test(arguments: [Int32(0), 2, 3, 4])
     func scheduledClosedSparkleAppInstallsOnlyUnattendedUpdates(probe: Int32) async throws {
         let folder = temporaryURL()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -231,8 +231,10 @@ struct UpdateCatalogTests {
             guard arguments.first == "/usr/bin/true" else { return processOutput(code: 1) }
             if arguments.contains("--probe") {
                 #expect(arguments == ["/usr/bin/true", bundle.path, "--probe", "--user-agent-name", "Evergreen"])
-                return processOutput(code: probe)
+                let installed = try BundleMetadata.read(bundle.path, observed: []).version
+                return processOutput(code: installed == "2.0" ? 4 : (probe == 3 ? 0 : probe))
             }
+            if probe == 3 { return processOutput(code: 3) }
             #expect(probe == 0)
             #expect(arguments == ["/usr/bin/true", bundle.path, "--check-immediately", "--user-agent-name", "Evergreen"])
             var updated = info
@@ -249,6 +251,9 @@ struct UpdateCatalogTests {
         if probe == 0 {
             #expect(result.map(\.status) == [.updated])
             #expect(result.first?.after == "2.0")
+        } else if probe == 3 {
+            #expect(result.map(\.status) == [.deferred])
+            #expect(result.first?.needsApp == true)
         } else if probe == 2 {
             #expect(result.map(\.status) == [.unsupported])
         } else {

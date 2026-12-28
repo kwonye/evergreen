@@ -20,16 +20,14 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(Tab.general)
             BehaviorSettingsView(model: model, schedule: false)
-                .frame(height: 540)
                 .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
                 .tag(Tab.behavior)
             BehaviorSettingsView(model: model, schedule: true)
-                .frame(height: 540)
                 .tabItem { Label("Schedule", systemImage: "calendar.badge.clock") }
                 .tag(Tab.schedule)
         }
         .frame(width: 580)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 320, idealHeight: 540, maxHeight: 540)
         .onAppear(perform: applyRequestedTab)
         .onChange(of: model.settingsRequest) { applyRequestedTab() }
     }

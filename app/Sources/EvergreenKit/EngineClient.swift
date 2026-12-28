@@ -17,6 +17,11 @@ public struct RunOutcome: Sendable {
     public let report: RunReport
     public let exitCode: Int32
     public var needsAttention: Bool { exitCode == 2 }
+
+    /// Unsupported apps remain in History, but do not indicate a broken schedule.
+    public var scheduledReviewCount: Int {
+        report.results.filter { $0.status.needsAttention && $0.status != .unsupported }.count
+    }
 }
 
 /// Keeps blocking platform and updater work off the UI's main actor.

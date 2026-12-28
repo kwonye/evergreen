@@ -288,16 +288,36 @@ struct MacApplications: ApplicationPlatform, Sendable {
         let original = Set(app.pids)
         repeat {
             let rows = try current(app)
-            if !rows.isEmpty && !rows.contains(where: { original.contains($0.pid) }) {
-                let metadata = try BundleMetadata.read(app.path, observed: [app.metadata.executable])
-                guard !metadata.executable.isEmpty, !metadata.fingerprint.isEmpty else {
-                    throw EngineFailure("Cannot resolve a unique executable within the app bundle")
-                }
-                if let pids = Self.verifiedPIDs(rows, metadata: metadata, original: original, since: since, target: target) {
-                    return (metadata, pids)
+            guard !rows.isEmpty, original.isDisjoint(with: rows.map(\.pid)) else {
+                Thread.sleep(forTimeInterval: 0.5)
+                continue
+            }
+            // A bootstrap process can exit or hand off before launch completes.
+            // Wait for the same primary instance to settle before hashing the binary.
+            let initial = try BundleMetadata.read(app.path, observed: [app.metadata.executable], fingerprintExecutable: false)
+            guard let pids = Self.verifiedPIDs(rows, metadata: initial, original: original, since: since, target: target),
+                  pids.allSatisfy({ NSRunningApplication(processIdentifier: pid_t($0))?.isFinishedLaunching == true }) else {
+                Thread.sleep(forTimeInterval: 0.5)
+                continue
+            }
+            Thread.sleep(forTimeInterval: 1)
+            let metadata = try BundleMetadata.read(app.path, observed: [app.metadata.executable])
+            guard !metadata.fingerprint.isEmpty else {
+                throw EngineFailure("Cannot resolve a unique executable within the app bundle")
+            }
+            for pid in pids {
+                let output = try process.run(["/usr/sbin/lsof", "-a", "-p", String(pid), "-d", "txt", "-Ffni"], 15)
+                if Self.isStale(String(decoding: output.stdout, as: UTF8.self), executable: metadata.executable) {
+                    throw EngineFailure("The app reopened using an older executable. Restart it to finish updating.")
                 }
             }
-            Thread.sleep(forTimeInterval: 0.5)
+            let live = try current(app)
+            guard let verified = Self.verifiedPIDs(live, metadata: metadata, original: original, since: since, target: target),
+                  Set(verified) == Set(pids),
+                  live.filter({ pids.contains($0.pid) }).allSatisfy({ row in
+                      rows.contains { $0.pid == row.pid && $0.launched == row.launched }
+                  }) else { continue }
+            return (metadata, verified)
         } while DispatchTime.now() < until
         throw EngineFailure("Fresh primary process/path/version verification timed out")
     }

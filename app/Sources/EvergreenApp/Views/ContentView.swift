@@ -238,11 +238,17 @@ private struct SidebarSchedulePill: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(settings.automaticRuns ? EvergreenTheme.accent : .secondary)
                     .accessibilityHidden(true)
-                Text(scheduleText)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(settings.automaticRuns ? .primary : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(scheduleText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(settings.automaticRuns ? .primary : .secondary)
+                    if settings.automaticRuns {
+                        Text(settings.scheduleScope.title)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
@@ -271,7 +277,18 @@ private struct EngineStatusFooter: View {
                 .fill(color)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
-            Text(text)
+            Group {
+                if model.activity == .idle, model.scheduler.error != nil, !model.scheduler.waitingForNetwork {
+                    Button(text) {
+                        if model.scheduler.reviewCount > 0 { model.selection = .history }
+                        else { model.openSettings(tab: "schedule") }
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.scheduler.error ?? text)
+                } else {
+                    Text(text)
+                }
+            }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -319,7 +336,8 @@ private struct EngineStatusFooter: View {
     private var text: String {
         if model.activity == .idle {
             if model.scheduler.waitingForNetwork { return "Waiting for network" }
-            return model.scheduler.error != nil ? "Schedule needs attention" : "Ready"
+            if model.scheduler.reviewCount > 0 { return "Review (\(model.scheduler.reviewCount))" }
+            return model.scheduler.error != nil ? "Schedule error" : "Ready"
         }
         return model.busyReason ?? "Ready"
     }

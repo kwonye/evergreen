@@ -747,6 +747,7 @@ struct UpdateCatalog: Sendable {
     }
 
     static func installFailureMessage(for outcome: AppOutcome) -> String {
+        if outcome.status == .deferred, !outcome.verification.isEmpty { return outcome.detail }
         if outcome.status == .deferred { return "The app couldn’t close. Save your work and try again." }
         if outcome.status == .uncertain { return "The update took too long. Check the app before trying again." }
         switch outcome.phase {
@@ -850,7 +851,10 @@ struct UpdateCatalog: Sendable {
             outcome.updateOutcome = result?.outcome ?? ""
             let appIsClosed = try platform.current(app).isEmpty
             outcome.verification = "Installed bundle identity and signing team verified."
-            if let result, result.outcome == "no_update" {
+            if let remaining = backend.remainingUpdate(app) {
+                outcome.status = .deferred
+                outcome.detail = remaining
+            } else if let result, result.outcome == "no_update" {
                 outcome.status = .current
                 outcome.detail = "No update was offered."
             } else {
