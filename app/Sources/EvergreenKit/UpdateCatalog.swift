@@ -1030,13 +1030,16 @@ struct UpdateCatalog: Sendable {
                 case .homebrew:
                     return packageResult(item, offers: await brewOffers?.value, canUpgrade: true)
                 case .google:
-                    _ = try backend.check(app) // Exact registration is required by the engine.
+                    if try backend.check(app).state == .current {
+                        item.status = .current
+                        item.action = nil
+                        break
+                    }
                     item.status = .openUpdater
                     item.action = .install
                     item.detail = "Evergreen can ask this app’s updater to check and install."
                 case .docker:
-                    let output = try process.checked([backend.executable, "desktop", "update", "--check-only"], 120)
-                    if let result = Self.dockerStatus(output) {
+                    if let result = try backend.dockerStatus() {
                         item.status = result
                         item.action = result == .available ? .install : nil
                     } else {
@@ -1131,8 +1134,12 @@ struct UpdateCatalog: Sendable {
 
     static func dockerStatus(_ output: String) -> UpdateItem.Status? {
         let output = output.lowercased()
-        if output.contains("up to date") || output.contains("no update available") { return .current }
-        if output.contains("update available") || output.contains("update is available") { return .available }
+        if output.contains("not up to date") { return nil }
+        let noOffer = output.contains("no update available")
+        let hasOffer = output.replacingOccurrences(of: "no update available", with: "").contains("update available")
+            || output.contains("update is available")
+        if noOffer || output.contains("up to date") { return hasOffer ? nil : .current }
+        if hasOffer { return .available }
         return nil
     }
 

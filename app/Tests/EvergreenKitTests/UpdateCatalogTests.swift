@@ -54,6 +54,9 @@ struct UpdateCatalogTests {
         #expect(UpdateCatalog.microsoftVersions("No updates available") == [:])
         #expect(UpdateCatalog.dockerStatus("Docker Desktop is not running") == nil)
         #expect(UpdateCatalog.dockerStatus("An update is available") == .available)
+        #expect(UpdateCatalog.dockerStatus("No update available") == .current)
+        #expect(UpdateCatalog.dockerStatus("Docker Desktop is not up to date") == nil)
+        #expect(UpdateCatalog.dockerStatus("Up to date\nAn update is available") == nil)
     }
 
     @Test func runtimeSparkleFeedsOnlyUseSupportedStableChannels() {

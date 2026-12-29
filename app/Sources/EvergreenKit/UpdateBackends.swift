@@ -77,22 +77,18 @@ struct UpdateBackend: Sendable {
             return UpdateCheck(state: listed ? .available : .current,
                                detail: listed ? "mas reports an update" : "mas did not list this app as outdated")
         case .docker:
+            if try dockerStatus() == .current {
+                return UpdateCheck(state: .current, detail: "No update was offered.")
+            }
             return UpdateCheck(state: .available, detail: "Request native check/apply; availability unknown until finished")
         case .microsoft:
             return UpdateCheck(state: .unknown)
         case .google:
-            let productID = identifier.isEmpty ? app.bundleID : identifier
-            var contents = URL(fileURLWithPath: executable)
-            for _ in 0..<5 { contents.deleteLastPathComponent() }
-            guard isFile(executable), isFile(contents.appendingPathComponent("MacOS/GoogleUpdater").path) else {
-                throw EngineFailure("Existing user-scope Google updater/helper missing")
-            }
-            let output = try process.checked([executable, "--print-tickets", "--productid", productID, "--user-store"], 60)
-            guard let product = Self.field(#"(?m)^\s*productID=(.+)$"#, in: output),
-                  product.trimmingCharacters(in: .whitespaces).lowercased() == productID.lowercased(),
-                  Self.field(#"(?m)^\s*xc=<[^\n]* path=(.*)>$"#, in: output) == app.path,
-                  Self.field(#"(?m)^\s*version=(.+)$"#, in: output) != nil else {
-                throw EngineFailure("Google registration does not match this app path")
+            let productID = try registeredGoogleProduct(for: app)
+            let output = try process.checked([executable, "--list", "--productid", productID, "--user-store"], 120)
+            // Only a successful, explicitly empty Keystone list rules out an offer.
+            if output.wholeMatch(of: /\s*Available updates: \(\s*\)\s*/) != nil {
+                return UpdateCheck(state: .current, detail: "No update was offered.")
             }
             return UpdateCheck(state: .available, detail: "Scoped native check/apply; availability unknown until finished")
         case .command:
@@ -106,6 +102,28 @@ struct UpdateBackend: Sendable {
             }
             return UpdateCheck(state: state, target: target)
         }
+    }
+
+    func dockerStatus() throws -> UpdateItem.Status? {
+        let output = try process.checked([executable, "desktop", "update", "--check-only"], 120)
+        return UpdateCatalog.dockerStatus(output)
+    }
+
+    private func registeredGoogleProduct(for app: ManagedApp) throws -> String {
+        let productID = identifier.isEmpty ? app.bundleID : identifier
+        var contents = URL(fileURLWithPath: executable)
+        for _ in 0..<5 { contents.deleteLastPathComponent() }
+        guard isFile(executable), isFile(contents.appendingPathComponent("MacOS/GoogleUpdater").path) else {
+            throw EngineFailure("Existing user-scope Google updater/helper missing")
+        }
+        let output = try process.checked([executable, "--print-tickets", "--productid", productID, "--user-store"], 60)
+        guard let product = Self.field(#"(?m)^\s*productID=(.+)$"#, in: output),
+              product.trimmingCharacters(in: .whitespaces).lowercased() == productID.lowercased(),
+              Self.field(#"(?m)^\s*xc=<[^\n]* path=(.*)>$"#, in: output) == app.path,
+              Self.field(#"(?m)^\s*version=(.+)$"#, in: output) != nil else {
+            throw EngineFailure("Google registration does not match this app path")
+        }
+        return productID
     }
 
     /// Returns Sparkle's explicit outcome when available. Other commands expose only exit status.
@@ -140,8 +158,7 @@ struct UpdateBackend: Sendable {
         case .docker:
             _ = try process.checked([executable, "desktop", "update", "--quiet"], 1200)
         case .google:
-            let productID = identifier.isEmpty ? app.bundleID : identifier
-            _ = try check(app)
+            let productID = try registeredGoogleProduct(for: app)
             _ = try process.checked([executable, "--install", "--productid", productID, "--user-store"], 900)
         case .microsoft:
             _ = try process.checked([executable, "--install", "--apps", identifier, "--wait", "840"], 900)
@@ -161,8 +178,7 @@ struct UpdateBackend: Sendable {
                 if result.requiresUserAction { return result.detail }
                 if result.state == .current { return nil }
             case .docker:
-                let output = try process.checked([executable, "desktop", "update", "--check-only"], 120)
-                guard let status = UpdateCatalog.dockerStatus(output) else {
+                guard let status = try dockerStatus() else {
                     return "Couldn’t confirm whether the update finished."
                 }
                 if status == .current { return nil }
