@@ -24,7 +24,7 @@ enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .all: "All Updates"
-        case .updates: "Apps"
+        case .updates: "Apps & macOS"
         case .packages: "Packages"
         case .whitelist: "Whitelist"
         case .history: "History"

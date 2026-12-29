@@ -3,6 +3,69 @@ import Testing
 @testable import EvergreenKit
 
 struct UpdateResultsPresentationTests {
+    @Test func separatesInstalledItemsFromUpdatesByType() throws {
+        let update = app("Sketchpad", status: .available, action: .install)
+        let current = app("Archive", status: .current)
+        let check = app("Browser", status: .openUpdater, action: .install)
+        let store = UpdateItem(name: "Store", bundleID: "example.store", path: "/Fixtures/Store.app",
+                               installedVersion: "1", isRunning: false, isMacAppStoreApp: true,
+                               status: .available, action: .enableStoreUpdates)
+        let system = UpdateItem(name: "macOS", bundleID: nil, path: nil, installedVersion: "14",
+                                isRunning: true, isMacAppStoreApp: false, status: .available, action: .openSystemSettings)
+        var cask = app("Draft", status: .newerRelease, action: .install)
+        let draft = try #require(ManagedPackage(name: "draft", kind: .cask))
+        cask.package = draft
+        let pencil = try #require(ManagedPackage(name: "pencil", kind: .formula))
+        let formula = UpdateItem(name: "pencil", bundleID: nil, path: nil, package: pencil,
+                                 installedVersion: "1", isRunning: false, isMacAppStoreApp: false, status: .current)
+        let items = [update, current, check, store, system, cask, formula]
+        func rows(_ group: UpdateResultsFilter.Group, _ category: UpdateResultsFilter.Category) -> [UpdateItem] {
+            items.filter(UpdateResultsFilter(group: group, category: category).includes)
+        }
+
+        #expect(rows(.updates, .all) == [update, store, system, cask])
+        #expect(rows(.installed, .all) == items)
+        #expect(rows(.updates, .apps) == [update, store])
+        #expect(rows(.installed, .apps) == [update, current, check, store])
+        #expect(rows(.updates, .packages) == [cask])
+        #expect(rows(.installed, .packages) == [cask, formula])
+        #expect(rows(.updates, .system) == [system])
+        #expect(rows(.updates, .appStore) == [store])
+        #expect(rows(.installed, .current) == [current, formula])
+        #expect(rows(.installed, .manual) == [check])
+        #expect(UpdateResultsFilter.initial(for: items, searching: false) == .updates)
+        #expect(UpdateResultsFilter.initial(for: items, searching: true) == .installed)
+    }
+
+    @Test func unconfirmedChecksDoNotCountAsUpdatesOrCurrent() {
+        let items = [app("Pending", status: .readyToCheck), app("Failed", status: .failed),
+                     app("Unknown", status: .inconclusive), app("Manual", status: .checkInApp)]
+        #expect(UpdateResultsFilter.initial(for: items, searching: false) == .installed)
+        #expect(items.filter(UpdateResultsFilter.updates.includes).isEmpty)
+        #expect(items.filter(UpdateResultsFilter(group: .installed, category: .current).includes).isEmpty)
+        #expect(items.filter(UpdateResultsFilter(group: .installed, category: .manual).includes) == Array(items.dropFirst()))
+    }
+
+    @Test func manualFallbackKeepsTheConfirmedReleaseAndRecoveryActionVisible() {
+        var release = app("Sketchpad", status: .newerRelease, action: .install)
+        let updates = UpdateResultsFilter(group: .updates, category: .apps)
+        #expect(updates.includes(release))
+        release.action = .openApp
+        release.detail = "Evergreen couldn’t verify this update. Open the app to update."
+        #expect(updates.includes(release))
+        #expect(release.needsManualAttention)
+        #expect(UpdateResultsFilter(group: .installed, category: .manual).includes(release))
+    }
+
+    @Test func emptyUpdateFilterReflectsOnlyIncompleteChecksInItsOwnCategory() {
+        let system = UpdateItem(name: "macOS", bundleID: nil, path: nil, installedVersion: "14",
+                                isRunning: true, isMacAppStoreApp: false, status: .failed, action: .openSystemSettings)
+        let items = [system, app("Archive", status: .current)]
+        #expect(UpdateResultsFilter(group: .updates, category: .system).hasIncompleteChecks(in: items))
+        #expect(!UpdateResultsFilter(group: .updates, category: .apps).hasIncompleteChecks(in: items))
+        #expect(UpdateResultsFilter.updates.hasIncompleteChecks(in: items))
+    }
+
     @Test func searchesVisibleStatusAndActionAlongsideAppIdentity() {
         let available = app("Sketchpad", status: .available, action: .install)
         let excluded = app("Archive", status: .excluded)
@@ -84,30 +147,20 @@ struct UpdateResultsPresentationTests {
         #expect(row.actionTitle == "Update…")
     }
 
-    @Test func newSearchReopensCollapsedSectionAndCanBeCollapsedAgain() {
-        let item = app("Sketchpad", status: .available, action: .install)
-        let row = UpdateRowPresentation(item: item, hasHeaderAction: false, isInstalling: false)
-        func defaults(_ query: String) -> UpdateSectionExpansion.Defaults {
-            .init(search: query, hasUpdates: row.matches(query) && item.status == .available)
-        }
-
+    @Test func changingSearchOrInventoryFilterReopensCollapsedSections() {
         var expansion = UpdateSectionExpansion()
-        let initial = defaults("")
-        let searching = defaults("Update available")
-        #expect(expansion.isExpanded(initial))
-        expansion.override = false
-        #expect(!expansion.isExpanded(initial))
-
-        expansion.defaultsChanged(from: initial, to: searching)
-        #expect(expansion.isExpanded(searching))
-        expansion.override = false
-        #expect(!expansion.isExpanded(searching))
-        expansion.defaultsChanged(from: searching, to: searching)
-        #expect(!expansion.isExpanded(searching))
-
-        let next = defaults("sketchpad")
-        expansion.defaultsChanged(from: searching, to: next)
-        #expect(expansion.isExpanded(next))
+        let all = UpdateSectionExpansion.Context(filter: .installed, search: "")
+        let search = UpdateSectionExpansion.Context(filter: .installed, search: "Sketch")
+        let apps = UpdateSectionExpansion.Context(filter: .init(group: .installed, category: .apps), search: "Sketch")
+        #expect(expansion.isExpanded)
+        expansion.isExpanded = false
+        expansion.contextChanged(from: all, to: search)
+        #expect(expansion.isExpanded)
+        expansion.isExpanded = false
+        expansion.contextChanged(from: search, to: search)
+        #expect(!expansion.isExpanded)
+        expansion.contextChanged(from: search, to: apps)
+        #expect(expansion.isExpanded)
     }
 
     private func app(_ name: String, status: UpdateItem.Status, action: UpdateItem.Action? = nil) -> UpdateItem {

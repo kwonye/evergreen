@@ -144,11 +144,11 @@ final class UpdatesModel {
     }
     func updateCount(in scope: Scope) -> Int {
         items.count {
-            scope.includes($0) && ($0.status == .available || ($0.status == .newerRelease && $0.action == .install))
+            scope.includes($0) && $0.hasAvailableUpdate
         }
     }
     func batchCandidates(in scope: Scope) -> [UpdateItem] {
-        items.filter { scope.includes($0) && ($0.status == .available || $0.status == .newerRelease) && $0.action == .install }
+        items.filter { scope.includes($0) && $0.hasAvailableUpdate && $0.action == .install }
     }
     var allBatchCandidates: [UpdateItem] {
         batchCandidates(in: .software) + (app.hasPackageManagers ? batchCandidates(in: .packages) : [])

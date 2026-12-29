@@ -39,7 +39,7 @@ struct MenuBarPanel: View {
                         .font(.system(.headline, design: .serif))
                     Spacer()
                     if totalPending > 0 {
-                        Text("\(totalPending) ready")
+                        Text("\(totalPending) available")
                             .font(.caption2.weight(.semibold))
                             .monospacedDigit()
                             .padding(.horizontal, 7)

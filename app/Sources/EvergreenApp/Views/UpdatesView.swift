@@ -14,23 +14,14 @@ struct UpdatesView: View {
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
-    @State private var filter: UpdatesFilter = .all
+    @State private var selection: UpdateResultsFilter?
     @State private var expandedIDs: Set<String> = []
     @State private var storeConfirmation: UpdateItem?
     @State private var batchConfirmation: BatchReviewContext?
     @State private var awaitingBatchReview = false
 
-    private enum UpdatesFilter: Hashable {
-        case all, updates, apps, packages, appStore, current, manual
-        case manager(PackageManagerID)
-
-        /// Keys a section's expansion so changing the filter resets it.
-        var key: String {
-            switch self {
-            case .manager(let id): "manager-\(id.rawValue)"
-            default: String(describing: self)
-            }
-        }
+    private var filter: UpdateResultsFilter {
+        selection ?? .initial(for: scopedItems, searching: !search.isEmpty)
     }
 
     private struct BatchReviewContext: Identifiable {
@@ -53,9 +44,9 @@ struct UpdatesView: View {
     }
     private var title: String {
         switch scope {
-        case .all: "All Updates"
-        case .software: "Apps"
-        case .packages: "Packages"
+        case .all: SidebarSection.all.title
+        case .software: SidebarSection.updates.title
+        case .packages: SidebarSection.packages.title
         }
     }
     private var accessibilityPrefix: String {
@@ -75,21 +66,16 @@ struct UpdatesView: View {
     }
 
     private struct ResultSection: Identifiable {
-        let id: String
+        var id: String { title }
         let title: String
-        let subtitle: String?
         let rows: [UpdateRowPresentation]
-        let defaultExpanded: Bool
         let showSourceBadges: Bool
         let headerAction: (title: String, run: () -> Void)?
     }
 
     private func makeSection(
-        id: String? = nil,
         _ title: String,
-        subtitle: String? = nil,
         items: [UpdateItem],
-        defaultExpanded: Bool,
         showSourceBadges: Bool = false,
         headerAction: (title: String, run: () -> Void)? = nil
     ) -> ResultSection {
@@ -98,20 +84,15 @@ struct UpdatesView: View {
                                   isInstalling: model.installingID == $0.id)
         }.filter { $0.matches(search) }
         return ResultSection(
-            id: id ?? title,
             title: title,
-            subtitle: subtitle,
             rows: rows,
-            defaultExpanded: defaultExpanded,
             showSourceBadges: showSourceBadges,
             headerAction: headerAction
         )
     }
 
     var body: some View {
-        let sections = resultSections
-        let visibleSections = sections.filter { !$0.rows.isEmpty || ($0.headerAction != nil && search.isEmpty && filter == .all) }
-        let hasRows = sections.contains { !$0.rows.isEmpty }
+        let visibleSections = resultSections.filter { !$0.rows.isEmpty }
         let recent = model.recentUpdates(in: scope)
 
         Group {
@@ -136,7 +117,7 @@ struct UpdatesView: View {
                                 }
                             }
                         }
-                        if !hasRows && !search.isEmpty {
+                        if visibleSections.isEmpty && !search.isEmpty {
                             EvergreenCard {
                                 ContentUnavailableView.search(text: search)
                                     .padding(.vertical, 40)
@@ -148,6 +129,23 @@ struct UpdatesView: View {
                                                        description: Text("Packages installed globally with Homebrew, npm, pnpm, Yarn, Bun, uv, pipx, Cargo, Go, or Composer appear here."))
                                     .padding(.vertical, 44)
                                     .frame(maxWidth: .infinity)
+                            }
+                        } else if visibleSections.isEmpty && filter.group == .updates {
+                            EvergreenCard {
+                                if model.isChecking || model.state.isLoading {
+                                    LoadingView(message: "Checking for updates…")
+                                        .padding(.vertical, 40)
+                                } else if model.checkedAt == nil || filter.hasIncompleteChecks(in: scopedItems) {
+                                    ContentUnavailableView("Check Incomplete", systemImage: "arrow.clockwise",
+                                                           description: Text("Choose Installed to see check status, or check for updates again."))
+                                        .padding(.vertical, 40)
+                                        .frame(maxWidth: .infinity)
+                                } else {
+                                    ContentUnavailableView("No Updates Found", systemImage: "arrow.down.circle",
+                                                           description: Text("Choose Installed to see all items and their check status."))
+                                        .padding(.vertical, 40)
+                                        .frame(maxWidth: .infinity)
+                                }
                             }
                         } else if visibleSections.isEmpty {
                             EvergreenCard {
@@ -177,8 +175,13 @@ struct UpdatesView: View {
         .onDisappear { awaitingBatchReview = false }
         .onChange(of: scope) {
             awaitingBatchReview = false
-            filter = .all
+            selection = nil
             expandedIDs.removeAll()
+        }
+        .onChange(of: extraCategories) { old, new in
+            if let selection, old.contains(selection.category), !new.contains(selection.category) {
+                self.selection = .init(group: selection.group, category: .all)
+            }
         }
         .onChange(of: pendingCombinedBatch.wrappedValue) { _, requested in
             if requested { consumeCombinedBatchRequest() }
@@ -233,10 +236,6 @@ struct UpdatesView: View {
         requestBatchReview(combined: true)
     }
 
-    private var resultSections: [ResultSection] {
-        isAll ? allSections : (isPackages ? packageSections : softwareSections)
-    }
-
     private func requestBatchReview(combined: Bool) {
         guard model.canCheck else { return }
         awaitingBatchReview = true
@@ -280,7 +279,7 @@ struct UpdatesView: View {
             busyAccessibilityLabel: busyReason ?? "Working"
         ) {
             if model.installingID != nil {
-                HStack(spacing: 10) {
+                heroActions {
                     if model.canStopAfterCurrent {
                         Button {
                             model.stopAfterCurrent()
@@ -302,7 +301,7 @@ struct UpdatesView: View {
                     .accessibilityIdentifier("\(accessibilityPrefix).cancelInstall")
                 }
             } else if model.isEnablingStoreUpdates {
-                HStack(spacing: 10) {
+                heroActions {
                     Button {} label: {
                         Label("Enabling…", systemImage: "hourglass")
                     }
@@ -320,7 +319,7 @@ struct UpdatesView: View {
                     .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
                 }
             } else if model.isChecking {
-                HStack(spacing: 10) {
+                heroActions {
                     Button {
                         model.cancelCheck()
                     } label: {
@@ -341,7 +340,7 @@ struct UpdatesView: View {
                     .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
                 }
             } else {
-                HStack(spacing: 10) {
+                heroActions {
                     Button {
                         Task { await model.check() }
                     } label: {
@@ -371,80 +370,95 @@ struct UpdatesView: View {
         }
     }
 
-    @ViewBuilder
+    private func heroActions(@ViewBuilder buttons: () -> some View) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10, content: buttons).fixedSize()
+            VStack(alignment: .trailing, spacing: 8, content: buttons).fixedSize()
+        }
+    }
+
+    private var extraCategories: [UpdateResultsFilter.Category] {
+        if isPackages {
+            let managers = Set(scopedItems.compactMap(\.package?.manager))
+            guard managers.count > 1 else { return [] }
+            return PackageManagerID.allCases.filter(managers.contains).map { .manager($0) }
+        }
+        return scopedItems.contains(where: \.isMacAppStoreApp) ? [.appStore] : []
+    }
+
     private var filterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            EvergreenGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    if isAll {
-                        let items = scopedItems
-                        let updates = model.updateCount(in: .all)
-                        let appCount = items.count { $0.package == nil }
-                        let packageCount = items.count { $0.package != nil }
-                        let store = items.count(where: \.isMacAppStoreApp)
-                        let current = items.count { $0.status == .current && ($0.path != nil || $0.package != nil) }
-                        let manual = items.count { isManualRelease($0) || isManualOrOther($0) || ($0.package != nil && $0.status == .excluded) }
+        let items = scopedItems
+        let active = filter
+        let extra = extraCategories
+        var primary: [UpdateResultsFilter.Category] = [.all]
+        if !isPackages { primary.append(.apps) }
+        if isAll { primary.append(.packages) }
+        if items.contains(where: \.isSystem) { primary.append(.system) }
 
-                        HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
-                        if updates > 0 {
-                            HeroFilterChip(title: "Updates", count: updates, isSelected: filter == .updates) { filter = .updates }
+        return EvergreenGlassGroup(spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 9) {
+                ForEach(UpdateResultsFilter.Group.allCases, id: \.self) { group in
+                    GridRow {
+                        Text(group.rawValue)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.trailing, 6)
+                        ForEach(primary, id: \.self) { category in
+                            filterChip(.init(group: group, category: category), in: items, active: active)
                         }
-                        HeroFilterChip(title: "Apps", count: appCount, isSelected: filter == .apps) { filter = .apps }
-                        if packageCount > 0 {
-                            HeroFilterChip(title: "Packages", count: packageCount, isSelected: filter == .packages) { filter = .packages }
-                        }
-                        if store > 0 {
-                            HeroFilterChip(title: "App Store", count: store, isSelected: filter == .appStore) { filter = .appStore }
-                        }
-                        if current > 0 {
-                            HeroFilterChip(title: "Up to date", count: current, isSelected: filter == .current) { filter = .current }
-                        }
-                        if manual > 0 {
-                            HeroFilterChip(title: "Manual", count: manual, isSelected: filter == .manual) { filter = .manual }
-                        }
-                    } else if isPackages {
-                        let items = scopedItems
-                        let updates = items.count { $0.status == .available || $0.status == .newerRelease }
-                        let managers = Dictionary(grouping: items.compactMap(\.package?.manager), by: { $0 })
-                        let current = items.count { $0.status == .current }
-
-                        HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
-                        if updates > 0 {
-                            HeroFilterChip(title: "Updates", count: updates, isSelected: filter == .updates) { filter = .updates }
-                        }
-                        if managers.count > 1 {
-                            ForEach(PackageManagerID.allCases.filter { managers[$0] != nil }, id: \.self) { manager in
-                                HeroFilterChip(title: manager.title, count: managers[manager]?.count,
-                                               isSelected: filter == .manager(manager)) { filter = .manager(manager) }
-                            }
-                        }
-                        if current > 0 {
-                            HeroFilterChip(title: "Up to date", count: current, isSelected: filter == .current) { filter = .current }
-                        }
-                    } else {
-                        let items = scopedItems
-                        let updates = model.updateCount(in: .software)
-                        let store = items.count(where: \.isMacAppStoreApp)
-                        let current = items.count { $0.path != nil && $0.status == .current }
-                        let manual = items.count { isManualRelease($0) || isManualOrOther($0) }
-
-                        HeroFilterChip(title: "All", count: items.count, isSelected: filter == .all) { filter = .all }
-                        if updates > 0 {
-                            HeroFilterChip(title: "Updates", count: updates, isSelected: filter == .updates) { filter = .updates }
-                        }
-                        if store > 0 {
-                            HeroFilterChip(title: "App Store", count: store, isSelected: filter == .appStore) { filter = .appStore }
-                        }
-                        if current > 0 {
-                            HeroFilterChip(title: "Up to date", count: current, isSelected: filter == .current) { filter = .current }
-                        }
-                        if manual > 0 {
-                            HeroFilterChip(title: "Manual", count: manual, isSelected: filter == .manual) { filter = .manual }
+                        let categories = group == .installed ? extra + [.current, .manual] : extra
+                        if !categories.isEmpty {
+                            extraFilters(categories.map { .init(group: group, category: $0) }, in: items, active: active)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func extraFilters(_ options: [UpdateResultsFilter], in items: [UpdateItem], active: UpdateResultsFilter) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Rectangle().fill(.white.opacity(0.25)).frame(width: 1, height: 16).padding(.horizontal, 3)
+                ForEach(options, id: \.self) { option in
+                    filterChip(option, in: items, active: active)
+                }
+            }
+            .fixedSize()
+            Menu {
+                ForEach(options, id: \.self) { option in
+                    Button {
+                        selection = option
+                    } label: {
+                        let title = "\(option.category.title) (\(items.count(where: option.includes)))"
+                        if option == active { Label(title, systemImage: "checkmark") }
+                        else { Text(title) }
+                    }
+                }
+            } label: {
+                Text(options.contains(active) ? active.category.title : "More")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("\(options.first?.group.rawValue ?? "") filters")
+            .accessibilityValue(options.contains(active) ? active.category.title : "More")
+            .fixedSize()
+            .tint(.white)
+            .environment(\.colorScheme, .dark)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.white.opacity(0.15), in: Capsule())
+        }
+    }
+
+    private func filterChip(_ option: UpdateResultsFilter, in items: [UpdateItem], active: UpdateResultsFilter) -> some View {
+        let count = items.count(where: option.includes)
+        return HeroFilterChip(title: option.category.title, count: count, isSelected: active == option) {
+            selection = option
+        }
+        .accessibilityLabel("\(option.group.rawValue), \(option.category.title), \(count)")
+        .accessibilityAddTraits(active == option ? .isSelected : [])
     }
 
     private var heroSubtitle: String? {
@@ -484,13 +498,6 @@ struct UpdatesView: View {
             return isPackages ? "Checking installed packages…" : "Checking installed apps, catalogs, and macOS…"
         }
         if let checkedAt = model.checkedAt {
-            if isAll {
-                let apps = model.updateCount(in: .software)
-                let packages = model.updateCount(in: .packages)
-                if apps > 0 && packages > 0 {
-                    return "\(apps) \(apps == 1 ? "app" : "apps") · \(packages) \(packages == 1 ? "package" : "packages") · Last checked \(checkedAt.relativeDescription)"
-                }
-            }
             return "Last checked \(checkedAt.relativeDescription)"
         }
         if isAll { return "Check for updates to apps, packages, and macOS." }
@@ -515,12 +522,12 @@ struct UpdatesView: View {
         if model.state.isLoading { return isPackages ? "Finding packages…" : "Reading installed software…" }
         if model.checkedAt != nil {
             let count = model.updateCount(in: scope)
-            if count == 1 { return "1 update ready" }
-            if count > 1 { return "\(count) updates ready" }
-            if scopedItems.contains(where: { $0.status == .failed || $0.status == .inconclusive || $0.status == .readyToCheck }) {
+            if count == 1 { return "1 update available" }
+            if count > 1 { return "\(count) updates available" }
+            if scopedItems.contains(where: \.checkIncomplete) {
                 return "Some updates couldn’t be checked"
             }
-            if scopedItems.contains(where: { $0.status == .newerRelease || $0.status == .checkInApp || $0.status == .openUpdater }) {
+            if scopedItems.contains(where: { $0.status == .checkInApp || $0.status == .openUpdater }) {
                 return "Some updates need a manual check"
             }
             if scopedItems.contains(where: { $0.status == .managedElsewhere }) { return "No updates found for checked items" }
@@ -532,205 +539,46 @@ struct UpdatesView: View {
 
     // MARK: - Section Grouping
 
-    private func isReadyToUpdate(_ item: UpdateItem) -> Bool {
-        item.path != nil
-            && (item.status == .available || item.status == .newerRelease)
-            && (item.action == .install || item.action == .enableStoreUpdates)
-    }
+    private var resultSections: [ResultSection] {
+        let active = filter
+        let items = scopedItems.filter(active.includes)
+        let apps = items.filter { $0.path != nil && $0.package == nil }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let packages = items.filter { $0.package != nil }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let system = items.filter(\.isSystem)
 
-    private func isUpdaterCheck(_ item: UpdateItem) -> Bool {
-        item.path != nil && !item.isMacAppStoreApp && item.status == .openUpdater && item.action == .install
-    }
-
-    private func isManualRelease(_ item: UpdateItem) -> Bool {
-        item.path != nil
-            && (item.status == .available || item.status == .newerRelease)
-            && item.action != .install && item.action != .enableStoreUpdates
-    }
-
-    private func isManualOrOther(_ item: UpdateItem) -> Bool {
-        guard item.path != nil, item.status != .managedElsewhere else { return false }
-        if item.isMacAppStoreApp {
-            return item.status != .available && item.status != .newerRelease && item.status != .current
-        }
-        return !isReadyToUpdate(item) && !isUpdaterCheck(item) && !isManualRelease(item) && item.status != .current
-    }
-
-    private var allSections: [ResultSection] {
-        let software = scopedItems.filter { $0.package == nil }
-        let packages = scopedItems.filter { $0.package != nil }
-
-        let readyApps = software.filter(isReadyToUpdate).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        let packagesAvailable = packages.filter { $0.status == .available || $0.status == .newerRelease }
-        let updaters = software.filter(isUpdaterCheck)
-        let manualReleases = software.filter(isManualRelease)
-        let systemItems = software.filter { $0.path == nil }
-        let allStore = software.filter(\.isMacAppStoreApp)
-        let otherStore = allStore.filter { !isReadyToUpdate($0) }
-        let currentApps = software.filter { $0.path != nil && !$0.isMacAppStoreApp && $0.status == .current }
-        let packagesCurrent = packages.filter { $0.status == .current }
-        let packagesExcluded = packages.filter { $0.status == .excluded }
-        let packagesOther = packages.filter {
-            $0.status != .available && $0.status != .newerRelease && $0.status != .excluded && $0.status != .current
-        }
-        let otherApps = software.filter { !$0.isMacAppStoreApp && isManualOrOther($0) }
-        let hasPending = !readyApps.isEmpty || !packagesAvailable.isEmpty || !updaters.isEmpty || !manualReleases.isEmpty
-
-        switch filter {
-        case .updates:
+        if active.category == .appStore {
             return [
-                makeSection("Apps ready to update", items: readyApps, defaultExpanded: true, showSourceBadges: true),
-                makeSection("Package updates available", items: packagesAvailable, defaultExpanded: true),
-                makeSection("Check via app updater", subtitle: "Runs the vendor’s native updater",
-                            items: updaters, defaultExpanded: true),
-                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
-                makeSection("System", items: systemItems.filter { $0.status == .available }, defaultExpanded: true,
-                            headerAction: ("Open System Settings", model.openSystemSettings)),
-            ]
-        case .apps:
-            return makeSoftwareSections(from: software, filter: .all)
-        case .packages:
-            return makePackageSections(from: packages, filter: .all)
-        case .appStore:
-            let sorted = allStore.filter { $0.status == .available || $0.status == .newerRelease }
-                + allStore.filter { $0.status != .available && $0.status != .newerRelease }
-            return [
-                makeSection("Mac App Store", items: sorted, defaultExpanded: true,
+                makeSection("Mac App Store", items: apps,
                             headerAction: ("Open App Store", model.openAppStore)),
             ]
-        case .current:
-            let allCurrentApps = software.filter { $0.path != nil && $0.status == .current }
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            return [
-                makeSection("Up to date · Apps", items: allCurrentApps, defaultExpanded: true, showSourceBadges: true),
-                makeSection("Up to date · Packages", items: packagesCurrent, defaultExpanded: true),
-            ]
-        case .manual:
-            return [
-                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
-                makeSection("Check in app & other", items: software.filter(isManualOrOther), defaultExpanded: true, showSourceBadges: true),
-                makeSection("Pinned & other packages", items: packagesExcluded + packagesOther, defaultExpanded: true),
-            ]
-        default:
-            var list: [ResultSection] = []
-            list.append(makeSection("Apps ready to update", items: readyApps, defaultExpanded: true, showSourceBadges: true))
-            list.append(makeSection("Package updates available", items: packagesAvailable, defaultExpanded: true))
-            if !updaters.isEmpty {
-                list.append(makeSection("Check via app updater", subtitle: "Runs each app’s built-in updater",
-                                        items: updaters, defaultExpanded: true))
-            }
-            if !manualReleases.isEmpty {
-                list.append(makeSection("Newer releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true))
-            }
-            list.append(makeSection("System", items: systemItems,
-                                    defaultExpanded: systemItems.contains { $0.status == .available } || !hasPending,
+        }
+
+        var list: [ResultSection] = []
+        if active.group == .updates {
+            list.append(makeSection("Apps ready to update", items: apps.filter { !$0.needsManualAttention },
+                                    showSourceBadges: true))
+            list.append(makeSection("Package updates available", items: packages))
+            list.append(makeSection("Manual releases", items: apps.filter(\.needsManualAttention),
+                                    showSourceBadges: true))
+        } else if active.category == .manual {
+            let releases = apps.filter(\.hasAvailableUpdate)
+            let checks = apps.filter { !$0.hasAvailableUpdate }
+            list.append(makeSection("Manual releases", items: releases, showSourceBadges: true))
+            list.append(makeSection("Check in app & other", items: checks, showSourceBadges: true))
+            list.append(makeSection("Pinned & other packages", items: packages))
+        } else {
+            let current = active.category == .current
+            list.append(makeSection(current ? "Up to date · Apps" : "Installed apps", items: apps,
+                                    showSourceBadges: true))
+            list.append(makeSection(current ? "Up to date · Packages" : "Installed packages", items: packages))
+        }
+        if !system.isEmpty {
+            list.append(makeSection("System", items: system,
                                     headerAction: ("Open System Settings", model.openSystemSettings)))
-            list.append(makeSection("Mac App Store", items: otherStore,
-                                    defaultExpanded: otherStore.contains { $0.status == .available } || !hasPending,
-                                    headerAction: ("Open App Store", model.openAppStore)))
-            list.append(makeSection("Up to date", items: currentApps + packagesCurrent, defaultExpanded: !hasPending))
-            list.append(makeSection("Managed separately", items: software.filter { $0.status == .managedElsewhere }, defaultExpanded: !hasPending))
-            list.append(makeSection("Pinned & other", items: otherApps + packagesExcluded + packagesOther, defaultExpanded: !hasPending))
-            return list
         }
-    }
-
-    private var packageSections: [ResultSection] {
-        makePackageSections(from: scopedItems, filter: filter)
-    }
-
-    private func makePackageSections(from items: [UpdateItem], filter activeFilter: UpdatesFilter) -> [ResultSection] {
-        let base = items.filter { item in
-            if case .manager(let manager) = activeFilter { return item.package?.manager == manager }
-            return true
-        }
-        let available = base.filter { $0.status == .available || $0.status == .newerRelease }
-        let excluded = base.filter { $0.status == .excluded }
-        let other = base.filter {
-            $0.status != .available && $0.status != .newerRelease && $0.status != .excluded && $0.status != .current
-        }
-        let current = base.filter { $0.status == .current }
-        let hasUpdates = !available.isEmpty
-
-        switch activeFilter {
-        case .updates:
-            return [makeSection("Updates available", items: available, defaultExpanded: true)]
-        case .current:
-            return [makeSection("Up to date", items: current, defaultExpanded: true)]
-        default:
-            return [
-                makeSection("Updates available", items: available, defaultExpanded: true),
-                makeSection("Pinned and excluded", items: excluded, defaultExpanded: !hasUpdates),
-                makeSection("Other packages", items: other, defaultExpanded: !hasUpdates),
-                makeSection("Up to date", items: current, defaultExpanded: !hasUpdates),
-            ]
-        }
-    }
-
-    private var softwareSections: [ResultSection] {
-        makeSoftwareSections(from: scopedItems, filter: filter)
-    }
-
-    private func makeSoftwareSections(from items: [UpdateItem], filter activeFilter: UpdatesFilter) -> [ResultSection] {
-        let ready = items.filter(isReadyToUpdate).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        let updaters = items.filter(isUpdaterCheck)
-        let manualReleases = items.filter(isManualRelease)
-        let systemItems = items.filter { $0.path == nil }
-        let allStore = items.filter(\.isMacAppStoreApp)
-        let otherStore = allStore.filter { !isReadyToUpdate($0) }
-        let currentApps = items.filter { $0.path != nil && !$0.isMacAppStoreApp && $0.status == .current }
-        let otherApps = items.filter { !$0.isMacAppStoreApp && isManualOrOther($0) }
-        let hasPending = !ready.isEmpty || !updaters.isEmpty || !manualReleases.isEmpty
-
-        switch activeFilter {
-        case .updates:
-            return [
-                makeSection("Ready to update", items: ready, defaultExpanded: true, showSourceBadges: true),
-                makeSection("Check via app updater", subtitle: "Runs the vendor’s native updater",
-                            items: updaters, defaultExpanded: true),
-                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
-                makeSection("System", items: systemItems.filter { $0.status == .available }, defaultExpanded: true,
-                            headerAction: ("Open System Settings", model.openSystemSettings)),
-            ]
-        case .appStore:
-            let sorted = allStore.filter { $0.status == .available || $0.status == .newerRelease }
-                + allStore.filter { $0.status != .available && $0.status != .newerRelease }
-            return [
-                makeSection("Mac App Store", items: sorted, defaultExpanded: true,
-                            headerAction: ("Open App Store", model.openAppStore)),
-            ]
-        case .current:
-            let allCurrent = items.filter { $0.path != nil && $0.status == .current }
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            return [
-                makeSection("Up to date", items: allCurrent, defaultExpanded: true, showSourceBadges: true),
-            ]
-        case .manual:
-            return [
-                makeSection("Manual releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true),
-                makeSection("Check in app & other", items: items.filter(isManualOrOther), defaultExpanded: true, showSourceBadges: true),
-            ]
-        default:
-            var list: [ResultSection] = []
-            list.append(makeSection("Ready to update", items: ready, defaultExpanded: true, showSourceBadges: true))
-            if !updaters.isEmpty {
-                list.append(makeSection("Check via app updater", subtitle: "Runs each app’s built-in updater",
-                                        items: updaters, defaultExpanded: true))
-            }
-            if !manualReleases.isEmpty {
-                list.append(makeSection("Newer releases", items: manualReleases, defaultExpanded: true, showSourceBadges: true))
-            }
-            list.append(makeSection("System", items: systemItems,
-                                    defaultExpanded: systemItems.contains { $0.status == .available } || !hasPending,
-                                    headerAction: ("Open System Settings", model.openSystemSettings)))
-            list.append(makeSection("Mac App Store", items: otherStore,
-                                    defaultExpanded: otherStore.contains { $0.status == .available } || !hasPending,
-                                    headerAction: ("Open App Store", model.openAppStore)))
-            list.append(makeSection("Up to date", items: currentApps, defaultExpanded: !hasPending))
-            list.append(makeSection("Managed separately", items: items.filter { $0.status == .managedElsewhere }, defaultExpanded: !hasPending))
-            list.append(makeSection("Check in app & other", items: otherApps, defaultExpanded: !hasPending))
-            return list
-        }
+        return list
     }
 
     // MARK: - Section Rendering
@@ -744,12 +592,10 @@ struct UpdatesView: View {
     @ViewBuilder
     private func sectionView(_ result: ResultSection) -> some View {
         let copies = duplicatePaths
-        let effectiveSearch = filter == .all ? search : "\(filter.key):\(search)"
         UpdateSectionCard(
             title: result.title,
-            subtitle: result.subtitle,
             count: result.rows.count,
-            defaults: UpdateSectionExpansion.Defaults(search: effectiveSearch, hasUpdates: result.defaultExpanded),
+            context: .init(filter: filter, search: search),
             headerAction: result.headerAction,
             enableStoreUpdates: storeOptIn(for: result),
             busyReason: busyReason
@@ -968,58 +814,45 @@ private struct RecentUpdatesCard: View {
 
 private struct UpdateSectionCard<Rows: View>: View {
     let title: String
-    let subtitle: String?
     let count: Int
-    let defaults: UpdateSectionExpansion.Defaults
+    let context: UpdateSectionExpansion.Context
     let headerAction: (title: String, run: () -> Void)?
     let enableStoreUpdates: (action: () -> Void, isEnabled: Bool)?
     var busyReason: String? = nil
     @ViewBuilder let rows: () -> Rows
     @State private var expansion = UpdateSectionExpansion()
 
-    private var isExpanded: Bool { expansion.isExpanded(defaults) }
+    private var isExpanded: Bool { expansion.isExpanded }
 
     var body: some View {
         EvergreenCard {
             HStack(spacing: 10) {
-                if count > 0 {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            expansion.override = !isExpanded
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 12)
-                                .accessibilityHidden(true)
-                            Text(title)
-                                .font(.subheadline.weight(.semibold))
-                            Text("\(count)")
-                                .font(.caption2.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(.primary.opacity(0.07), in: Capsule())
-                            if let subtitle {
-                                Text("· \(subtitle)")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(Rectangle())
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        expansion.isExpanded.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
-                } else {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 8)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(count)")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(.primary.opacity(0.07), in: Capsule())
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
                 if let enableStoreUpdates {
                     Button("Enable In-App Updates", action: enableStoreUpdates.action)
@@ -1037,15 +870,15 @@ private struct UpdateSectionCard<Rows: View>: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
 
-            if count > 0 && isExpanded {
+            if isExpanded {
                 Rectangle()
                     .fill(EvergreenTheme.rowDivider)
                     .frame(height: 0.75)
                 rows()
             }
         }
-        .onChange(of: defaults) { old, new in
-            expansion.defaultsChanged(from: old, to: new)
+        .onChange(of: context) { old, new in
+            expansion.contextChanged(from: old, to: new)
         }
     }
 }
