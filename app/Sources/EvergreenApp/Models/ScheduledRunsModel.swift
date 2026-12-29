@@ -73,7 +73,9 @@ final class ScheduledRunsModel {
         isBusy = true
         var ran = false
         do {
-            let result = try await client.serviceSchedule()
+            let batch = app.telemetry.problems?.begin()
+            let result = try await client.serviceSchedule(problems: batch?.problems)
+            app.telemetry.problems?.submit(batch)
             waitingForNetwork = result.waitingForNetwork
             missed = result.reminder
             if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
@@ -109,7 +111,9 @@ final class ScheduledRunsModel {
         queuedRun = nil
         var ran = false
         do {
-            ran = await record(try await client.runMissedSchedule(expectedAt: expectedAt))
+            let batch = app.telemetry.problems?.begin()
+            ran = await record(try await client.runMissedSchedule(expectedAt: expectedAt, problems: batch?.problems))
+            app.telemetry.problems?.submit(batch)
             missed = try await client.pendingSchedule()
         } catch {
             reviewCount = 0

@@ -19,16 +19,17 @@ final class TelemetryClient {
     private let defaults: UserDefaults
     private let config: PostHogConfig?
     @ObservationIgnored private var sdk: PostHogSDK?
-    private static let preference = "telemetryEnabled"
+    let problems: UpdateProblemReporter?
 
     var isConfigured: Bool { config != nil }
     var isEnabled: Bool {
         didSet {
             guard isEnabled != oldValue else { return }
-            defaults.set(isEnabled, forKey: Self.preference)
+            defaults.set(isEnabled, forKey: UpdateProblemReporter.preference)
             if isEnabled {
                 activate()
             } else {
+                problems?.cancel()
                 sdk?.optOut()
             }
         }
@@ -37,18 +38,14 @@ final class TelemetryClient {
     init(launchOptions: LaunchOptions, info: [String: Any]? = Bundle.main.infoDictionary,
          defaults: UserDefaults = .standard, session: URLSessionConfiguration? = nil) {
         self.defaults = defaults
-        isEnabled = defaults.object(forKey: Self.preference) as? Bool ?? true
-        guard launchOptions.snapshotDirectory == nil,
-              let token = info?["PostHogProjectToken"] as? String,
-              token.hasPrefix("phc_"), token.count >= 8,
-              token.dropFirst(4).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
-              let host = info?["PostHogHost"] as? String,
-              ["https://us.i.posthog.com", "https://eu.i.posthog.com"].contains(host) else {
+        isEnabled = UpdateProblemReporter.enabled(in: defaults)
+        problems = UpdateProblemReporter(launchOptions: launchOptions, info: info, defaults: defaults, session: session)
+        guard let problems else {
             config = nil
             return
         }
 
-        let config = PostHogConfig(projectToken: token, host: host)
+        let config = PostHogConfig(projectToken: problems.token, host: problems.host)
         config.urlSessionConfiguration = session
         config.personProfiles = .never
         config.setDefaultPersonProperties = false

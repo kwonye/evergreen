@@ -51,12 +51,13 @@ public actor EngineClient {
     }
 
     private func invoke(_ command: NativeEngine.Command, apply: Bool = false, only: [String] = [],
-                        confirmed: [RunResult]? = nil, automatic: Bool = false, scheduledFor: ScheduleSlot? = nil) async throws
+                        confirmed: [RunResult]? = nil, automatic: Bool = false,
+                        scheduledFor: ScheduleSlot? = nil, problems: UpdateProblems? = nil) async throws
         -> (data: Data, exitCode: Int32) {
         do {
             return try await NativeEngine(configURL: configURL, stateDirectory: stateDirectory, process: .forGUI())
                 .execute(command, apply: apply, due: automatic, only: only, confirmed: confirmed,
-                         requireAutomaticRuns: automatic, scheduledFor: scheduledFor)
+                         requireAutomaticRuns: automatic, scheduledFor: scheduledFor, problems: problems)
         } catch let error as EngineFailure where error == .runActive && scheduledFor?.automatic == true {
             // The other scheduler or a manual run owns the lock. Reevaluate on the next tick.
             return (try NativeState.json(["status": "not_due"]), 0)
@@ -114,14 +115,14 @@ public actor EngineClient {
         return try await runScheduled(slot)
     }
 
-    func runScheduled(_ slot: ScheduleSlot) async throws -> RunOutcome? {
-        let result = try await invoke(.run, apply: true, automatic: true, scheduledFor: slot)
+    func runScheduled(_ slot: ScheduleSlot, problems: UpdateProblems? = nil) async throws -> RunOutcome? {
+        let result = try await invoke(.run, apply: true, automatic: true, scheduledFor: slot, problems: problems)
         let report = try decode(RunReport.self, from: result.data, command: .run)
         return report.status == "not_due" ? nil : RunOutcome(report: report, exitCode: result.exitCode)
     }
 
-    public func updateInventory() throws -> [UpdateItem] {
-        try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory).inventory()
+    public func updateInventory(problems: UpdateProblems? = nil) throws -> [UpdateItem] {
+        try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory).inventory(problems: problems)
     }
 
     private struct CachedCheck: Codable {

@@ -287,7 +287,8 @@ struct PackageManagersTests {
             #expect(result.status == .current)
             #expect(result.installedVersion == "68.6.0")
         } else {
-            await #expect(throws: EngineFailure.self) { try await catalog.install(item) }
+            let failure = await #expect(throws: EngineFailure.self) { try await catalog.install(item) }
+            #expect(failure?.problem == .verify)
         }
         #expect(commands.withLock { $0 } == [[npm, "install", "--global", "vercel@68.6.0"]])
         let report = try JSONDecoder().decode(RunReport.self, from: NativeState(directory: state).status())

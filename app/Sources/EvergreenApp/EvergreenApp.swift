@@ -28,10 +28,13 @@ enum EvergreenEntryPoint {
                 try? await Task.sleep(for: .seconds(5))
                 exit(0)
             }
+            let reporter = UpdateProblemReporter(launchOptions: options)
+            let batch = reporter?.begin()
             Task.detached(priority: .utility) {
                 do {
-                    let result = try await client.serviceSchedule()
+                    let result = try await client.serviceSchedule(problems: batch?.problems)
                     if result.shouldNotify, let reminder = result.reminder { await ScheduleNotifications.post(reminder) }
+                    await reporter?.send(batch)
                     exit(0)
                 } catch {
                     NSLog("Evergreen background schedule: %@", error.localizedDescription)

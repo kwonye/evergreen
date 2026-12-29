@@ -12,7 +12,7 @@ struct NativeEngine {
 
     func execute(_ command: Command, apply: Bool = false, due: Bool = false, only: [String] = [], skip: [String] = [],
                  confirmed: [RunResult]? = nil, requireAutomaticRuns: Bool = false,
-                 scheduledFor: ScheduleSlot? = nil,
+                 scheduledFor: ScheduleSlot? = nil, problems: UpdateProblems? = nil,
                  now: @escaping () -> Date = Date.init) async throws -> (data: Data, exitCode: Int32) {
         let state = NativeState(directory: stateDirectory)
         if command == .status { return (try state.status(), 0) }
@@ -61,7 +61,7 @@ struct NativeEngine {
                 do {
                     let inventory = try scheduledApps ?? platform.inventory()
                     results = try await appResults(inventory, platform: platform, config: config, apply: apply, due: due,
-                                                   only: allowed, skip: skip, confirmed: confirmed)
+                                                   only: allowed, skip: skip, confirmed: confirmed, problems: problems)
                 } catch where scope == .both {
                     results = [AppOutcome(name: "Apps", bundleID: "apps", status: .failed, detail: error.localizedDescription)]
                 }
@@ -77,6 +77,7 @@ struct NativeEngine {
             let data = try NativeState.json(["started_at": started, "apply": apply, "timezone": config.timeZoneID,
                                             "results": results.map(\.row)])
             if apply { try state.save(data) }
+            if let problems, due && apply { results.forEach(problems.scheduled) }
             return (data, Int32(results.contains(where: { $0.status.needsAttention }) ? 2 : 0))
         }
         return try await apply ? state.withAsyncLock(run) : run()
@@ -84,7 +85,7 @@ struct NativeEngine {
 
     private func appResults(_ inventory: [ManagedApp], platform: any ApplicationPlatform, config: EngineConfiguration,
                             apply: Bool, due: Bool, only: Set<String>, skip: [String],
-                            confirmed: [RunResult]?) async throws -> [AppOutcome] {
+                            confirmed: [RunResult]?, problems: UpdateProblems?) async throws -> [AppOutcome] {
         let registry = BackendRegistry(process: process, config: config, includeBundledSparkle: due && apply)
         let googleApps = due && apply ? registry.discoverGoogleApps() : [:]
         let coordinator = UpdateCoordinator(platform: platform, config: config) {
@@ -105,7 +106,7 @@ struct NativeEngine {
         do {
             let catalog = try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory, process: process, skip: skip)
             let installed = if let mac = platform as? MacApplications { try mac.installedApps() } else { selected }
-            releases = try await catalog.scheduledReleases(installed, only: only)
+            releases = try await catalog.scheduledReleases(installed, only: only, problems: problems)
         } catch is CancellationError {
             throw CancellationError()
         } catch {

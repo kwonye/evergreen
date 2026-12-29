@@ -268,13 +268,13 @@ final class UpdatesModel {
     }
 
     @discardableResult
-    private func reloadInventory(preserving previous: UpdateCheckCache? = nil) async -> [UpdateItem]? {
+    private func reloadInventory(preserving previous: UpdateCheckCache? = nil, problems: UpdateProblems? = nil) async -> [UpdateItem]? {
         guard let client = app.client else { return nil }
         state = .loading
         await app.refreshPackageManagerAvailability()
         do {
             let patterns = app.config.patterns
-            let inventory = try await client.updateInventory()
+            let inventory = try await client.updateInventory(problems: problems)
             displayedWhitelist = patterns
             if cacheClient !== client, let cached = await client.cachedUpdateCheck(), cached.matchesConfig,
                let completed = cached.check.checkedAt, !cached.check.allowsAutomaticCheck(at: Date()) {
@@ -310,7 +310,8 @@ final class UpdatesModel {
         checkedAt = nil
         let started = Date()
         let fingerprint = await client.updateConfigFingerprint()
-        guard let inventory = await reloadInventory() else {
+        let batch = app.telemetry.problems?.begin()
+        guard let inventory = await reloadInventory(problems: batch?.problems) else {
             app.telemetry.capture(.checkFinished, ["outcome": Task.isCancelled ? "cancelled" : "failed"])
             return
         }
@@ -325,6 +326,10 @@ final class UpdatesModel {
             guard await client.updateConfigFingerprint() == fingerprint, refreshQueue.pending != .check else {
                 requestCheck()
                 return
+            }
+            if let batch {
+                items.forEach(batch.problems.checked)
+                app.telemetry.problems?.submit(batch)
             }
             checkedAt = Date()
             let completed = UpdateCheckCache(attemptedAt: started, checkedAt: checkedAt, items: items)
@@ -521,6 +526,7 @@ final class UpdatesModel {
         var offersAppStore = false
         var offersHistory = false
         var cancelled = false
+        let batch = app.telemetry.problems?.begin()
         var nextItem: UpdateItem? = first
         while let item = nextItem {
             if installStopMode == .cancelling || Task.isCancelled {
@@ -536,6 +542,7 @@ final class UpdatesModel {
 
             do {
                 let updated = try await installer(item)
+                batch?.problems.installed(updated)
                 replace(updated)
                 recordRecentUpdate(from: item, to: updated)
             } catch is CancellationError {
@@ -544,6 +551,7 @@ final class UpdatesModel {
                 if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             } catch {
+                if !Task.isCancelled && installStopMode != .cancelling { batch?.problems.installFailed(item, error: error) }
                 let recommendsHistory = (error as? UpdateInstallFailure)?.recommendsHistory == true
                 rowFailures[item.id] = RowFailure(
                     message: error.localizedDescription,
@@ -563,6 +571,7 @@ final class UpdatesModel {
             nextItem = queuedItems.isEmpty ? nil : queuedItems.removeFirst()
         }
         let stopped = cancelled || installStopMode != .none
+        app.telemetry.problems?.submit(batch)
         app.telemetry.capture(.installFinished, [
             "outcome": stopped ? "cancelled" : (messages.isEmpty ? "completed" : "failed"),
             "batch": isBatchRun, "count": TelemetryClient.bucket(completedInBatch),

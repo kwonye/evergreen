@@ -8,7 +8,12 @@ struct EngineFailure: LocalizedError, Equatable {
 
     static let runActive = EngineFailure("Another Evergreen run is active")
 
-    init(_ message: String) { self.message = message }
+    let problem: UpdateProblems.Problem.Reason?
+
+    init(_ message: String, problem: UpdateProblems.Problem.Reason? = nil) {
+        self.message = message
+        self.problem = problem
+    }
 }
 
 struct NativeState: Sendable {

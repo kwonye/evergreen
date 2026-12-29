@@ -104,19 +104,22 @@ extension EngineClient {
         return previous
     }
 
-    public func runMissedSchedule(expectedAt: Date? = nil) async throws -> RunOutcome? {
+    public func runMissedSchedule(expectedAt: Date? = nil, problems: UpdateProblems? = nil) async throws -> RunOutcome? {
         guard let reminder = try pendingSchedule(), expectedAt == nil || expectedAt == reminder.scheduledAt else { return nil }
-        return try await runScheduled(ScheduleSlot(date: reminder.scheduledAt, scope: reminder.scope, automatic: false))
+        return try await runScheduled(ScheduleSlot(date: reminder.scheduledAt, scope: reminder.scope, automatic: false), problems: problems)
     }
 
-    public func serviceSchedule() async throws -> ScheduleTick {
+    public func serviceSchedule(problems: UpdateProblems? = nil) async throws -> ScheduleTick {
         try await serviceSchedule(clock: Date.init, networkReady: Self.networkReady, run: { slot in
-            try await self.runScheduled(slot)
+            try await self.runScheduled(slot, problems: problems)
         }) { [configURL, stateDirectory] scope in
             let catalog = try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory)
-            let candidates = try catalog.scheduledCheckItems(scope: scope)
+            let candidates = try catalog.scheduledCheckItems(scope: scope, problems: problems)
             let pending = PendingScheduledUpdates()
-            try await catalog.check(candidates) { await pending.record($0) }
+            try await catalog.check(candidates) { item in
+                problems?.checked(item)
+                await pending.record(item)
+            }
             return await pending.count
         }
     }

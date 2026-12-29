@@ -438,7 +438,7 @@ private struct GeneralSettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("Evergreen sends PostHog a random ID, the Evergreen version, app launches, panes viewed, setup completion, and update outcomes with approximate counts. Your app and package names, paths, settings, and reports stay on this Mac.")
+                    Text("PostHog receives a random ID, Evergreen version, launches, panes viewed, setup completion, and update outcomes with approximate counts. Update problems, including scheduled ones, use a separate random ID per event and include the updater, problem type, and a hashed code that can identify known software. Names, paths, and error messages stay on this Mac.")
                 }
             }
             Section {

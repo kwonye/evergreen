@@ -179,10 +179,13 @@ enum PackageManagers {
     }
 
     /// Lists every manager at once. A manager that can't list its packages is left out.
-    static func installed(_ managers: [any PackageManager]) -> [ManagedPackage: InstalledPackage] {
+    static func installed(_ managers: [any PackageManager], problems: UpdateProblems? = nil) -> [ManagedPackage: InstalledPackage] {
         let results = OSAllocatedUnfairLock(initialState: [ManagedPackage: InstalledPackage]())
         DispatchQueue.concurrentPerform(iterations: managers.count) { index in
-            guard let packages = try? managers[index].installed() else { return }
+            guard let packages = try? managers[index].installed() else {
+                problems?.listingFailed(managers[index].id)
+                return
+            }
             results.withLock { $0.merge(packages, uniquingKeysWith: { first, _ in first }) }
         }
         return results.withLock { $0 }

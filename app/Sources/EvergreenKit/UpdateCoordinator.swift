@@ -8,6 +8,8 @@ struct AppOutcome {
     var phase: Phase = .preparing
     var needsApp = false
     var wasCancelled = false
+    var attemptedUpdate = false
+    var diagnosticBackend: UpdateBackend.Kind?
 
     let bundleID: String
     let name: String
@@ -162,6 +164,7 @@ struct UpdateCoordinator {
             recoveryNeeded = true
             if let signer {
                 installStarted = true
+                result.attemptedUpdate = true
                 result.phase = .installing
                 if let outcome = try backend.apply(app) {
                     result.updateOutcome = outcome.outcome

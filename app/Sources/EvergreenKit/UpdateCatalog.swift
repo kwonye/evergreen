@@ -48,6 +48,7 @@ public struct InstallProgress: Sendable, Equatable {
 public struct UpdateInstallFailure: LocalizedError, Equatable, Sendable {
     public let message: String
     public let recommendsHistory: Bool
+    let problem: UpdateProblems.Problem.Reason?
     public var errorDescription: String? { message }
 }
 
@@ -79,6 +80,7 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     /// Why a package is left to the person, kept apart from `detail` so a check can show it again.
     var packageNote = ""
     var management: UpdateManagement? = nil
+    var updater: UpdateBackend.Kind? = nil
     public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
     public internal(set) var installedBuild = ""
@@ -257,6 +259,7 @@ struct UpdateCatalog: Sendable {
             item.action = .openApp
             item.sourceLabel = "Built-in App Updater"
         case .releases(let sources):
+            item.updater = .release
             if let primary = sources.first {
                 item.repository = primary.repository ?? item.repository
                 item.action = primary.defaultAction
@@ -270,8 +273,10 @@ struct UpdateCatalog: Sendable {
             item.action = .openStore
             item.sourceLabel = "Mac App Store"
         case .microsoft:
+            item.updater = .microsoft
             item.sourceLabel = "Microsoft AutoUpdate"
         case .backend(let backend):
+            item.updater = backend.kind
             item.sourceLabel = Self.sourceLabel(for: backend.kind)
             if backend.kind == .google {
                 item.action = app.bundleID == "com.google.Chrome"
@@ -284,11 +289,11 @@ struct UpdateCatalog: Sendable {
         return (item, route)
     }
 
-    func inventory() throws -> [UpdateItem] {
+    func inventory(problems: UpdateProblems? = nil) throws -> [UpdateItem] {
         let registries = discoveredRegistries()
         let apps = try platform.installedApps().map { item(for: $0, registries: registries).0 }
         let matched = Set(apps.compactMap(\.package))
-        let packages = PackageManagers.installed(packageManagers).values.filter { !matched.contains($0.package) }
+        let packages = PackageManagers.installed(packageManagers, problems: problems).values.filter { !matched.contains($0.package) }
         return [system] + apps + Self.sorted(packages).map(packageItem)
     }
 
@@ -300,7 +305,7 @@ struct UpdateCatalog: Sendable {
         }
     }
 
-    func scheduledCheckItems(scope: ScheduleScope) throws -> [UpdateItem] {
+    func scheduledCheckItems(scope: ScheduleScope, problems: UpdateProblems? = nil) throws -> [UpdateItem] {
         let registries = discoveredRegistries()
         let installed = try platform.installedApps()
         let apps = installed.map { app in (app, item(for: app, registries: registries)) }
@@ -319,7 +324,7 @@ struct UpdateCatalog: Sendable {
         }
         if scope != .apps {
             let matched = Set(apps.compactMap { $0.1.0.package })
-            rows += Self.sorted(PackageManagers.installed(packageManagers).values.filter { !matched.contains($0.package) })
+            rows += Self.sorted(PackageManagers.installed(packageManagers, problems: problems).values.filter { !matched.contains($0.package) })
                 .map(packageItem)
         }
         return rows
@@ -436,6 +441,7 @@ struct UpdateCatalog: Sendable {
                                     status: .current, action: nil, sourceLabel: target.sourceLabel)
                 if outcome.status == .unchanged || (outcome.status == .checkedAndRelaunched && outcome.updateOutcome != "no_update") {
                     result.status = .inconclusive
+                    result.updater = target.updater
                     result.detail = "The updater finished. The installed version is unchanged."
                 } else if outcome.status == .updated || outcome.status == .updatedAndRelaunched {
                     result.detail = "Update installed."
@@ -473,7 +479,7 @@ struct UpdateCatalog: Sendable {
 
     /// The scheduler holds the run lock. Running Sparkle apps are handled by
     /// UpdateCoordinator with the original process identities from inventory.
-    func scheduledReleases(_ installed: [ManagedApp], only: Set<String>) async throws -> [AppOutcome] {
+    func scheduledReleases(_ installed: [ManagedApp], only: Set<String>, problems: UpdateProblems? = nil) async throws -> [AppOutcome] {
         let eligible = installed.filter { app in
             (only.isEmpty || only.contains(app.bundleID)) && !app.isProtected && !config.whitelisted(app.bundleID) &&
                 registry.casks[app.path] == nil && !app.metadata.hints.contains("app-store") &&
@@ -482,7 +488,10 @@ struct UpdateCatalog: Sendable {
         guard !eligible.isEmpty else { return [] }
         let registries = discoveredRegistries()
         let candidates: [(app: ManagedApp, route: Route)] = eligible.compactMap { app in
-            guard let route = try? route(for: app, registries: registries) else { return nil }
+            guard let route = try? route(for: app, registries: registries) else {
+                if app.processes.isEmpty { problems?.scheduled(AppOutcome(app: app, status: .failed)) }
+                return nil
+            }
             switch route {
             case .releases: return (app, route)
             case .backend(let backend) where backend.kind == .sparkle && app.processes.isEmpty: return (app, route)
@@ -501,8 +510,12 @@ struct UpdateCatalog: Sendable {
         var outcomes: [AppOutcome] = []
         for (app, route) in candidates {
             try Task.checkCancellation()
+            // Keep diagnostics out of the persisted run report.
+            var failure = AppOutcome(app: app, status: .failed)
+            failure.diagnosticBackend = .release
             do {
                 if case .backend(let backend) = route {
+                    failure.diagnosticBackend = backend.kind
                     let check = try backend.check(app, interactiveCatalog: true)
                     guard check.state == .available else { continue }
                     guard !check.requiresUserAction else { throw UpdateRequiresApp() }
@@ -517,8 +530,12 @@ struct UpdateCatalog: Sendable {
                     for: app,
                     installedVersion: installedVersion
                 ) { publicCatalog }
-                guard let release = resolved?.release, release.compare(to: app.metadata.version) == .orderedDescending
-                else { continue }
+                guard let release = resolved?.release, let comparison = release.compare(to: app.metadata.version) else {
+                    failure.status = .unsupported
+                    if app.processes.isEmpty { problems?.scheduled(failure) }
+                    continue
+                }
+                guard comparison == .orderedDescending else { continue }
                 let current = try fingerprinted(app)
                 guard let staged = try await prepareRelease(release, for: current) else {
                     throw UpdateRequiresApp()
@@ -529,9 +546,13 @@ struct UpdateCatalog: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch is UpdateRequiresApp {
-                outcomes.append(AppOutcome(app: app, status: .unsupported, detail: "A newer release needs to be installed manually."))
+                failure.status = .unsupported
+                failure.needsApp = true
+                failure.detail = "A newer release needs to be installed manually."
+                outcomes.append(failure)
             } catch {
-                outcomes.append(AppOutcome(app: app, status: .failed, detail: error.localizedDescription))
+                failure.detail = error.localizedDescription
+                outcomes.append(failure)
             }
         }
         return outcomes
@@ -599,9 +620,10 @@ struct UpdateCatalog: Sendable {
             "timezone": config.timeZoneID, "results": [outcome.row],
         ]), at: date)
         guard let after else {
-            throw EngineFailure(outcome.status == .uncertain
-                                ? "The \(manager.id.title) update timed out. Check its status before retrying."
-                                : "Couldn’t complete the \(manager.id.title) update. See History for details.")
+            let message = outcome.status == .uncertain
+                ? "The \(manager.id.title) update timed out. Check its status before retrying."
+                : "Couldn’t complete the \(manager.id.title) update. See History for details."
+            throw EngineFailure(message, problem: outcome.problem)
         }
         var result = packageItem(after)
         result.status = .current
@@ -616,7 +638,9 @@ struct UpdateCatalog: Sendable {
             guard ManagedPackage.isValidVersion(offer.version) else {
                 throw EngineFailure("The offered version can’t be installed.")
             }
+            outcome.phase = .installing
             try manager.upgrade(before.package, to: offer.version)
+            outcome.phase = .verifying
             guard let after = try manager.installed()[before.package], after.versions != before.versions,
                   manager.verifies(after, reached: offer.version) else {
                 throw EngineFailure("The installed package did not match the offered version.")
@@ -720,7 +744,10 @@ struct UpdateCatalog: Sendable {
         }
         do {
             guard case .backend(var backend) = try scopedBackend(for: app), backend.kind == .homebrew else {
-                return AppOutcome(app: app, status: .unsupported, detail: "This cask needs to be updated manually.")
+                var result = AppOutcome(app: app, status: .unsupported, detail: "This cask needs to be updated manually.")
+                result.needsApp = true
+                result.diagnosticBackend = .homebrew
+                return result
             }
             guard apply else { return AppOutcome(app: app, detail: "Install the available update.") }
             backend.interactiveInstallation = true
@@ -737,13 +764,16 @@ struct UpdateCatalog: Sendable {
             return UpdateCoordinator(platform: platform, config: config, backend: { _ in updater })
                 .handle(current, apply: true, revalidateSelection: true, confirmedUpdate: check)
         } catch {
-            return AppOutcome(app: app, status: .failed, detail: error.localizedDescription)
+            var result = AppOutcome(app: app, status: .failed, detail: error.localizedDescription)
+            result.diagnosticBackend = .homebrew
+            return result
         }
     }
 
     static func installFailure(for outcome: AppOutcome) -> UpdateInstallFailure {
         UpdateInstallFailure(message: installFailureMessage(for: outcome),
-                             recommendsHistory: outcome.status != .deferred && outcome.status != .uncertain)
+                             recommendsHistory: outcome.status != .deferred && outcome.status != .uncertain,
+                             problem: outcome.problem)
     }
 
     static func installFailureMessage(for outcome: AppOutcome) -> String {

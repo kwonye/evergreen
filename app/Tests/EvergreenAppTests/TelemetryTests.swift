@@ -1,4 +1,4 @@
-import EvergreenKit
+@testable import EvergreenKit
 import Foundation
 import Testing
 @testable import EvergreenApp
@@ -34,6 +34,7 @@ private final class PostHogStub: URLProtocol, @unchecked Sendable {
     }
 }
 
+@Suite(.serialized)
 @MainActor
 struct TelemetryTests {
     private let token = "phc_test_" + UUID().uuidString
@@ -58,6 +59,10 @@ struct TelemetryTests {
         #expect(!client(info, options: snapshot, defaults: defaults).isConfigured)
         #expect(client(info, defaults: defaults).isConfigured)
         #expect(!client(info, defaults: defaults).isEnabled)
+        defaults.set("NO", forKey: "telemetryEnabled")
+        let disabled = client(info, defaults: defaults)
+        #expect(!disabled.isEnabled)
+        #expect(disabled.problems?.begin() == nil)
     }
 
     @Test func launchAndOptOutUseBundledProjectAndFilterProperties() async throws {
@@ -114,6 +119,55 @@ struct TelemetryTests {
         }
         let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         return try #require(payload["batch"] as? [[String: Any]])
+    }
+
+    @Test func problemBatchesUseFreshIDsAndOnlyAllowlistedData() async throws {
+        let defaults = try #require(UserDefaults(suiteName: token))
+        defer { defaults.removePersistentDomain(forName: token) }
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [PostHogStub.self]
+        let info = ["PostHogProjectToken": token, "PostHogHost": host, "CFBundleShortVersionString": "1.2.3"]
+        let reporter = try #require(UpdateProblemReporter(launchOptions: LaunchOptions(), info: info,
+                                                         defaults: defaults, session: session))
+        PostHogStub.uploads = []
+        let collection = try #require(reporter.begin())
+        let problems = collection.problems
+        let row = UpdateItem(name: "private", bundleID: "com.example.App", path: "/private/path.app",
+                             installedVersion: "private-build", isRunning: false, isMacAppStoreApp: false,
+                             repository: nil, status: .failed, action: nil, detail: "private detail", sourceLabel: "private")
+        problems.checked(row)
+        problems.checked(row)
+        problems.installFailed(row, error: EngineFailure("private error"))
+        await reporter.send(collection)
+        for _ in 0..<100 where PostHogStub.uploads.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let (request, body) = try #require(PostHogStub.uploads.first)
+        #expect(request.url?.absoluteString == host + "/batch/")
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == "Evergreen")
+        #expect(!String(decoding: body, as: UTF8.self).contains("private"))
+        #expect(!String(decoding: body, as: UTF8.self).contains("com.example"))
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(Set(payload.keys) == ["batch", "api_key"])
+        #expect(payload["api_key"] as? String == token)
+        let batch = try #require(payload["batch"] as? [[String: Any]])
+        #expect(batch.count == 2)
+        #expect(Set(batch.compactMap { $0["distinct_id"] as? String }).count == 2)
+        for event in batch {
+            #expect(Set(event.keys) == ["event", "distinct_id", "properties"])
+            #expect(event["event"] as? String == "update_problem")
+            let props = try #require(event["properties"] as? [String: Any])
+            #expect(Set(props.keys) == ["reason", "route", "target", "$app_version", "$geoip_disable", "$process_person_profile"])
+            #expect(props["$geoip_disable"] as? Bool == true)
+            #expect(props["$process_person_profile"] as? Bool == false)
+            #expect(props["target"] as? String == "3f266b2f44f3344e")
+        }
+        defaults.set(false, forKey: "telemetryEnabled")
+        reporter.cancel()
+        #expect(reporter.begin() == nil)
+        await reporter.send(collection)
+        defaults.set(true, forKey: "telemetryEnabled")
+        #expect(reporter.begin() != nil)
+        await reporter.send(collection)
+        #expect(PostHogStub.uploads.count == 1)
     }
 
     @Test func bucketsAvoidExactInventoryCounts() {

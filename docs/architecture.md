@@ -18,9 +18,15 @@ Signature checks are defense in depth, not a universal package trust system. The
 
 Engine configuration, inventory and reports stay local. The optional macOS login-session agent and foreground scheduler use the same local configuration, run lock and scheduled date marker. The CLI does not infer or bypass missing privileges.
 
-Only the GUI links PostHog. The release build embeds the public project token and regional ingestion host in the signed app. The app checks the local `telemetryEnabled` preference before starting the SDK. Sharing defaults to on and can be disabled in Settings → General → Privacy. The CLI, background schedule agent, snapshots and unconfigured builds send no events.
+Only the app bundle links PostHog. The release build embeds the public project token and regional ingestion host in the signed app. The app checks the local `telemetryEnabled` preference before starting the SDK. Sharing defaults to on and can be disabled in Settings → General → Privacy. The CLI, snapshots and unconfigured builds send no events. The background agent uses the same preference and only reports update problems.
 
 `TelemetryClient` filters events and properties before queueing. It sends a random identifier, Evergreen version, build variant, launches, pane selections, setup completion and outcomes of checks, installs and foreground scheduled runs. Counts are grouped into 0, 1, 2–5, 6–20 and 21+. Person profiles, IP geolocation, automatic screen capture, session replay and crash reporting are disabled.
+
+### Update problems
+
+`UpdateProblems` collects distinct problems during a live check, install batch or scheduled run, including missed runs. Cached rows, successful checks, excluded items, user cancellations and intentional deferrals do not generate events. An unavailable package listing or failed offers request produces one manager event without naming any package. Check, missing update information, manual-only updates, install, verification and uncertain outcomes are distinguished. A missing offer alone is not proof of a defect.
+
+`UpdateProblemReporter` sends a best-effort [PostHog batch](https://posthog.com/docs/api/capture) to the configured regional host. Each `update_problem` has a fresh random distinct ID, no person profile or geolocation, and only the Evergreen version, problem type, updater family and an optional target code. The code is the first 16 hexadecimal digits of SHA-256 over UTF-8 `evergreen:v1:` plus the lowercased bundle ID or managed package ID. It allows matching known software and is **not** a guarantee of anonymity. App and package names, raw identifiers, installed versions, URLs, commands, paths and error text stay local. Both the app and background agent check the sharing preference before collection and submission. There is no local diagnostics backlog. The [maintenance workflow](AGENT_WORKFLOW.md#update-problem-triage) consumes aggregates only.
 
 ## Known limitations
 
