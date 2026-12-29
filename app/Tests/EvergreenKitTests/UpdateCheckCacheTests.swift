@@ -3,6 +3,14 @@ import Testing
 @testable import EvergreenKit
 
 struct UpdateCheckCacheTests {
+    @Test func metadataChecksRequireRevalidationEvenForRecentResponses() throws {
+        let url = try #require(URL(string: "https://example.com/releases"))
+        let request = URLRequest.updateMetadata(url, timeout: 12)
+        #expect(request.cachePolicy == .reloadRevalidatingCacheData)
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
+        #expect(request.timeoutInterval == 12)
+    }
+
     @Test func automaticCooldownSurvivesReloadAndEndsAtOneHour() async throws {
         let directory = temporaryURL()
         defer { try? FileManager.default.removeItem(at: directory) }

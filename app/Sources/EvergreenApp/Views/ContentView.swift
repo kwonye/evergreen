@@ -149,19 +149,16 @@ struct ContentView: View {
             switch model.selection ?? model.defaultUpdatesSection {
             case .all:
                 UpdatesView(model: model.updates, config: model.config, scope: .all,
-                            hasPackageManagers: model.hasPackageManagers,
                             activity: model.activity, busyReason: model.busyReason,
                             canEditConfig: model.canEditConfiguration,
                             pendingCombinedBatch: $model.pendingCombinedBatch)
             case .updates:
                 UpdatesView(model: model.updates, config: model.config, scope: .software,
-                            hasPackageManagers: model.hasPackageManagers,
                             activity: model.activity, busyReason: model.busyReason,
                             canEditConfig: model.canEditConfiguration,
                             pendingCombinedBatch: $model.pendingCombinedBatch)
             case .packages:
                 UpdatesView(model: model.updates, config: model.config, scope: .packages,
-                            hasPackageManagers: model.hasPackageManagers,
                             activity: model.activity, busyReason: model.busyReason,
                             canEditConfig: model.canEditConfiguration,
                             pendingCombinedBatch: $model.pendingCombinedBatch)

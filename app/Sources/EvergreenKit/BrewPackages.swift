@@ -58,8 +58,17 @@ struct BrewPackages: PackageManager {
         }
     }
 
+    func freshOffers() async throws -> [String: PackageOffer] {
+        // Request current API metadata while preserving Homebrew’s normal tap update policy.
+        try offers(environment: ["/usr/bin/env", "HOMEBREW_FORCE_API_AUTO_UPDATE=1", "HOMEBREW_API_AUTO_UPDATE_SECS=0"])
+    }
+
     func outdated() async throws -> [String: PackageOffer] {
-        let data = try json(["outdated", "--json=v2"])
+        try offers(environment: [])
+    }
+
+    private func offers(environment: [String]) throws -> [String: PackageOffer] {
+        let data = try json(["outdated", "--json=v2"], environment: environment)
         let lists: [(ManagedPackage.Kind, [[String: Any]])] = [
             (.formula, try rows(data, for: "formulae")), (.cask, try rows(data, for: "casks")),
         ]
@@ -83,8 +92,8 @@ struct BrewPackages: PackageManager {
         _ = try process.checked(command + flags + [package.name], 900)
     }
 
-    private func json(_ arguments: [String]) throws -> [String: Any] {
-        let output = try process.checked([executable] + arguments, 180)
+    private func json(_ arguments: [String], environment: [String] = []) throws -> [String: Any] {
+        let output = try process.checked(environment + [executable] + arguments, 180)
         guard let decoded = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
             throw EngineFailure("Homebrew returned invalid package data.")
         }

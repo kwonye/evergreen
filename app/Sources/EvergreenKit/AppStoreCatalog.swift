@@ -36,7 +36,7 @@ struct AppStoreCatalog: Sendable {
                 URLQueryItem(name: "id", value: ids[offset..<min(offset + 25, ids.count)].joined(separator: ",")),
             ]
             struct Response: Decodable { let results: [Listing] }
-            let request = URLRequest(url: endpoint.url!, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 12)
+            let request = URLRequest.updateMetadata(endpoint.url!, timeout: 12)
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                   let response = response as? HTTPURLResponse, response.statusCode == 200,
                   response.url?.host == "itunes.apple.com",
@@ -52,7 +52,7 @@ struct AppStoreCatalog: Sendable {
         guard id.wholeMatch(of: /[0-9]+/) != nil, let region = Locale.current.region?.identifier,
               region.wholeMatch(of: /[A-Za-z]{2}/) != nil,
               let url = URL(string: "https://apps.apple.com/\(region.lowercased())/app/id\(id)?platform=mac") else { return nil }
-        let request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 12)
+        let request = URLRequest.updateMetadata(url, timeout: 12)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url?.host == "apps.apple.com", http.url?.scheme == "https",

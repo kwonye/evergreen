@@ -646,7 +646,7 @@ struct UpdateCatalog: Sendable {
             do {
                 let installed = try manager.installed()
                 guard !installed.isEmpty else { continue }
-                let offers = try await manager.outdated()
+                let offers = try await apply ? manager.freshOffers() : manager.outdated()
                 results += try await scheduledPackages(installed, offers: offers, manager: manager, apply: apply, only: only)
             } catch is CancellationError {
                 throw CancellationError()
@@ -904,7 +904,7 @@ struct UpdateCatalog: Sendable {
         // Each package manager answers once for all of its packages.
         let neededManagers = Set(items.compactMap { $0.package?.manager })
         let packageOffers = Dictionary(uniqueKeysWithValues: packageManagers.filter { neededManagers.contains($0.id) }.map { manager in
-            (manager.id, Task.detached(priority: .utility) { try? await manager.outdated() })
+            (manager.id, Task.detached(priority: .utility) { try? await manager.freshOffers() })
         })
         defer {
             store?.cancel()

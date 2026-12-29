@@ -134,11 +134,15 @@ protocol PackageManager: Sendable {
     func installed() throws -> [ManagedPackage: InstalledPackage]
     /// Newer versions keyed by `ManagedPackage.offerID`. Packages left out are current.
     func outdated() async throws -> [String: PackageOffer]
+    /// Start a scan with fresh metadata. Per-item confirmation can reuse that metadata.
+    func freshOffers() async throws -> [String: PackageOffer]
     func upgrade(_ package: ManagedPackage, to version: String) throws
 }
 
 extension PackageManager {
     var installsExactVersion: Bool { true }
+
+    func freshOffers() async throws -> [String: PackageOffer] { try await outdated() }
 
     func verifies(_ installed: InstalledPackage, reached offer: String) -> Bool {
         if installed.versions.contains(offer) { return true }

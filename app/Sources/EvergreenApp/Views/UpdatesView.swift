@@ -7,7 +7,6 @@ struct UpdatesView: View {
     let model: UpdatesModel
     let config: ConfigModel
     let scope: UpdatesModel.Scope
-    var hasPackageManagers: Bool = false
     var activity: AppModel.Activity = .idle
     var busyReason: String? = nil
     var canEditConfig: Bool = true
@@ -19,6 +18,7 @@ struct UpdatesView: View {
     @State private var expandedIDs: Set<String> = []
     @State private var storeConfirmation: UpdateItem?
     @State private var batchConfirmation: BatchReviewContext?
+    @State private var awaitingBatchReview = false
 
     private enum UpdatesFilter: Hashable {
         case all, updates, apps, packages, appStore, current, manual
@@ -109,7 +109,7 @@ struct UpdatesView: View {
     }
 
     var body: some View {
-        let sections = isAll ? allSections : (isPackages ? packageSections : softwareSections)
+        let sections = resultSections
         let visibleSections = sections.filter { !$0.rows.isEmpty || ($0.headerAction != nil && search.isEmpty && filter == .all) }
         let hasRows = sections.contains { !$0.rows.isEmpty }
         let recent = model.recentUpdates(in: scope)
@@ -128,7 +128,7 @@ struct UpdatesView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        heroBanner(sections: sections)
+                        heroBanner
                         if !recent.isEmpty && search.isEmpty {
                             RecentUpdatesCard(entries: recent) {
                                 withAnimation(.easeInOut(duration: 0.16)) {
@@ -174,7 +174,9 @@ struct UpdatesView: View {
             refreshRunningApps()
             consumeCombinedBatchRequest()
         }
+        .onDisappear { awaitingBatchReview = false }
         .onChange(of: scope) {
+            awaitingBatchReview = false
             filter = .all
             expandedIDs.removeAll()
         }
@@ -226,41 +228,40 @@ struct UpdatesView: View {
             pendingCombinedBatch.wrappedValue = false
             return
         }
-        guard model.state == .loaded, model.canCheck else { return }
+        guard model.canCheck else { return }
         pendingCombinedBatch.wrappedValue = false
-        openCombinedBatchReview()
+        requestBatchReview(combined: true)
     }
 
-    private func openCombinedBatchReview() {
+    private var resultSections: [ResultSection] {
+        isAll ? allSections : (isPackages ? packageSections : softwareSections)
+    }
+
+    private func requestBatchReview(combined: Bool) {
         guard model.canCheck else { return }
-        refreshRunningApps()
-        if isAll {
-            let targets = model.batchCandidates(in: .all).map(withLiveRunningStatus)
-            guard !targets.isEmpty else { return }
+        awaitingBatchReview = true
+        model.startCheck {
+            guard awaitingBatchReview else { return }
+            awaitingBatchReview = false
+            refreshRunningApps()
+            let primary = model.batchCandidates(in: scope).map(withLiveRunningStatus)
+            let secondary = otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } ?? []
+            guard !primary.isEmpty || (combined && !secondary.isEmpty) else { return }
+            // The new check may have added or removed matches for the current search.
+            let visibleIDs = combined || search.isEmpty ? nil : Set(resultSections.flatMap { $0.rows.map(\.item.id) })
             batchConfirmation = BatchReviewContext(
-                primaryScope: .all,
-                primaryTargets: targets,
-                secondaryTargets: [],
-                visibleIDs: nil,
-                initiallyIncludeSecondary: false
+                primaryScope: scope,
+                primaryTargets: primary,
+                secondaryTargets: secondary,
+                visibleIDs: visibleIDs,
+                initiallyIncludeSecondary: combined && !secondary.isEmpty
             )
-            return
         }
-        let primary = model.batchCandidates(in: scope).map(withLiveRunningStatus)
-        let secondary = (hasPackageManagers ? otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } : nil) ?? []
-        guard !primary.isEmpty || !secondary.isEmpty else { return }
-        batchConfirmation = BatchReviewContext(
-            primaryScope: scope,
-            primaryTargets: primary,
-            secondaryTargets: secondary,
-            visibleIDs: nil,
-            initiallyIncludeSecondary: !secondary.isEmpty
-        )
     }
 
     // MARK: - Hero Banner
 
-    private func heroBanner(sections: [ResultSection]) -> some View {
+    private var heroBanner: some View {
         let batchCount = model.batchCandidates(in: scope).count
         let fraction = model.installingID != nil ? model.installProgress?.fractionCompleted : nil
         let showIndeterminateSpinner = model.isChecking || model.isEnablingStoreUpdates
@@ -352,24 +353,14 @@ struct UpdatesView: View {
                     .accessibilityIdentifier("\(accessibilityPrefix).check")
 
                     Button {
-                        let targets = model.batchCandidates(in: scope).map(withLiveRunningStatus)
-                        guard !targets.isEmpty else { return }
-                        let secondary = (hasPackageManagers ? otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } : nil) ?? []
-                        let visibleIDs = search.isEmpty ? nil : Set(sections.flatMap { $0.rows.map(\.item.id) })
-                        batchConfirmation = BatchReviewContext(
-                            primaryScope: scope,
-                            primaryTargets: targets,
-                            secondaryTargets: secondary,
-                            visibleIDs: visibleIDs,
-                            initiallyIncludeSecondary: false
-                        )
+                        requestBatchReview(combined: false)
                     } label: {
                         Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
                               systemImage: "arrow.down.circle.fill")
                     }
                     .buttonStyle(HeroButtonStyle(prominent: true))
-                    .disabled(!model.canCheck || batchCount == 0)
-                    .help(!model.canCheck ? (busyReason ?? "") : "")
+                    .disabled(!model.canCheck)
+                    .help(!model.canCheck ? (busyReason ?? "") : "Check for updates and review what to install")
                     .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
                 }
             }

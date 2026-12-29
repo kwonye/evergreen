@@ -116,7 +116,7 @@ struct ElectronUpdateFeed: Sendable {
     }
 
     private func downloadManifest(_ url: URL) async throws -> (Data, URL)? {
-        let request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
+        let request = URLRequest.updateMetadata(url)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 30
         configuration.httpShouldSetCookies = false

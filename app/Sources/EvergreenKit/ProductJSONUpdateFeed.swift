@@ -39,7 +39,7 @@ struct ProductJSONUpdateFeed: Sendable {
     }
 
     func check(installedVersion: String) async throws -> ReleaseProbeOutcome {
-        let request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
+        let request = URLRequest.updateMetadata(endpoint)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 30
         configuration.httpShouldSetCookies = false

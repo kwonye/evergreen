@@ -123,6 +123,39 @@ import Testing
         #expect(platform.events == ["inventory"])
     }
 
+    @Test(arguments: [("08:05", true), ("09:00", true), ("09:00", false)])
+    func scheduledRunRechecksAnAppDespiteARecentCurrentResult(time: String, catchUp: Bool) async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let config = root.appendingPathComponent("config.json")
+        let app = sample()
+        try Data("""
+        {"automatic_runs":true,"hour":8,"timezone":"UTC","catch_up_missed_runs":\(catchUp),
+         "restart_current":false,"apps":{"\(app.bundleID)":{"backend":"command","check":["/check"],"apply":["/apply"]}}}
+        """.utf8).write(to: config)
+        try FileManager.default.setAttributes([.modificationDate: date("2026-11-25T08:00:00Z")], ofItemAtPath: config.path)
+        let now = date("2026-11-26T\(time):00Z")
+        let client = EngineClient(configURL: config, stateDirectory: root)
+        let cached = UpdateItem(name: app.name, bundleID: app.bundleID, path: app.path,
+                                installedVersion: app.metadata.version, installedBuild: app.metadata.build,
+                                isRunning: true, isMacAppStoreApp: false, repository: nil, status: .current, action: nil)
+        let check = UpdateCheckCache(attemptedAt: now, checkedAt: now, items: [cached])
+        try await client.saveUpdateCheck(check, configFingerprint: client.updateConfigFingerprint())
+        let slot = ScheduleSlot(date: date("2026-11-26T08:00:00Z"), scope: .apps, automatic: catchUp)
+        let calls = OSAllocatedUnfairLock(initialState: [String]())
+        let runner = UpdaterProcess(searchPath: root.path) { args, _ in
+            if args.contains("--print-tickets") { return processOutput() }
+            calls.withLock { $0.append(contentsOf: args) }
+            return processOutput(stdout: #"{"state":"available","target_version":"2.0"}"#)
+        }
+        let engine = NativeEngine(configURL: config, stateDirectory: root, process: runner,
+                                  platform: FakePlatform([app]), isPresent: { true })
+        _ = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true,
+                                     scheduledFor: slot, now: { now })
+        #expect(calls.withLock { $0 } == ["/check", "/apply"])
+    }
+
     @Test(arguments: ScheduleScope.allCases)
     func missedMorningRunCatchesUpOnceWithTheSelectedScope(scope: ScheduleScope) async throws {
         let root = temporaryURL()
@@ -137,6 +170,7 @@ import Testing
         let state = root.appendingPathComponent("state")
         let version = OSAllocatedUnfairLock(initialState: "1.0")
         let upgrades = OSAllocatedUnfairLock(initialState: 0)
+        let refreshes = OSAllocatedUnfairLock(initialState: 0)
         let runner = UpdaterProcess(searchPath: root.path) { args, _ in
             let output: String
             switch args {
@@ -145,7 +179,8 @@ import Testing
             case [brew.path, "info", "--json=v2", "--installed"]:
                 let active = version.withLock { $0 }
                 output = #"{"formulae":[{"name":"example","installed":[{"version":"\#(active)"}]}],"casks":[]}"#
-            case [brew.path, "outdated", "--json=v2"]:
+            case freshBrewCheck(brew.path), [brew.path, "outdated", "--json=v2"]:
+                if args == freshBrewCheck(brew.path) { refreshes.withLock { $0 += 1 } }
                 output = #"{"formulae":[{"name":"example","current_version":"2.0"}],"casks":[]}"#
             case ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1", brew.path, "upgrade", "--formula", "example"]:
                 upgrades.withLock { $0 += 1 }
@@ -168,6 +203,7 @@ import Testing
         let later = try await engine.execute(.run, apply: true, due: true, now: { date("2026-11-26T09:30:00Z") })
         #expect(try JSONDecoder().decode(RunReport.self, from: later.data).status == "not_due")
         #expect(upgrades.withLock { $0 } == (scope == .apps ? 0 : 1))
+        #expect(refreshes.withLock { $0 } == (scope == .apps ? 0 : 1))
     }
 
     @Test func lockExcludesOtherRunsAndReportsArePrivate() throws {

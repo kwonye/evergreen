@@ -334,7 +334,7 @@ struct PackageManagersTests {
                 return self.output(root.appendingPathComponent("Caskroom").path)
             case [brew, "info", "--json=v2", "--installed"]:
                 return self.output(#"{"formulae":[{"name":"example","installed":[{"version":"\#(formula.withLock { $0 })"}]}],"casks":[]}"#)
-            case [brew, "outdated", "--json=v2"]:
+            case freshBrewCheck(brew), [brew, "outdated", "--json=v2"]:
                 return self.output(#"{"formulae":[{"name":"example","current_version":"2.0"}],"casks":[]}"#)
             case ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1", brew, "upgrade", "--formula", "example"]:
                 formula.withLock { $0 = "2.0" }

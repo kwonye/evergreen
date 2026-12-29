@@ -221,15 +221,20 @@ final class UpdatesModel {
     func requestInventory() { refreshQueue.request(.inventory) }
 
     func check() async {
-        guard canCheck, app.launchOptions.snapshotDirectory == nil else { return }
-        automaticChecksEnabled = true
-        error = nil
-        requestCheck()
-        await refreshIfNeeded()?.value
+        await startCheck()?.value
     }
 
     @discardableResult
-    func refreshIfNeeded() -> Task<Void, Never>? {
+    func startCheck(onSuccess: (() -> Void)? = nil) -> Task<Void, Never>? {
+        guard canCheck, app.launchOptions.snapshotDirectory == nil else { return nil }
+        automaticChecksEnabled = true
+        error = nil
+        requestCheck()
+        return refreshIfNeeded(onSuccess: onSuccess)
+    }
+
+    @discardableResult
+    func refreshIfNeeded(onSuccess: (() -> Void)? = nil) -> Task<Void, Never>? {
         guard let client = app.client,
               let job = refreshQueue.takeIfReady(automaticChecksEnabled && canCheck, at: Date()) else { return nil }
         // The app owns the task so leaving the pane doesn't cancel a refresh.
@@ -237,7 +242,13 @@ final class UpdatesModel {
         case .check:
             isChecking = true
             isCancellingCheck = false
-            let task = Task { await performCheck(client) }
+            let task = Task {
+                await performCheck(client)
+                // Capture the review before a queued inventory refresh can start.
+                guard !Task.isCancelled, app.client === client, canCheck, state == .loaded,
+                      checkedAt != nil, refreshQueue.pending != .check else { return }
+                onSuccess?()
+            }
             activeCheckTask = task
             return task
         case .inventory:

@@ -323,7 +323,7 @@ struct HomebrewCatalog: Sendable {
 
     static func fetch() async -> HomebrewCatalog? {
         let endpoint = URL(string: "https://formulae.brew.sh/api/cask.json")!
-        let request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
+        let request = URLRequest.updateMetadata(endpoint)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let response = response as? HTTPURLResponse, response.statusCode == 200,
               response.url?.scheme == "https", response.url?.host == endpoint.host else { return nil }

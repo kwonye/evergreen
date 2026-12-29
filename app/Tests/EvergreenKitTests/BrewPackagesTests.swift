@@ -3,6 +3,11 @@ import os
 import Testing
 @testable import EvergreenKit
 
+func freshBrewCheck(_ executable: String) -> [String] {
+    ["/usr/bin/env", "HOMEBREW_FORCE_API_AUTO_UPDATE=1",
+     "HOMEBREW_API_AUTO_UPDATE_SECS=0", executable, "outdated", "--json=v2"]
+}
+
 struct BrewPackagesTests {
     @Test func readsFormulaeAndCasksWithoutLosingTheirPackageType() throws {
         let process = UpdaterProcess { arguments, _ in
@@ -93,6 +98,7 @@ extension BrewPackagesTests {
         let config = root.appendingPathComponent("config.json")
         try Data(#"{"hour":0,"minute":0,"schedule_scope":"packages","automatic_runs":true}"#.utf8).write(to: config)
         let commands = OSAllocatedUnfairLock(initialState: [String]())
+        let refreshes = OSAllocatedUnfairLock(initialState: 0)
         let runner = UpdaterProcess(searchPath: root.path) { args, _ in
             let output: String
             switch args {
@@ -109,7 +115,11 @@ extension BrewPackagesTests {
                   {"token":"other","installed":"1","artifacts":[{"binary":["other"]},{"artifact":["Other.app"],"target":"/Applications/Other.app"}]}
                 ]}
                 """
-            case [brew.path, "outdated", "--json=v2"]:
+            case freshBrewCheck(brew.path), [brew.path, "outdated", "--json=v2"]:
+                if args == freshBrewCheck(brew.path) { refreshes.withLock { $0 += 1 } }
+                guard refreshes.withLock({ $0 }) > 0 else {
+                    return processOutput(stdout: #"{"formulae":[],"casks":[]}"#)
+                }
                 output = #"{"formulae":[],"casks":[{"name":"android-commandlinetools","current_version":"2"},{"name":"ngrok","current_version":"2"},{"name":"other","current_version":"2"}]}"#
             default:
                 #expect(Array(args.dropLast()) == ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1",
@@ -127,5 +137,6 @@ extension BrewPackagesTests {
         #expect(RunOutcome(report: report, exitCode: first.exitCode).scheduledReviewCount == 0)
         _ = try await engine.execute(.run, apply: true, due: true)
         #expect(commands.withLock { $0 } == ["android-commandlinetools", "ngrok"])
+        #expect(refreshes.withLock { $0 } == 1)
     }
 }

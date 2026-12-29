@@ -17,7 +17,7 @@ enum VendorUpdateFeed: Sendable {
         switch self {
         case .androidStudio:
             let endpoint = URL(string: "https://teamcity.jetbrains.com/guestAuth/repository/download/AndroidStudioReleasesList/.lastSuccessful/android-studio-releases-list.xml")!
-            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 20))
+            let (data, response) = try await URLSession.shared.data(for: .updateMetadata(endpoint, timeout: 20))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == endpoint else {
                 throw EngineFailure("Couldn’t load the Android Studio release list.")
             }
@@ -101,7 +101,7 @@ enum VendorUpdateFeed: Sendable {
     }
 
     private static func json(_ endpoint: URL) async throws -> [String: Any]? {
-        let request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
+        let request = URLRequest.updateMetadata(endpoint)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse, response.url?.scheme == "https",
               response.url?.host == endpoint.host else { throw EngineFailure("The update check returned an unexpected response.") }

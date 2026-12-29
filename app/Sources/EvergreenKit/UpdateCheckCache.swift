@@ -1,5 +1,15 @@
 import Foundation
 
+extension URLRequest {
+    /// A new availability check must contact the feed even when an earlier response
+    /// is still within its freshness lifetime. Servers can revalidate unchanged data.
+    static func updateMetadata(_ url: URL, timeout: TimeInterval = 15) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: timeout)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+}
+
 public struct UpdateCheckCache: Codable, Sendable {
     public static let automaticCooldown: TimeInterval = 3600
 

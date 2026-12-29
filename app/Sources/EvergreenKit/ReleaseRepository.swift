@@ -68,7 +68,7 @@ public struct ReleaseRepository: Sendable, Equatable {
 
     private func fetchJSON<T: Decodable>(path: String, as type: T.Type) async throws -> T? {
         let endpoint = URL(string: "https://api.github.com/repos/\(name)/\(path)")!
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15)
+        var request = URLRequest.updateMetadata(endpoint)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse, response.url?.scheme == "https",

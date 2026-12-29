@@ -66,14 +66,13 @@ struct MenuBarPanel: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                if batchUpdateCount > 0 {
-                    menuRow("Update All…", icon: "arrow.down.circle.fill", badge: batchUpdateCount, accent: true) {
-                        model.pendingCombinedBatch = true
-                        showWindow(model.defaultUpdatesSection)
-                    }
-                    .disabled(!model.updates.canCheck)
-                    .accessibilityIdentifier("menuBar.updateAll")
+                menuRow("Update All…", icon: "arrow.down.circle.fill",
+                        badge: batchUpdateCount > 0 ? batchUpdateCount : nil, accent: true) {
+                    model.pendingCombinedBatch = true
+                    showWindow(model.defaultUpdatesSection)
                 }
+                .disabled(!model.updates.canCheck)
+                .accessibilityIdentifier("menuBar.updateAll")
 
                 menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: totalPending > 0 ? totalPending : nil) {
                     showWindow(model.defaultUpdatesSection)
