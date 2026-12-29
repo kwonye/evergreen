@@ -12,7 +12,9 @@ import urllib.request
 HOME = Path.home() / ".config/evergreen-triage"
 HOG = Path.home() / ".local/bin/hog"
 REASONS = {"listing", "check", "missing", "manual", "install", "verify", "uncertain"}
-PACKAGES = {"brew", "npm", "pnpm", "yarn", "bun", "uv", "pipx", "cargo", "go", "composer"}
+JAVASCRIPT = {"npm", "pnpm", "yarn", "bun", "volta"}
+PACKAGES = JAVASCRIPT | {"brew", "uv", "pipx", "cargo", "go", "composer", "pip", "gem",
+                         "luarocks", "mise", "dotnet", "gh", "port"}
 ROUTES = PACKAGES | {"app", "app-store", "restart-only", "sparkle", "docker", "google", "microsoft", "release", "command"}
 QUERY = """
 SELECT properties.reason, properties.route, coalesce(properties.target, ''), properties.$app_version, count()
@@ -76,12 +78,14 @@ def public_catalog(routes):
             url = formula.get("urls", {}).get("stable", {}).get("url") or ""
             npm = re.match(r"https://registry\.npmjs\.org/((?:@[^/]+/)?[^/]+)/-/", url)
             repo = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/", url)
-            for manager in routes & {"npm", "pnpm", "bun", "yarn", "pipx", "uv", "cargo", "go"}:
+            for manager in (routes & PACKAGES) - {"brew", "composer", "gh"}:
                 add(manager + ":" + name)
-                if npm and manager in {"npm", "pnpm", "bun", "yarn"}:
+                if npm and manager in JAVASCRIPT:
                     add(manager + ":" + npm[1])
             if repo and "go" in routes:
                 add("go:github.com/" + repo[1])
+            if repo and "gh" in routes and "/gh-" in repo[1]:
+                add("gh:" + repo[1])
             if repo and "composer" in routes:
                 add("composer:" + repo[1])
     return catalog

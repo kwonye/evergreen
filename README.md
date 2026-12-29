@@ -24,7 +24,11 @@ Press **⌘1** to open **All Updates** (apps and packages together when a packag
 
 **Managed separately** lists recognized helpers, installers, and local development builds. When a helper matches one installed app or package, its row shows the result of that check. Only the app or package is included in **Update All…**.
 
-Evergreen can install compatible Sparkle and Electron releases, including ZIP-only Electron releases, and supports Google Updater and Microsoft AutoUpdate. **Packages** lists updates to command-line tools and packages installed with Homebrew (formulae and casks), npm, pnpm, Yarn Classic, Bun, uv, pipx, Cargo, Go or Composer. Evergreen finds these package managers on the same `PATH` as your login shell, including ones installed with nvm, Volta, mise or asdf. It updates global packages only, never a project’s dependencies, and leaves linked packages and pinned versions alone. System updates open **System Settings**. For eligible Mac App Store apps, you can opt in to installation in **Settings → Updates**. macOS may ask for administrator approval. Leave Docker Desktop updates off if you can’t interrupt its workloads.
+Evergreen can install compatible Sparkle and Electron releases, including ZIP-only Electron releases, and supports Google Updater and Microsoft AutoUpdate. System updates open **System Settings**. For eligible Mac App Store apps, you can opt in to installation in **Settings → Updates**. macOS may ask for administrator approval. Leave Docker Desktop updates off if you can’t interrupt its workloads.
+
+**Packages** finds package managers on your login shell’s `PATH`. It checks Homebrew formulae and casks, npm, pnpm, Yarn Classic, Bun, Volta packages, uv, pipx, pip user installs, RubyGems user installs, LuaRocks, Cargo, Go, Composer, mise global tools, .NET global tools, GitHub CLI extensions and active MacPorts ports. MacPorts upgrades stay in Terminal. See [package scope](docs/configuration.md#package-scope) for details.
+
+Evergreen leaves project dependencies and temporary runner caches alone. If you use `npx`, `bunx` or `uvx`, a tool appears here when you install it globally with a supported manager.
 
 In the menu bar, the Evergreen icon shows what’s running, when the last run started, or whether an update window was missed. From there, you can **Check for Other App Updates**, open **History** or **Settings…**, or select **Run Updates Now** when a missed run is available. **Quit Evergreen** is disabled while updates are being applied. Show or hide the icon in **Settings → General**.
 

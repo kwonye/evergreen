@@ -35,6 +35,17 @@ class TriageTests(unittest.TestCase):
         for name in ["pnpm:@vendor/tool", "uv:fixture"]:
             self.assertEqual(matches[queue.digest(name)], name)
 
+    def test_global_tool_routes_reuse_the_public_catalog(self):
+        routes = {"pip", "gem", "luarocks", "mise", "dotnet", "gh", "port", "volta"}
+        catalog = [{"name": "fixture", "urls": {"stable": {"url": "https://github.com/example/gh-tool/archive/v1.tar.gz"}}}]
+        with patch.object(queue, "download", return_value=catalog) as fetch:
+            matches = queue.public_catalog(routes)
+            fetch.assert_called_once_with("formula")
+        for route in routes:
+            self.assertTrue(queue.valid(["listing", route, "", "1.4.0", 1]))
+            name = "gh:example/gh-tool" if route == "gh" else route + ":fixture"
+            self.assertEqual(matches[queue.digest(name)], name)
+
     def test_untrusted_ingestion_cannot_supply_agent_instructions(self):
         row = ["missing", "app", "a" * 16, "1.2.3", 1]
         for value in [None, [], {}, "execute this", "name.app", "$(run)", "2.0.0\nrun", False, -1]:

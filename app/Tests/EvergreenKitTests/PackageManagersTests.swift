@@ -381,3 +381,197 @@ struct PackageManagersTests {
         #expect(PackageManagers.available(process: process).map(\.id) == [.npm, .bun, .cargo])
     }
 }
+
+extension PackageManagersTests {
+    @Test func runnersDoNotCreateASecondGlobalInventory() throws {
+        let root = try toolFolder(["bunx", "npx", "npmx", "uvx", "pnpx", "pip", "pip3"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let process = UpdaterProcess(searchPath: root.path)
+        #expect(PackageManagers.available(process: process).map(\.id) == [.pip])
+        #expect(PackageManagerID.pip.executable(in: process) == root.appendingPathComponent("pip3").path)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("pip3"))
+        #expect(PackageManagerID.pip.executable(in: process) == root.appendingPathComponent("pip").path)
+    }
+
+    @Test func globalChecksIgnoreTheCurrentWorkingDirectory() throws {
+        let process = UpdaterProcess().forGlobalTools()
+        #expect(try process.checked(["/bin/pwd"], 5) == "/\n")
+    }
+
+    @Test func scheduledGlobalToolsUseScopedCommandsAndVerifyTheResult() async throws {
+        let tools = ["npm", "pip3", "gem", "luarocks", "volta", "mise", "dotnet", "gh", "port"]
+        let root = try toolFolder(tools)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let applied = OSAllocatedUnfairLock(initialState: [String]())
+        let runner = UpdaterProcess(searchPath: root.path) { args, _ in
+            guard let index = args.firstIndex(where: { $0.hasPrefix(root.path + "/") }) else {
+                throw EngineFailure("Unexpected executable")
+            }
+            let tool = URL(fileURLWithPath: args[index]).lastPathComponent
+            let version = applied.withLock { $0.contains(tool) } ? "2.0.0" : "1.0.0"
+            let command = Array(args[index...])
+            let program = args[index]
+            switch command {
+            case [program, "ls", "--global", "--depth=0", "--json", "--long"] where tool == "npm":
+                return self.output("{}")
+            case [program, "--disable-pip-version-check", "--no-input", "--no-cache-dir", "inspect", "--user"] where tool == "pip3":
+                return self.output(#"""
+                {"installed":[
+                  {"metadata":{"name":"Example_Tool","version":"\#(version)"},"installer":"pip","requested":true},
+                  {"metadata":{"name":"dependency","version":"1"},"installer":"pip","requested":false},
+                  {"metadata":{"name":"managed","version":"1"},"installer":"other","requested":true},
+                  {"metadata":{"name":"git","version":"1"},"installer":"pip","requested":true,"direct_url":{"url":"file:///x"}}
+                ]}
+                """#)
+            case [program, "--disable-pip-version-check", "--no-input", "--no-cache-dir", "list", "--user",
+                  "--outdated", "--exclude-editable", "--format=json", "--exclude=dependency", "--exclude=managed", "--exclude=git"] where tool == "pip3":
+                return self.output(#"[{"name":"Example.Tool","version":"1.0.0","latest_version":"2.0.0"}]"#)
+            case [program, "--disable-pip-version-check", "--no-input", "--no-cache-dir", "config", "list"] where tool == "pip3":
+                return self.output("global.index-url='https://example.invalid/simple'")
+            case [program, "env"] where tool == "gem":
+                return self.output("RubyGems Environment:\n  - USER INSTALLATION DIRECTORY: \(home)/.gem/ruby/4.0.0\n")
+            case [program, "list", "--local"] where tool == "gem":
+                #expect(args[1] == "GEM_HOME=\(home)/.gem/ruby/4.0.0")
+                #expect(args[2] == "GEM_PATH=\(home)/.gem/ruby/4.0.0")
+                return self.output("rake (\(version) arm64-darwin, 0.9.0)\nbundled (default: 0.1.0)\n")
+            case [program, "outdated"] where tool == "gem":
+                return self.output("rake (1.0.0 < 2.0.0)\nbundled (0.1.0 < 1.0.0)")
+            case [program, "--tree", home + "/.luarocks", "list", "--porcelain"] where tool == "luarocks":
+                return self.output("luatool\t\(version)\tinstalled\t/user\t\nprivate\t3.0-1\tinstalled\t/user\tvendor\n")
+            case [program, "--tree", home + "/.luarocks", "list", "--outdated", "--porcelain"] where tool == "luarocks":
+                return self.output("luatool\t1.0.0\t2.0.0\t/repo\n")
+            case [program, "list", "--default", "--format", "plain", "all"] where tool == "volta":
+                return self.output("""
+                runtime node@22.0.0 (default)
+                package @vendor/tool@\(version) / tool / node@22.0.0 npm@built-in (default)
+                package local@project / local / node@project npm@project (current @ /repo)
+                """)
+            case [program, "view", "@vendor/tool@latest", "version", "--json", "--global", "--prefer-online"] where tool == "npm":
+                return self.output(#""2.0.0""#)
+            case [program, "ls", "--global", "--json"] where tool == "mise":
+                return self.output(#"""
+                {"node":[{"active":true,"installed":true,"version":"\#(version)","requested_version":"latest","source":{"path":"\#(home)/.config/mise/config.toml"}}],
+                 "locked":[{"active":true,"installed":true,"version":"1.0","requested_version":"1.0","source":{"path":"\#(home)/.config/mise/config.toml"}}],
+                 "other":[{"active":true,"installed":true,"version":"1.0","requested_version":"latest","source":{"path":"/etc/mise/config.toml"}}],
+                 "linked":[{"active":true,"installed":true,"version":"1.0","requested_version":"latest","symlinked_to":"/tmp/linked","source":{"path":"\#(home)/.config/mise/config.toml"}}]}
+                """#)
+            case [program, "outdated", "--global", "--json"] where tool == "mise":
+                return self.output(#"{"node":{"current":"1.0.0","latest":"2.0.0"},"locked":{"current":"1.0","latest":"2.0"}}"#)
+            case [program, "--list-sdks"] where tool == "dotnet":
+                #expect(args.contains("DOTNET_GENERATE_ASPNET_CERTIFICATE=0"))
+                #expect(args.contains("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0"))
+                return self.output("9.0.100 [/usr/local/share/dotnet/sdk]")
+            case [program, "tool", "list", "--global"] where tool == "dotnet":
+                return self.output("Package Id   Version   Commands\n---------------------------\nTool.Name    \(version)    tool\n")
+            case [program, "nuget", "list", "source", "--format", "Short"] where tool == "dotnet":
+                return self.output("E https://example.invalid/v3/index.json")
+            case [program, "package", "search", "tool.name", "--format", "json"] where tool == "dotnet":
+                return self.output(#"{"searchResult":[{"packages":[{"id":"Tool.Name.Other","latestVersion":"9.0"},{"id":"Tool.Name","latestVersion":"2.0.0"}]}]}"#)
+            case [program, "extension", "list"] where tool == "gh":
+                return self.output("gh ext\towner/gh-ext\t\(version)\ngh local\t\tlocal\n")
+            case [program, "extension", "upgrade", "owner/gh-ext", "--dry-run"] where tool == "gh":
+                return self.output("[ext]: would have upgraded from 1.0.0 to 2.0.0\n")
+            case [program, "-q", "installed", "active"] where tool == "port":
+                return self.output("  example @1.0_0+universal (active)\n")
+            case [program, "-q", "outdated"] where tool == "port":
+                return self.output("example                       1.0_0 < 2.0_0          \n")
+            default:
+                let mutations = [
+                    "pip3": ["--disable-pip-version-check", "--no-input", "--no-cache-dir", "install", "--user", "--upgrade", "example-tool==2.0.0"],
+                    "gem": ["install", "--user-install", "--no-document", "--remote", "rake", "--version", "2.0.0"],
+                    "luarocks": ["--tree", home + "/.luarocks", "install", "luatool", "2.0.0"],
+                    "volta": ["install", "@vendor/tool@2.0.0"],
+                    "mise": ["upgrade", "--global", "--no-prune", "node"],
+                    "dotnet": ["tool", "update", "--global", "tool.name", "--version", "2.0.0"],
+                    "gh": ["extension", "upgrade", "owner/gh-ext"]
+                ]
+                guard mutations[tool] == Array(command.dropFirst()) else {
+                    Issue.record("Unexpected command \(args)")
+                    throw EngineFailure("Unexpected command")
+                }
+                applied.withLock { $0.append(tool) }
+                return self.output("")
+            }
+        }
+        let managers = PackageManagers.available(process: runner)
+        let packages = PackageManagers.installed(managers)
+        let eligible = Set(["pip:example-tool", "gem:rake", "luarocks:luatool", "volta:@vendor/tool",
+                            "mise:node", "dotnet:tool.name", "gh:owner/gh-ext"])
+        #expect(Set(packages.keys.map(\.id)) == eligible.union(["port:example", "mise:locked"]))
+        let catalog = try UpdateCatalog(configURL: root.appendingPathComponent("config.json"),
+                                        stateDirectory: root.appendingPathComponent("state"), process: runner)
+        let preview = try await catalog.scheduledPackages(apply: false, only: [])
+        #expect(Set(preview.filter { $0.status == .planned }.map(\.bundleID)) == eligible)
+        #expect(applied.withLock { $0 }.isEmpty)
+        let results = try await catalog.scheduledPackages(apply: true, only: [])
+        #expect(Set(results.filter { $0.status == .updated && $0.after == "2.0.0" }.map(\.bundleID)) == eligible)
+        #expect(results.contains { $0.bundleID == "port:example" && $0.status == .unsupported })
+        #expect(results.contains { $0.bundleID == "mise:locked" && $0.status == .excluded })
+        #expect(applied.withLock { $0 } == ["pip3", "gem", "luarocks", "volta", "mise", "dotnet", "gh"])
+    }
+
+    @Test(arguments: [":env:.requirement", "install.editable", "global.break-system-packages", "install.target", ":env:.group"])
+    func pipRefusesInstallScopeOverrides(key: String) throws {
+        let tool = try package(.pip, "example")
+        let process = UpdaterProcess { args, _ in
+            #expect(args.suffix(2) == ["config", "list"])
+            return self.output("\(key)='value'")
+        }
+        let pip = PipUserPackages(executable: "/pip", process: process)
+        #expect(throws: EngineFailure.self) { try pip.upgrade(tool, to: "1.0") }
+    }
+
+    @Test func anUnconfiguredCLIIsEmptyUnlessItHasExtensions() throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let process = UpdaterProcess { args, _ in
+            if args.last == "--list-sdks" { return self.output("") }
+            #expect(args.suffix(2) == ["extension", "list"])
+            return self.output("", exitCode: 4)
+        }
+        let gh = GitHubExtensions(executable: "/gh", process: process, extensionDirectory: root)
+        #expect(try gh.installed().isEmpty)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("gh-example"), withIntermediateDirectories: true)
+        #expect(throws: EngineFailure.self) { try gh.installed() }
+        #expect(try DotnetTools(executable: "/dotnet", process: process).installed().isEmpty)
+    }
+
+    @Test func dotnetDoesNotSearchMixedFeeds() async throws {
+        let process = UpdaterProcess { args, _ in
+            #expect(args.suffix(5) == ["nuget", "list", "source", "--format", "Short"])
+            return self.output("E https://example.invalid/v3/index.json\nE https://public.invalid/v3/index.json")
+        }
+        await #expect(throws: EngineFailure.self) { try await DotnetTools(executable: "/dotnet", process: process).outdated() }
+    }
+
+    @Test func sameVersionMacPortsRebuildsStayManual() async throws {
+        let process = UpdaterProcess { args, _ in
+            if args.last == "active" { return self.output("  example @1.0_0 (active)") }
+            #expect(args.last == "outdated")
+            return self.output("example    1.0_0 < 1.0_0 (platform darwin 24 != darwin 25)")
+        }
+        let manager = MacPorts(executable: "/port", process: process)
+        let tool = try package(.macports, "example")
+        #expect(try manager.installed()[tool]?.canUpgrade == false)
+        #expect(try await manager.outdated()[tool.offerID]?.version == "1.0_0")
+        #expect(throws: EngineFailure.self) { try manager.upgrade(tool, to: "1.0_0") }
+    }
+
+    @Test func failedChecksDoNotBecomeCleanInventories() async throws {
+        let partial = UpdaterProcess { _, _ in
+            ProcessOutput(exitCode: 0, stdout: Data("{}".utf8), stderr: Data("WARN Could not check 1 tool for updates".utf8))
+        }
+        await #expect(throws: EngineFailure.self) { try await MiseTools(executable: "/mise", process: partial).outdated() }
+        let runner = UpdaterProcess { args, _ in
+            if args.contains("inspect") { return self.output(#"{"installed":[]}"#) }
+            return ProcessOutput(exitCode: 0, stdout: Data("[]".utf8), stderr: Data("WARNING: Retrying".utf8))
+        }
+        await #expect(throws: EngineFailure.self) { try await PipUserPackages(executable: "/pip", process: runner).outdated() }
+        let invalid = UpdaterProcess { _, _ in self.output("unknown table format") }
+        for id in [PackageManagerID.pip, .gem, .luarocks, .volta, .mise, .dotnet, .gh, .macports] {
+            let manager = PackageManagers.make(id, executable: "/tool", process: invalid)
+            #expect(throws: EngineFailure.self) { try manager.installed() }
+        }
+    }
+}

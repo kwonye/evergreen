@@ -5,6 +5,7 @@ import os
 /// The order of the cases is the order the Packages pane and scheduled runs use.
 public enum PackageManagerID: String, CaseIterable, Sendable, Codable {
     case homebrew = "brew", npm, pnpm, yarn, bun, uv, pipx, cargo, go, composer
+    case pip, gem, luarocks, volta, mise, dotnet, gh, macports = "port"
 
     public var title: String {
         switch self {
@@ -18,11 +19,31 @@ public enum PackageManagerID: String, CaseIterable, Sendable, Codable {
         case .cargo: "Cargo"
         case .go: "Go"
         case .composer: "Composer"
+        case .pip: "pip"
+        case .gem: "RubyGems"
+        case .luarocks: "LuaRocks"
+        case .volta: "Volta"
+        case .mise: "mise"
+        case .dotnet: ".NET"
+        case .gh: "GitHub CLI"
+        case .macports: "MacPorts"
         }
     }
 
-    /// The command Evergreen looks for on the search path.
-    var executableName: String { self == .homebrew ? "brew" : rawValue }
+    func executable(in process: UpdaterProcess) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if self == .pip {
+            // Pick one interpreter. Don't launch Apple's developer-tools installer shim.
+            for name in ["pip3", "pip"] {
+                if let path = process.executable(named: name), path != "/usr/bin/pip3" { return path }
+            }
+            return nil
+        }
+        let path = process.executable(named: rawValue)
+        if self == .gem, path == "/usr/bin/gem",
+           !FileManager.default.fileExists(atPath: home.appendingPathComponent(".gem/ruby").path) { return nil }
+        return path
+    }
 
     var pinnedDetail: String { "Pinned in \(title)." }
 }
@@ -59,11 +80,18 @@ public struct ManagedPackage: Hashable, Sendable {
     public var sourceLabel: String {
         switch manager {
         case .homebrew: kind == .cask ? "Homebrew Cask" : "Homebrew Formula"
-        case .npm, .pnpm, .yarn, .bun, .composer: "\(manager.title) global package"
+        case .npm, .pnpm, .yarn, .bun, .composer, .volta: "\(manager.title) global package"
         case .uv: "uv tool"
         case .pipx: "pipx app"
         case .cargo: "Cargo crate"
         case .go: "Go program"
+        case .pip: "pip user package"
+        case .gem: "RubyGems user gem"
+        case .luarocks: "LuaRocks user rock"
+        case .mise: "mise global tool"
+        case .dotnet: ".NET global tool"
+        case .gh: "GitHub CLI extension"
+        case .macports: "MacPorts port"
         }
     }
 
@@ -88,10 +116,16 @@ public struct ManagedPackage: Hashable, Sendable {
         switch manager {
         case .homebrew:
             return name.wholeMatch(of: /(?:[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\/)?[a-z0-9][a-z0-9@+_.-]*/) != nil
-        case .npm, .pnpm, .yarn, .bun:
+        case .npm, .pnpm, .yarn, .bun, .volta:
             return name.wholeMatch(of: /(?:@[A-Za-z0-9][A-Za-z0-9._~-]*\/)?[A-Za-z0-9][A-Za-z0-9._~-]*/) != nil
-        case .uv, .pipx:
+        case .uv, .pipx, .pip, .gem, .luarocks, .dotnet:
             return name.wholeMatch(of: /[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?/) != nil
+        case .macports:
+            return name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._+-]*/) != nil
+        case .gh:
+            return name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9-]*\/gh-[A-Za-z0-9][A-Za-z0-9._-]*/) != nil
+        case .mise:
+            return name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]*/) != nil
         case .cargo:
             return name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_-]*/) != nil
         case .go:
@@ -158,7 +192,7 @@ enum PackageManagers {
             if id == .homebrew {
                 return (homebrew ?? process.executable(named: "brew")).map { BrewPackages(executable: $0, process: process) }
             }
-            guard let executable = process.executable(named: id.executableName) else { return nil }
+            guard let executable = id.executable(in: process) else { return nil }
             return make(id, executable: executable, process: process)
         }
     }
@@ -175,6 +209,14 @@ enum PackageManagers {
         case .cargo: CargoCrates(executable: executable, process: process)
         case .go: GoPrograms(executable: executable, process: process)
         case .composer: ComposerPackages(executable: executable, process: process)
+        case .pip: PipUserPackages(executable: executable, process: process.forGlobalTools())
+        case .gem: UserGems(executable: executable, process: process.forGlobalTools())
+        case .luarocks: UserRocks(executable: executable, process: process.forGlobalTools())
+        case .volta: VoltaPackages(executable: executable, process: process.forGlobalTools())
+        case .mise: MiseTools(executable: executable, process: process.forGlobalTools())
+        case .dotnet: DotnetTools(executable: executable, process: process.forGlobalTools())
+        case .gh: GitHubExtensions(executable: executable, process: process.forGlobalTools())
+        case .macports: MacPorts(executable: executable, process: process.forGlobalTools())
         }
     }
 

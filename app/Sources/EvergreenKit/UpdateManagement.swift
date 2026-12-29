@@ -81,7 +81,7 @@ enum UpdateManagement: Sendable, Equatable {
     func matches(_ item: UpdateItem) -> Bool {
         switch self {
         case .package(let name, let version):
-            if let package = item.package, [.npm, .pnpm, .yarn, .bun].contains(package.manager) {
+            if let package = item.package, [.npm, .pnpm, .yarn, .bun, .volta].contains(package.manager) {
                 package.name == name && item.installedVersion == version && item.path == nil
             } else {
                 false

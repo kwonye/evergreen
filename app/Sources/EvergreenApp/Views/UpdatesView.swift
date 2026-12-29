@@ -126,7 +126,7 @@ struct UpdatesView: View {
                         } else if isPackages && scopedItems.isEmpty {
                             EvergreenCard {
                                 ContentUnavailableView("No Packages", systemImage: "shippingbox",
-                                                       description: Text("Packages installed globally with Homebrew, npm, pnpm, Yarn, Bun, uv, pipx, Cargo, Go, or Composer appear here."))
+                                                       description: Text("Globally installed packages and tools appear here. Project dependencies and temporary downloads are excluded."))
                                     .padding(.vertical, 44)
                                     .frame(maxWidth: .infinity)
                             }

@@ -30,7 +30,7 @@ public actor EngineClient {
     /// for the login shell's PATH, so the main actor uses `packageManagersAvailable()` instead.
     public static var hasPackageManagers: Bool {
         let process = UpdaterProcess.forGUI()
-        return PackageManagerID.allCases.contains { process.executable(named: $0.executableName) != nil }
+        return PackageManagerID.allCases.contains { $0.executable(in: process) != nil }
     }
 
     public static func packageManagersAvailable() async -> Bool {

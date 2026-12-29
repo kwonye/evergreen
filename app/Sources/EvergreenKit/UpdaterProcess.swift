@@ -17,15 +17,34 @@ struct UpdaterTimeout: LocalizedError {
 struct UpdaterProcess: Sendable {
     private static let inherited = ProcessInfo.processInfo.environment
     private static let defaultPath = "/usr/bin:/bin:/usr/sbin:/sbin"
-    var searchPath = Self.inherited["PATH"] ?? Self.defaultPath
-    var run: @Sendable ([String], TimeInterval) throws -> ProcessOutput = { try Self.execute($0, $1, environment: Self.inherited) }
+    typealias Runner = @Sendable ([String], TimeInterval) throws -> ProcessOutput
+    var searchPath: String
+    private let runner: Runner?
+    private var environment = Self.inherited
+    private var directory: URL?
+
+    init(searchPath: String = Self.inherited["PATH"] ?? Self.defaultPath, run: Runner? = nil) {
+        self.searchPath = searchPath
+        runner = run
+    }
+
+    func run(_ argv: [String], _ timeout: TimeInterval) throws -> ProcessOutput {
+        if let runner { return try runner(argv, timeout) }
+        return try Self.execute(argv, timeout, environment: environment, directory: directory)
+    }
+
+    /// Never let a repository's local configuration select a toolchain, plugin or registry.
+    func forGlobalTools() -> Self {
+        var copy = self
+        copy.directory = URL(fileURLWithPath: "/", isDirectory: true)
+        copy.environment["PWD"] = "/"
+        return copy
+    }
 
     static func forGUI() -> UpdaterProcess {
-        var environment = inherited
-        let path = guiSearchPath
-        environment["PATH"] = path
-        let configuredEnvironment = environment
-        return UpdaterProcess(searchPath: path) { try Self.execute($0, $1, environment: configuredEnvironment) }
+        var process = UpdaterProcess(searchPath: guiSearchPath)
+        process.environment["PATH"] = guiSearchPath
+        return process
     }
 
     /// Apps opened from Finder get a minimal PATH. Package managers installed by nvm, Bun, Cargo and similar
@@ -33,9 +52,9 @@ struct UpdaterProcess: Sendable {
     /// usual install locations in case the shell couldn't answer.
     private static let guiSearchPath: String = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let standard = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        let standard = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/opt/local/bin", "/usr/local/share/dotnet"]
             + [".bun/bin", ".cargo/bin", ".local/bin", "Library/pnpm", ".volta/bin", "go/bin", ".composer/vendor/bin",
-               ".local/share/mise/shims", ".asdf/shims"].map { home + "/" + $0 }
+               ".local/share/mise/shims", ".asdf/shims", ".dotnet", ".luarocks/bin"].map { home + "/" + $0 }
         let current = (inherited["PATH"] ?? defaultPath).components(separatedBy: ":")
         return searchPath(shell: loginShellPath(), inherited: current, standard: standard)
     }()
@@ -79,7 +98,7 @@ struct UpdaterProcess: Sendable {
             .first { FileManager.default.isExecutableFile(atPath: $0) && isFile($0) }
     }
 
-    private static func execute(_ argv: [String], _ timeout: TimeInterval, environment: [String: String]) throws -> ProcessOutput {
+    private static func execute(_ argv: [String], _ timeout: TimeInterval, environment: [String: String], directory: URL? = nil) throws -> ProcessOutput {
         let executable = URL(fileURLWithPath: argv[0])
         let name = executable.lastPathComponent
         let storage = FileManager.default.temporaryDirectory.appendingPathComponent("evergreen-\(UUID().uuidString)")
@@ -95,6 +114,7 @@ struct UpdaterProcess: Sendable {
         child.executableURL = executable
         child.arguments = Array(argv.dropFirst())
         child.environment = environment
+        if let directory { child.currentDirectoryURL = directory }
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = out
         child.standardError = err
