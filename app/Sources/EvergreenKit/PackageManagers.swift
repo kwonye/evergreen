@@ -136,6 +136,15 @@ public struct ManagedPackage: Hashable, Sendable {
         }
     }
 
+    func acceptsOfferVersion(_ version: String) -> Bool {
+        // Homebrew upgrades a cask by name. Its version can include separate
+        // build fields, all of which must still match after installation.
+        guard kind == .cask else { return Self.isValidVersion(version) }
+        guard version.count <= 128 else { return false }
+        let fields = version.split(separator: ",", omittingEmptySubsequences: false)
+        return fields.first != "latest" && fields.first != "HEAD" && fields.allSatisfy { Self.isValidVersion(String($0)) }
+    }
+
     /// Versions are passed to package managers as `name@version`, so they must not carry options or ranges.
     static func isValidVersion(_ version: String) -> Bool {
         version.count <= 128 && version.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9.+_-]*/) != nil

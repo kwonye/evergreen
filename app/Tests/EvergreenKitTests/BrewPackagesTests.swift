@@ -37,8 +37,22 @@ struct BrewPackagesTests {
         #expect(ManagedPackage(name: "--force", kind: .formula) == nil)
     }
 
-    @Test(arguments: [true, false])
-    func scopedFormulaUpgradeRequiresInstalledVersionToChange(installsOffer: Bool) async throws {
+    @Test func onlyCasksAcceptCommaSeparatedVersionFields() throws {
+        let cask = try #require(ManagedPackage(name: "example", kind: .cask))
+        let formula = try #require(ManagedPackage(name: "example", kind: .formula))
+        let tool = try #require(ManagedPackage(manager: .npm, name: "example"))
+        let version = "2.0,build2,a"
+        #expect(cask.acceptsOfferVersion(version))
+        #expect(!formula.acceptsOfferVersion(version))
+        #expect(!tool.acceptsOfferVersion(version))
+        for invalid in ["", ",1", "1,", "1,,2", "1,--flag", "1,a/b", "1,2 3", "latest,1", "HEAD,2",
+                        "1," + String(repeating: "a", count: 127)] {
+            #expect(!cask.acceptsOfferVersion(invalid))
+        }
+    }
+
+    @Test(arguments: [ManagedPackage.Kind.formula, .cask], [true, false])
+    func scopedUpgradeRequiresCompleteOfferedVersion(kind: ManagedPackage.Kind, installsOffer: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -48,7 +62,9 @@ struct BrewPackagesTests {
         let config = root.appendingPathComponent("config.json")
         try Data("{}".utf8).write(to: config)
         let state = root.appendingPathComponent("state", isDirectory: true)
-        let version = OSAllocatedUnfairLock(initialState: "1.0")
+        let original = kind == .cask ? "1.0,build1,a" : "1.0"
+        let offer = kind == .cask ? "2.0,build2,a" : "2.0"
+        let version = OSAllocatedUnfairLock(initialState: original)
         let commands = OSAllocatedUnfairLock(initialState: [[String]]())
         let runner = UpdaterProcess(searchPath: root.path) { arguments, _ in
             let output: String
@@ -57,31 +73,38 @@ struct BrewPackagesTests {
                 output = root.appendingPathComponent("Caskroom").path
             case [executable.path, "info", "--json=v2", "--installed"]:
                 let installed = version.withLock { $0 }
-                output = #"{"formulae":[{"name":"example","installed":[{"version":"\#(installed)"}]}],"casks":[]}"#
+                if kind == .cask {
+                    output = #"{"formulae":[],"casks":[{"token":"example","installed":"\#(installed)","artifacts":[{"binary":["example"]}]}]}"#
+                } else {
+                    output = #"{"formulae":[{"name":"example","installed":[{"version":"\#(installed)"}]}],"casks":[]}"#
+                }
             case [executable.path, "outdated", "--json=v2"]:
-                output = #"{"formulae":[{"name":"example","current_version":"2.0","pinned":false}],"casks":[]}"#
+                let list = kind == .cask ? "casks" : "formulae"
+                let empty = kind == .cask ? "formulae" : "casks"
+                output = #"{"\#(list)":[{"name":"example","current_version":"\#(offer)","pinned":false}],"\#(empty)":[]}"#
             default:
                 commands.withLock { $0.append(arguments) }
-                if installsOffer { version.withLock { $0 = "2.0" } }
+                if installsOffer { version.withLock { $0 = offer } }
+                else if kind == .cask { version.withLock { $0 = "2.0,build3,a" } }
                 output = ""
             }
             return ProcessOutput(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
         }
-        let package = try #require(ManagedPackage(name: "example", kind: .formula))
+        let package = try #require(ManagedPackage(name: "example", kind: kind))
         let item = UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
-                              installedVersion: "1.0", isRunning: false, isMacAppStoreApp: false, repository: nil,
-                              status: .available, action: .install, offeredVersion: "2.0")
+                              installedVersion: original, isRunning: false, isMacAppStoreApp: false, repository: nil,
+                              status: .available, action: .install, offeredVersion: offer)
         let catalog = try UpdateCatalog(configURL: config, stateDirectory: state, process: runner)
         if installsOffer {
             let result = try await catalog.install(item)
             #expect(result.status == .current)
-            #expect(result.installedVersion == "2.0")
+            #expect(result.installedVersion == offer)
         } else {
             await #expect(throws: EngineFailure.self) { try await catalog.install(item) }
         }
-        #expect(commands.withLock { $0 } == [
-            ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1", executable.path, "upgrade", "--formula", "example"]
-        ])
+        let flags = kind == .cask ? ["--cask", "--no-quit"] : ["--formula"]
+        let command = ["/usr/bin/env", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_AUTO_UPDATE=1", executable.path, "upgrade"]
+        #expect(commands.withLock { $0 } == [command + flags + ["example"]])
         let report = try JSONDecoder().decode(RunReport.self, from: NativeState(directory: state).status())
         #expect(report.results.first?.status == (installsOffer ? .updated : .failed))
     }
