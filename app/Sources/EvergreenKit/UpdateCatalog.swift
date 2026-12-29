@@ -479,7 +479,8 @@ struct UpdateCatalog: Sendable {
 
     /// The scheduler holds the run lock. Running Sparkle apps are handled by
     /// UpdateCoordinator with the original process identities from inventory.
-    func scheduledReleases(_ installed: [ManagedApp], only: Set<String>, problems: UpdateProblems? = nil) async throws -> [AppOutcome] {
+    func scheduledReleases(_ installed: [ManagedApp], only: Set<String>, problems: UpdateProblems? = nil,
+                           fetchCatalog: @Sendable () async -> HomebrewCatalog? = HomebrewCatalog.fetch) async throws -> [AppOutcome] {
         let eligible = installed.filter { app in
             (only.isEmpty || only.contains(app.bundleID)) && !app.isProtected && !config.whitelisted(app.bundleID) &&
                 registry.casks[app.path] == nil && !app.metadata.hints.contains("app-store") &&
@@ -503,7 +504,7 @@ struct UpdateCatalog: Sendable {
             guard case .releases(let sources) = $0.route else { return false }
             return sources.contains(where: \.isPublicCatalog)
         }) {
-            publicCatalog = await HomebrewCatalog.fetch()
+            publicCatalog = await fetchCatalog()
         } else {
             publicCatalog = nil
         }
@@ -530,12 +531,21 @@ struct UpdateCatalog: Sendable {
                     for: app,
                     installedVersion: installedVersion
                 ) { publicCatalog }
-                guard let release = resolved?.release, let comparison = release.compare(to: app.metadata.version) else {
+                guard let release = resolved?.release, let comparison = release.compare(to: installedVersion) else {
                     failure.status = .unsupported
                     if app.processes.isEmpty { problems?.scheduled(failure) }
                     continue
                 }
-                guard comparison == .orderedDescending else { continue }
+                guard comparison == .orderedDescending else {
+                    // Keep a successful check out of the unsupported fallback. Leave
+                    // explicit restart-only requests to the running-app coordinator.
+                    if !app.processes.isEmpty, !config.restartUnmanaged {
+                        var current = AppOutcome(app: app, status: .current, detail: "No newer release was found.")
+                        current.backend = UpdateBackend.Kind.release.rawValue
+                        outcomes.append(current)
+                    }
+                    continue
+                }
                 let current = try fingerprinted(app)
                 guard let staged = try await prepareRelease(release, for: current) else {
                     throw UpdateRequiresApp()
