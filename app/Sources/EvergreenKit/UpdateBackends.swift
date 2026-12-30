@@ -235,12 +235,12 @@ struct BackendRegistry: Sendable {
         return bundled.flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
     }
 
-    init(process: UpdaterProcess, config: EngineConfiguration, includeBundledSparkle: Bool = false) {
+    init(process: UpdaterProcess, config: EngineConfiguration, includeBundledSparkle: Bool = false, resolveCaskroom: Bool = false) {
         self.process = process
         self.config = config
         self.includeBundledSparkle = includeBundledSparkle
         brew = process.executable(named: "brew")
-        casks = brew.map { Self.installedCasks(brew: $0, process: includeBundledSparkle ? process : nil) } ?? [:]
+        casks = brew.map { Self.installedCasks(brew: $0, process: includeBundledSparkle || resolveCaskroom ? process : nil) } ?? [:]
     }
 
     func discoverGoogleApps() -> [String: String] {
@@ -390,26 +390,98 @@ struct BackendRegistry: Sendable {
         return args
     }
 
+    func confirmConfiguration(for app: ManagedApp, at configURL: URL?) throws {
+        guard let configURL else { return }
+        guard let current = try? EngineConfiguration(url: configURL),
+              !current.whitelisted(app.bundleID), current.apps[app.bundleID] == config.apps[app.bundleID],
+              current.repositories[app.bundleID] == config.repositories[app.bundleID],
+              current.electronFeeds[app.bundleID] == config.electronFeeds[app.bundleID],
+              current.sparkleCLI == config.sparkleCLI,
+              !app.metadata.hints.contains("app-store") || current.directAppStoreUpdates == config.directAppStoreUpdates else {
+            throw EngineFailure("Update settings changed. Check for updates again.")
+        }
+    }
+
+    func confirmBundleRoute(for app: ManagedApp, using backend: UpdateBackend?) throws {
+        let current = try BundleMetadata.read(app.path, observed: app.processes.map(\.executable))
+        let info = try BundleMetadata.info(app.path)
+        let changed = EngineFailure("This app changed. Check for updates again.")
+        guard !current.fingerprint.isEmpty, current.fingerprint == app.metadata.fingerprint,
+              current.version == app.metadata.version, current.build == app.metadata.build,
+              current.hints == app.metadata.hints, current.executable == app.metadata.executable,
+              info["CFBundleIdentifier"] as? String == app.bundleID else { throw changed }
+        guard let backend, backend.kind == .sparkle else { return }
+        // Some apps choose their feed in code. A stable channel can disappear without SUFeedURL changing.
+        let live = try self.backend(for: app)
+        guard live.kind == .sparkle, live.executable == backend.executable,
+              live.bundleFeed == backend.bundleFeed, live.sparkleFeed == backend.sparkleFeed else { throw changed }
+    }
+
+    static let ownershipUnavailable = EngineFailure("Evergreen couldn’t confirm how this app is managed. Check for updates again.")
+
+    /// Only discovery can use the conventional location as a fallback. Missing evidence
+    /// and conflicting registrations must never confirm that an app is unmanaged.
+    func confirmCaskOwnership(of path: String, using backend: UpdateBackend? = nil) throws {
+        try Task.checkCancellation()
+        let changed = EngineFailure("This app changed. Check for updates again.")
+        guard process.executable(named: "brew") == brew else { throw changed }
+        guard let brew else { return }
+        let root = Self.caskroom(brew: brew, process: process)
+        try Task.checkCancellation()
+        guard let root else { throw Self.ownershipUnavailable }
+        let live = Self.caskInventory(at: root)
+        try Task.checkCancellation()
+        let reviewed = casks[path]
+        guard live.complete else { throw Self.ownershipUnavailable }
+        guard live.owners[path] == reviewed.map({ Set([$0]) }) else { throw changed }
+        if let backend, backend.kind == .homebrew {
+            guard reviewed == backend.identifier,
+                  live.owners.values.count(where: { $0.contains(backend.identifier) }) == 1 else { throw changed }
+        }
+    }
+
+    private static func caskroom(brew: String, process: UpdaterProcess?) -> URL? {
+        guard let path = try? process?.checked([brew, "--caskroom"], 15).trimmingCharacters(in: .whitespacesAndNewlines),
+              path.hasPrefix("/"), path != "/", path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
     static func installedCasks(brew: String, process: UpdaterProcess?) -> [String: String] {
         let base = URL(fileURLWithPath: brew).resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
         let prefix = base.lastPathComponent == "Homebrew" ? base.deletingLastPathComponent() : base
-        let reported = try? process?.checked([brew, "--caskroom"], 15).trimmingCharacters(in: .whitespacesAndNewlines)
-        let root = reported.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? prefix.appendingPathComponent("Caskroom")
+        let root = caskroom(brew: brew, process: process) ?? prefix.appendingPathComponent("Caskroom")
+        return caskInventory(at: root).owners.compactMapValues { $0.count == 1 ? $0.first : nil }
+    }
+
+    private static func caskInventory(at root: URL) -> (owners: [String: Set<String>], complete: Bool) {
+        var complete = true
         func children(_ url: URL) -> [URL] {
-            ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [])
-                .sorted { $0.path < $1.path }
+            do {
+                return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                // A fresh installation can have no casks, and not every version has JSON metadata.
+                return []
+            } catch {
+                complete = false
+                return []
+            }
         }
         var casks: [String: Set<String>] = [:]
-        for cask in children(root) {
-            let metadata = children(cask.appendingPathComponent(".metadata")).flatMap(children)
-            for version in metadata {
+        for cask in children(root) where cask.hasDirectoryPath {
+            let metadata = children(cask.appendingPathComponent(".metadata")).filter(\.hasDirectoryPath).flatMap(children)
+            for version in metadata where version.hasDirectoryPath {
                 for file in children(version.appendingPathComponent("Casks")) where file.pathExtension == "json" {
                     guard let raw = try? Data(contentsOf: file),
                           let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                          let artifacts = object["artifacts"] as? [[String: Any]] else { continue }
-                    for artifact in artifacts {
-                        guard let app = artifact["app"] as? [Any], let name = app.first as? String else { continue }
+                          let artifacts = object["artifacts"] as? [[String: Any]] else {
+                        complete = false
+                        continue
+                    }
+                    for artifact in artifacts where artifact["app"] != nil {
+                        guard let app = artifact["app"] as? [Any], let name = app.first as? String, !name.isEmpty else {
+                            complete = false
+                            continue
+                        }
                         let options = app.dropFirst().first as? [String: Any]
                         let destination = options?["target"] as? String ?? artifact["target"] as? String ?? name
                         let path = destination.hasPrefix("/") ? destination : "/Applications/" + destination
@@ -419,6 +491,6 @@ struct BackendRegistry: Sendable {
                 }
             }
         }
-        return casks.compactMapValues { $0.count == 1 ? $0.first : nil }
+        return (casks, complete)
     }
 }

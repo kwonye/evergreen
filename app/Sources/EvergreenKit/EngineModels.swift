@@ -197,6 +197,7 @@ public struct RunResult: Decodable, Sendable, Hashable, Identifiable {
     public let path: String
     public let isProtected: Bool
     let originalLaunches: [Double]
+    let previewID: String?
     public let before: String
     public let after: String
     public let beforeBuild: String
@@ -214,7 +215,7 @@ public struct RunResult: Decodable, Sendable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case bundleID = "bundle_id", name, status, backend, before, after
         case beforeBuild = "before_build", afterBuild = "after_build", updateOutcome = "update_outcome"
-        case path, protected, originalLaunches = "original_launches"
+        case path, protected, originalLaunches = "original_launches", previewID = "preview_id"
         case detail, oldPIDs = "old_pids", newPIDs = "new_pids", verification
     }
 
@@ -224,6 +225,7 @@ public struct RunResult: Decodable, Sendable, Hashable, Identifiable {
         name = c.value(.name, default: bundleID)
         path = c.value(.path, default: "")
         originalLaunches = c.value(.originalLaunches, default: [])
+        previewID = try? c.decode(String.self, forKey: .previewID)
         status = c.value(.status, default: ResultStatus(rawValue: "unknown"))
         backend = c.value(.backend, default: "")
         before = c.value(.before, default: "")

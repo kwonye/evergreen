@@ -232,7 +232,7 @@ struct UpdatesView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("Evergreen will refresh the App Store listing and update \(item.name). macOS handles authorization.")
+            Text("The App Store lists version \(item.offeredVersion) for \(item.name). Evergreen will check again before updating. macOS may ask for administrator approval.\n\n\(UpdateRowPresentation.storeVersionNotice)")
         }
         .sheet(item: $batchConfirmation) { selection in
             UpdateBatchReview(model: model, busyReason: busyReason, review: selection)
@@ -990,7 +990,7 @@ private struct UpdateCardRow: View {
 
                             VersionDiffView(
                                 installed: item.installedVersion,
-                                offered: (item.status == .available || item.status == .newerRelease) ? item.offeredVersion : nil,
+                                offered: item.displayedOffer,
                                 prefix: item.path == nil ? item.package?.kindTitle : nil
                             )
 
@@ -1256,14 +1256,16 @@ private struct UpdateCardRow: View {
                 .background(EvergreenTheme.accent.opacity(0.11), in: Capsule())
             } else if isDirectUpgrade, let title = presentation.actionTitle {
                 let buttonTitle = (item.action == .install && isAnotherInstalling) ? "Queue" : title
+                let notice = item.usesStoreInstaller ? UpdateRowPresentation.storeVersionNotice : ""
                 Button(action: activate) {
                     Text(buttonTitle)
                         .frame(minWidth: 68)
                 }
                 .buttonStyle(RowPrimaryButtonStyle())
                 .disabled(!canActivate)
-                .help(!canActivate ? (busyReason ?? "") : "")
+                .help(!canActivate ? (busyReason ?? "") : notice)
                 .accessibilityLabel("\(buttonTitle) for \(item.name)")
+                .accessibilityHint(notice)
             } else {
                 if shouldShowStatusChip {
                     statusChip
@@ -1365,7 +1367,9 @@ private struct UpdateBatchReview: View {
         var text = selected.contains(where: \.isRunning)
             ? "Save your work first. Evergreen may close and reopen running apps."
             : "Evergreen updates selected items one at a time."
-        if selected.contains(where: \.isMacAppStoreApp) { text += " macOS may ask for administrator approval." }
+        if selected.contains(where: \.usesStoreInstaller) {
+            text += " macOS may ask for administrator approval.\n\n\(UpdateRowPresentation.storeVersionNotice)"
+        }
         return text
     }
 
@@ -1515,7 +1519,7 @@ private struct UpdateBatchReview: View {
                         .font(.callout.weight(.medium))
                         .lineLimit(2)
                         .help(item.name)
-                    VersionDiffView(installed: item.installedVersion, offered: item.offeredVersion,
+                    VersionDiffView(installed: item.installedVersion, offered: item.displayedOffer,
                                     prefix: item.package?.kindTitle)
                     if let location = row.location {
                         Text((location as NSString).abbreviatingWithTildeInPath)

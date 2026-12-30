@@ -231,6 +231,8 @@ struct UpdateCatalogTests {
         let root = URL(fileURLWithPath: try #require(canonicalPath(folder.path)))
         let bundle = root.appendingPathComponent("Closed.app")
         let contents = bundle.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents.appendingPathComponent("Frameworks/Sparkle.framework"),
+                                                withIntermediateDirectories: true)
         let executable = contents.appendingPathComponent("MacOS/Sample")
         try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("fixture".utf8).write(to: executable)
@@ -260,7 +262,7 @@ struct UpdateCatalogTests {
         }
         let running = sample(path: bundle.path, hints: ["sparkle"])
         let app = ManagedApp(bundleID: running.bundleID, name: running.name, path: running.path,
-                             processes: [], metadata: running.metadata, stale: false)
+                             processes: [], metadata: try BundleMetadata.read(bundle.path, observed: []), stale: false)
         try Data(#"{"sparkle_cli":"/usr/bin/true"}"#.utf8).write(to: config)
         let catalog = try UpdateCatalog(configURL: config, stateDirectory: root, process: runner)
         let result = try await catalog.scheduledReleases([app], only: [])

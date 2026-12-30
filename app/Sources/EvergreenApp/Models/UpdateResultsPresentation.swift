@@ -6,6 +6,11 @@ extension UpdateItem {
     var hasAvailableUpdate: Bool { status == .available || status == .newerRelease }
     var isBatchCandidate: Bool { hasAvailableUpdate && action == .install }
 
+    var displayedOffer: String? {
+        guard hasAvailableUpdate, !offeredVersion.isEmpty else { return nil }
+        return usesStoreInstaller ? "\(offeredVersion) (listed)" : offeredVersion
+    }
+
     var checkIncomplete: Bool {
         status == .failed || status == .inconclusive || status == .readyToCheck
     }
@@ -139,6 +144,8 @@ struct UpdateResultsFilter: Hashable {
 }
 
 struct UpdateRowPresentation {
+    static let storeVersionNotice = "The App Store may install a different version if its listing changes. Evergreen then checks for an exact match with the version shown here."
+
     let item: UpdateItem
     let hasHeaderAction: Bool
     let isInstalling: Bool

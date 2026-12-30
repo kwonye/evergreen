@@ -88,6 +88,12 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     package func hasSameUpdateRoute(as other: Self) -> Bool {
         updater == other.updater && routeID == other.routeID && sourceID == other.sourceID
     }
+
+    /// A receipt alone doesn't select the Store when the user configured a different updater.
+    package var usesStoreInstaller: Bool {
+        isMacAppStoreApp && updater == nil && (action == .install || action == .enableStoreUpdates)
+    }
+
     public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
     public internal(set) var installedBuild = ""
@@ -135,6 +141,13 @@ struct UpdateCatalog: Sendable {
             guard let data = try? JSONEncoder().encode(fields) else { return nil }
             return SHA256.hash(data: data).description
         }
+    }
+
+    /// Bind a running-app preview to the same route as catalog actions without returning
+    /// command arguments, feed URLs or package names to the caller.
+    static func previewIdentity(for app: ManagedApp, backend: UpdateBackend, cask: String?) -> String? {
+        guard let route = Route.backend(backend).identity else { return nil }
+        return Route.digest([[app.bundleID, app.path, app.metadata.version, app.metadata.build, route], cask.map { [$0] } ?? []])
     }
 
     private let config: EngineConfiguration
@@ -367,18 +380,6 @@ struct UpdateCatalog: Sendable {
         return check
     }
 
-    private func confirmConfiguration(for app: ManagedApp) throws {
-        guard let configURL else { return }
-        guard let current = try? EngineConfiguration(url: configURL),
-              !current.whitelisted(app.bundleID), current.apps[app.bundleID] == config.apps[app.bundleID],
-              current.repositories[app.bundleID] == config.repositories[app.bundleID],
-              current.electronFeeds[app.bundleID] == config.electronFeeds[app.bundleID],
-              current.sparkleCLI == config.sparkleCLI,
-              !app.metadata.hints.contains("app-store") || current.directAppStoreUpdates == config.directAppStoreUpdates else {
-            throw EngineFailure("Update settings changed. Check for updates again.")
-        }
-    }
-
     func install(_ target: UpdateItem, progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
         try Task.checkCancellation()
         guard geteuid() != 0, target.action == .install else {
@@ -407,7 +408,7 @@ struct UpdateCatalog: Sendable {
                 throw EngineFailure("This app’s update action changed. Check again.")
             }
             try Task.checkCancellation()
-            try confirmConfiguration(for: app)
+            try registry.confirmConfiguration(for: app, at: configURL)
             if case .store = route { return try await installStoreApp(app, target: target, progress: progress) }
             let backend: UpdateBackend
             let check: UpdateCheck
@@ -486,6 +487,7 @@ struct UpdateCatalog: Sendable {
             progress?(InstallProgress(phase: .installing))
             let date = Date()
             let outcome = try applyConfirmed(app, using: backend, check: check, reviewedVersion: target.offeredVersion)
+            if let failure = outcome.reviewFailure { throw failure }
             if outcome.status == .skipped { throw EngineFailure("This app changed. Check for updates again.") }
             if outcome.wasCancelled && Task.isCancelled && outcome.phase == .preparing {
                 throw CancellationError()
@@ -545,11 +547,11 @@ struct UpdateCatalog: Sendable {
         try Task.checkCancellation()
         if app.processes.isEmpty { return try installClosed(app, using: backend, check: check) }
         return UpdateCoordinator(platform: platform, config: config, backend: { _ in backend })
-            .handle(app, apply: true, revalidateSelection: true, confirmedUpdate: check, validateBeforeQuit: {
+            .handle(app, apply: true, revalidateSelection: true, confirmedUpdate: check, validateBeforeQuit: { backend in
                 try confirmReviewedCopy(app, using: backend)
-            }) {
+            }) { backend in
                 // A save prompt may have kept the app open, or quitting may have activated an update.
-                try confirmConfiguration(for: app)
+                try registry.confirmConfiguration(for: app, at: configURL)
                 guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
                 switch backend.kind {
                 case .command, .homebrew:
@@ -564,30 +566,15 @@ struct UpdateCatalog: Sendable {
                 default: break
                 }
                 try confirmReviewedCopy(app, using: backend)
-                guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
             }
     }
 
     /// Run after slow provider checks. Cask ownership is separate from the selected updater:
     /// for example, an app installed by a cask can have a custom command configured.
     private func confirmReviewedCopy(_ app: ManagedApp, using backend: UpdateBackend? = nil) throws {
-        try Task.checkCancellation()
-        if let brew = registry.brew, let token = registry.casks[app.path] {
-            let casks = BackendRegistry.installedCasks(brew: brew, process: process)
-            guard casks[app.path] == token,
-                  backend?.kind != .homebrew || casks.values.count(where: { $0 == token }) == 1 else {
-                throw EngineFailure("This app changed. Check for updates again.")
-            }
-        }
-        try Task.checkCancellation()
-        let copy = try fingerprinted(app)
-        let info = try BundleMetadata.info(app.path)
-        guard copy.metadata.fingerprint == app.metadata.fingerprint, copy.metadata.hints == app.metadata.hints,
-              info["CFBundleIdentifier"] as? String == app.bundleID,
-              backend?.kind != .sparkle || info["SUFeedURL"] as? String == backend?.bundleFeed else {
-            throw EngineFailure("This app changed. Check for updates again.")
-        }
-        try confirmConfiguration(for: app)
+        try registry.confirmCaskOwnership(of: app.path, using: backend)
+        try registry.confirmBundleRoute(for: app, using: backend)
+        try registry.confirmConfiguration(for: app, at: configURL)
         try Task.checkCancellation()
     }
 
@@ -934,7 +921,7 @@ struct UpdateCatalog: Sendable {
                 try confirmReviewedCopy(app)
             }
             progress?(InstallProgress(phase: .installing))
-            try confirmConfiguration(for: app)
+            try registry.confirmConfiguration(for: app, at: configURL)
             guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
             try Task.checkCancellation()
             requestedInstall = true

@@ -21,6 +21,8 @@ struct AppOutcome {
     let isProtected: Bool
     var status: ResultStatus = .planned
     var backend = ""
+    var previewID: String?
+    var reviewFailure: EngineFailure?
     var detail = ""
     var after = ""
     var afterBuild = ""
@@ -97,8 +99,9 @@ struct UpdateCoordinator {
     let backend: (ManagedApp) throws -> UpdateBackend
 
     func handle(_ app: ManagedApp, apply: Bool, revalidateSelection: Bool = false,
-                confirmedUpdate: UpdateCheck? = nil, validateBeforeQuit: (() throws -> Void)? = nil,
-                validateAfterQuit: (() throws -> Void)? = nil) -> AppOutcome {
+                preview: RunResult? = nil, cask: String? = nil, confirmedUpdate: UpdateCheck? = nil,
+                validateBeforeQuit: ((UpdateBackend) throws -> Void)? = nil,
+                validateAfterQuit: ((UpdateBackend) throws -> Void)? = nil) -> AppOutcome {
         if let reason = app.protectionReason {
             return AppOutcome(app: app, status: .excluded, detail: reason)
         }
@@ -123,10 +126,16 @@ struct UpdateCoordinator {
                 return result
             }
             guard apply else {
+                result.previewID = UpdateCatalog.previewIdentity(for: app, backend: backend, cask: cask)
                 result.detail = backend.kind == .restart
                     ? "Restart only. Evergreen has no supported updater for this app."
                     : "Check for updates and relaunch as needed."
                 return result
+            }
+            if let preview {
+                guard let id = preview.previewID, id == UpdateCatalog.previewIdentity(for: app, backend: backend, cask: cask) else {
+                    return AppOutcome(app: app, status: .skipped, detail: "This app’s update action changed. Preview again to include it.")
+                }
             }
             guard try platform.current(app).contains(where: { row in
                 app.processes.contains { $0.pid == row.pid && $0.launched == row.launched }
@@ -155,7 +164,7 @@ struct UpdateCoordinator {
 
             let started = Date()
             if check.state == .available { signer = try backend.stagedRelease?.team ?? platform.signer(app) }
-            if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, validateBeforeQuit) {
+            if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, { try validateBeforeQuit(backend) }) {
                 return rejection
             }
             if revalidateSelection, try !app.stillMatches(platform.current(app)) {
@@ -174,7 +183,8 @@ struct UpdateCoordinator {
                 if !backend.managesLifecycle, let validateAfterQuit {
                     try platform.checkSignature(app, expectedTeam: signer)
                     try Task.checkCancellation()
-                    try validateAfterQuit()
+                    try validateAfterQuit(backend)
+                    guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
                     try Task.checkCancellation()
                 }
                 installStarted = true
@@ -272,6 +282,12 @@ struct UpdateCoordinator {
             return nil
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as EngineFailure where error == BackendRegistry.ownershipUnavailable {
+            // The scheduled slot was consumed, so an incomplete check needs attention.
+            // Interactive callers can surface it before recording an install attempt.
+            var failure = AppOutcome(app: app, status: .failed, detail: error.localizedDescription)
+            failure.reviewFailure = error
+            return failure
         } catch {
             return AppOutcome(app: app, status: .skipped, detail: "This app changed. Check for updates again.")
         }

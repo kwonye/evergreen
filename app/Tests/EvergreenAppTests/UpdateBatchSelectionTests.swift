@@ -16,6 +16,31 @@ struct UpdateBatchSelectionTests {
                           isRunning: false, isMacAppStoreApp: false, status: .available, action: .install)
     }
 
+    @Test func storeReviewDescribesTheListingWithoutPromisingAnExactInstall() throws {
+        var store = UpdateItem(name: "Canvas", bundleID: "example.Canvas", path: "/Fixtures/Canvas.app",
+                               installedVersion: "1", isRunning: false, isMacAppStoreApp: true,
+                               status: .available, action: .enableStoreUpdates, offeredVersion: "2")
+        #expect(store.displayedOffer == "2 (listed)")
+        #expect(!store.isBatchCandidate)
+        store.action = .install
+        let editor = app("Editor")
+        let request = UpdateReviewRequest(scope: .all, filter: .updates, search: "")
+        var review = try #require(UpdateBatchSelection(request: request, items: [store, editor], running: []))
+        let row = try #require(review.rows.first)
+        #expect(row.accessibilityLabel == "Canvas, 1, App Store lists version 2")
+        #expect(review.rows.last?.accessibilityLabel == "Editor, 1, Update to 2")
+        #expect(review.selectedTargets.map(\.usesStoreInstaller) == [true, false])
+        review.select(row, false)
+        #expect(review.selectedTargets.map(\.usesStoreInstaller) == [false])
+        #expect(review.selectedTargets == [editor])
+
+        store.updater = .command
+        #expect(store.displayedOffer == "2")
+        #expect(!store.usesStoreInstaller)
+        store.status = .current
+        #expect(store.displayedOffer == nil)
+    }
+
     @Test func searchIsABoundaryEvenAfterSelectAllAndKeepsDuplicateLocations() throws {
         let primary = app("Editor")
         let backup = app("Editor", folder: "Backup")

@@ -32,7 +32,9 @@ struct UpdateBatchSelection: Identifiable {
         var id: String { item.id }
 
         var accessibilityLabel: String {
-            let offered = item.offeredVersion.isEmpty ? nil : "Update to \(item.offeredVersion)"
+            let offered = item.displayedOffer.map {
+                item.usesStoreInstaller ? "App Store lists version \(item.offeredVersion)" : "Update to \($0)"
+            }
             return [item.name, item.package?.kindTitle, location, item.installedVersion, offered,
                     item.isRunning ? "Running" : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         }

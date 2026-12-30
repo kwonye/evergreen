@@ -9,6 +9,7 @@ struct NativeEngine {
     var process = UpdaterProcess()
     var platform: (any ApplicationPlatform)?
     var isPresent: @Sendable () -> Bool = UserPresence.isAtMac
+    var includePreviewIDs = true
 
     func execute(_ command: Command, apply: Bool = false, due: Bool = false, only: [String] = [], skip: [String] = [],
                  confirmed: [RunResult]? = nil, requireAutomaticRuns: Bool = false,
@@ -74,8 +75,13 @@ struct NativeEngine {
                     results.append(AppOutcome(package: nil, status: .failed, detail: error.localizedDescription))
                 }
             }
+            var rows = results.map(\.row)
+            // Only the in-process preview client needs this binding. Keep CLI and stored reports unchanged.
+            if !apply && includePreviewIDs {
+                for index in rows.indices { rows[index]["preview_id"] = results[index].previewID }
+            }
             let data = try NativeState.json(["started_at": started, "apply": apply, "timezone": config.timeZoneID,
-                                            "results": results.map(\.row)])
+                                            "results": rows])
             if apply { try state.save(data) }
             if let problems, due && apply { results.forEach(problems.scheduled) }
             return (data, Int32(results.contains(where: { $0.status.needsAttention }) ? 2 : 0))
@@ -86,10 +92,21 @@ struct NativeEngine {
     private func appResults(_ inventory: [ManagedApp], platform: any ApplicationPlatform, config: EngineConfiguration,
                             apply: Bool, due: Bool, only: Set<String>, skip: [String],
                             confirmed: [RunResult]?, problems: UpdateProblems?) async throws -> [AppOutcome] {
-        let registry = BackendRegistry(process: process, config: config, includeBundledSparkle: due && apply)
+        let registry = BackendRegistry(process: process, config: config, includeBundledSparkle: due && apply,
+                                       resolveCaskroom: apply)
         let googleApps = due && apply ? registry.discoverGoogleApps() : [:]
         let coordinator = UpdateCoordinator(platform: platform, config: config) {
             try registry.backend(for: $0, googleApps: googleApps)
+        }
+        func handle(_ app: ManagedApp, preview: RunResult? = nil) -> AppOutcome {
+            func validate(_ backend: UpdateBackend) throws {
+                try registry.confirmCaskOwnership(of: app.path, using: backend)
+                if backend.kind == .sparkle { try registry.confirmBundleRoute(for: app, using: backend) }
+                try registry.confirmConfiguration(for: app, at: configURL)
+            }
+            return coordinator.handle(app, apply: apply, revalidateSelection: true,
+                                      preview: preview, cask: registry.casks[app.path],
+                                      validateBeforeQuit: validate, validateAfterQuit: validate)
         }
         let apps = inventory.filter { !due || registry.casks[$0.path] == nil }
         if let confirmed {
@@ -97,11 +114,11 @@ struct NativeEngine {
             return confirmed.map { target in
                 guard let app = byIdentity[ApplicationIdentity(bundleID: target.bundleID, path: target.path)],
                       app.matchesPreview(target) else { return AppOutcome(skipping: target) }
-                return coordinator.handle(app, apply: apply, revalidateSelection: true)
+                return handle(app, preview: target)
             }
         }
         let selected = apps.filter { only.isEmpty || only.contains($0.bundleID) }
-        guard due && apply else { return selected.map { coordinator.handle($0, apply: apply) } }
+        guard due && apply else { return selected.map { handle($0) } }
         var releases: [AppOutcome] = []
         do {
             let catalog = try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory, process: process, skip: skip)
@@ -113,7 +130,7 @@ struct NativeEngine {
             releases = [AppOutcome(name: "App releases", bundleID: "releases", status: .failed, detail: error.localizedDescription)]
         }
         let checkedPaths = Set(releases.map(\.path))
-        return releases + selected.filter { !checkedPaths.contains($0.path) }.map { coordinator.handle($0, apply: apply) }
+        return releases + selected.filter { !checkedPaths.contains($0.path) }.map { handle($0) }
     }
 }
 
@@ -147,7 +164,7 @@ public enum EvergreenCommandLine {
         }
         do {
             let options = try parse(arguments)
-            let engine = NativeEngine(configURL: options.config, stateDirectory: options.stateDirectory)
+            let engine = NativeEngine(configURL: options.config, stateDirectory: options.stateDirectory, includePreviewIDs: false)
             let outcome = try await engine.execute(options.command, apply: options.apply, due: options.due,
                                              only: options.only, skip: options.skip)
             return Output(stdout: outcome.data, stderr: Data(), exitCode: outcome.exitCode)
