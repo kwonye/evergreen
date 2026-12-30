@@ -4,14 +4,22 @@ import Testing
 @testable import EvergreenKit
 
 @Suite struct NativeEngineTests {
+    // A fake platform alone still lets the registry discover tools and their metadata on the host.
+    private func noUpdaters(in directory: URL) -> UpdaterProcess {
+        UpdaterProcess(searchPath: directory.path) { _, _ in
+            Issue.record("Unexpected program invocation")
+            throw EngineFailure("unexpected")
+        }
+    }
+
     @Test func previewOnlyUsesInventoryAndPreservesState() async throws {
         let directory = temporaryURL()
         defer { try? FileManager.default.removeItem(at: directory) }
         let platform = FakePlatform([sample(), sample(id: "com.docker.docker"),
                                      sample(id: "co.kwon.evergreen"), sample(id: "co.kwon.daybreak"),
                                      sample(id: "com.example.skip")])
-        let runner = UpdaterProcess { _, _ in Issue.record("Preview invoked a program"); throw EngineFailure("unexpected") }
-        let engine = NativeEngine(configURL: nil, stateDirectory: directory, process: runner, platform: platform)
+        let engine = NativeEngine(configURL: nil, stateDirectory: directory,
+                                  process: noUpdaters(in: directory), platform: platform)
         let output = try await engine.execute(.run, due: true, skip: ["com.example.skip"]) {
             date("2026-11-20T20:00:00Z")
         }
@@ -32,7 +40,8 @@ import Testing
         let first = sample()
         let duplicate = sample(id: first.bundleID, path: "/Applications/Duplicate.app")
         let platform = FakePlatform([first, duplicate])
-        let engine = NativeEngine(configURL: config, stateDirectory: directory, platform: platform)
+        let runner = noUpdaters(in: directory)
+        let engine = NativeEngine(configURL: config, stateDirectory: directory, process: runner, platform: platform)
         let preview = try JSONDecoder().decode(RunReport.self, from: await engine.execute(.run).data)
         let selected = try #require(preview.results.first)
         #expect(selected.path == first.path)
@@ -40,17 +49,74 @@ import Testing
         let applied = try JSONDecoder().decode(RunReport.self, from: result.data)
         #expect(applied.results.map(\.path) == [first.path])
         #expect(applied.results.map(\.status) == [.restartOnlyUnverified])
+        #expect(platform.running.map(\.path) == [duplicate.path])
+        #expect(platform.events.suffix(2) == ["relaunch", "verify"])
 
         let changed = AppProcess(bundleID: first.bundleID, name: first.name, path: first.path,
                                  pid: first.pids[0], launched: 2, executable: first.metadata.executable)
         let replaced = ManagedApp(bundleID: first.bundleID, name: first.name, path: first.path,
                                   processes: [changed], metadata: first.metadata, stale: false)
         let changedPlatform = FakePlatform([replaced, duplicate])
-        let changedEngine = NativeEngine(configURL: config, stateDirectory: directory, platform: changedPlatform)
+        let changedEngine = NativeEngine(configURL: config, stateDirectory: directory,
+                                         process: runner, platform: changedPlatform)
         let skipped = try await changedEngine.execute(.run, apply: true, confirmed: [selected])
         let skippedReport = try JSONDecoder().decode(RunReport.self, from: skipped.data)
         #expect(skippedReport.results.map(\.status) == [.skipped])
         #expect(changedPlatform.events == ["inventory"])
+    }
+
+    enum OwnershipCheck: CaseIterable {
+        case unmanaged, lookupFailed, missingArtifacts, cancelled
+    }
+
+    @Test(arguments: OwnershipCheck.allCases)
+    func confirmedRestartRechecksOwnershipBeforeQuit(_ check: OwnershipCheck) async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin")
+        let brew = bin.appendingPathComponent("brew")
+        let room = root.appendingPathComponent("Caskroom")
+        let metadata = room.appendingPathComponent("other/.metadata/1/date/Casks")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+        try Data().write(to: brew)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+        let manifest = check == .missingArtifacts ? "{}" : #"{"artifacts":[{"app":["Other.app"]}]}"#
+        try Data(manifest.utf8).write(to: metadata.appendingPathComponent("other.json"))
+        let config = root.appendingPathComponent("config.json")
+        try Data(#"{"restart_unmanaged":true}"#.utf8).write(to: config)
+
+        let probes = OSAllocatedUnfairLock(initialState: 0)
+        let runner = UpdaterProcess(searchPath: bin.path) { args, _ in
+            try #require(args == [brew.path, "--caskroom"])
+            // The first lookup discovers the route. Only the final validation fails or cancels.
+            let probe = probes.withLock { $0 += 1; return $0 }
+            if probe == 2 {
+                if check == .lookupFailed { return processOutput(code: 1) }
+                if check == .cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            return processOutput(stdout: room.path)
+        }
+        let platform = FakePlatform([sample()])
+        let engine = NativeEngine(configURL: config, stateDirectory: root, process: runner, platform: platform)
+        let preview = try JSONDecoder().decode(RunReport.self, from: await engine.execute(.run).data)
+        #expect(probes.withLock { $0 } == 0)
+        let result = try await engine.execute(.run, apply: true, confirmed: preview.results)
+        let report = try JSONDecoder().decode(RunReport.self, from: result.data)
+        #expect(probes.withLock { $0 } == 2)
+        switch check {
+        case .unmanaged:
+            #expect(report.results.map(\.status) == [.restartOnlyUnverified])
+            #expect(platform.events.suffix(2) == ["relaunch", "verify"])
+        case .lookupFailed, .missingArtifacts:
+            #expect(result.exitCode == 2 && report.results.map(\.status) == [.failed])
+            #expect(report.results.first?.detail == BackendRegistry.ownershipUnavailable.localizedDescription)
+        case .cancelled:
+            #expect(Task.isCancelled && report.results.map(\.status) == [.deferred])
+        }
+        if check != .unmanaged {
+            #expect(!platform.events.contains("quit") && !platform.events.contains("relaunch"))
+        }
     }
 
     @Test func dueRunConsumesDateBeforeInventoryFailure() async throws {
@@ -111,7 +177,11 @@ import Testing
         }
         let now = { date("2026-11-23T20:00:00Z") }
         let platform = FakePlatform([])
-        let engine = NativeEngine(configURL: config, stateDirectory: directory, platform: platform)
+        let runner = UpdaterProcess(searchPath: directory.path) { args, _ in
+            try #require(args == [BackendRegistry.defaultGoogleUpdater, "--print-tickets", "--user-store"])
+            return processOutput()
+        }
+        let engine = NativeEngine(configURL: config, stateDirectory: directory, process: runner, platform: platform)
         let disabled = try await engine.execute(.run, apply: true, due: true, requireAutomaticRuns: true, now: now)
         #expect(try JSONDecoder().decode(RunReport.self, from: disabled.data).status == "not_due")
         #expect(platform.events.isEmpty)
