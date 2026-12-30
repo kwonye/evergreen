@@ -4,6 +4,7 @@ import Foundation
 extension UpdateItem {
     /// A confirmed release stays visible even when it requires a manual update.
     var hasAvailableUpdate: Bool { status == .available || status == .newerRelease }
+    var isBatchCandidate: Bool { hasAvailableUpdate && action == .install }
 
     var checkIncomplete: Bool {
         status == .failed || status == .inconclusive || status == .readyToCheck
@@ -12,11 +13,58 @@ extension UpdateItem {
     var isSystem: Bool { package == nil && path == nil }
 
     var needsManualAttention: Bool {
-        guard !isSystem, status != .current, status != .managedElsewhere, status != .readyToCheck else { return false }
+        guard !isSystem else { return false }
         if hasAvailableUpdate {
             return action != .install && action != .enableStoreUpdates
         }
-        return true
+        return status == .openUpdater || status == .checkInApp
+    }
+}
+
+/// A check can find updates, miss individual items and fail to list whole package managers at once.
+struct UpdateCoverage {
+    let items: [UpdateItem]
+    let unavailableManagers: Set<PackageManagerID>
+    let incompleteCount: Int
+
+    init(items: [UpdateItem], unavailableManagers: Set<PackageManagerID>, scope: UpdatesModel.Scope) {
+        self.items = items.filter(scope.includes)
+        self.unavailableManagers = scope == .software ? [] : unavailableManagers
+        incompleteCount = self.items.count(where: \.checkIncomplete)
+    }
+
+    var isIncomplete: Bool { incompleteCount > 0 || !unavailableManagers.isEmpty }
+
+    var listingMessage: String? {
+        guard !unavailableManagers.isEmpty else { return nil }
+        let names = PackageManagerID.allCases.filter(unavailableManagers.contains).map(\.title)
+        return "Couldn’t list packages from \(names.formatted(.list(type: .and)))."
+    }
+
+    var summary: String {
+        let count = items.count(where: \.hasAvailableUpdate)
+        if count > 0 { return count == 1 ? "1 update available" : "\(count) updates available" }
+        if isIncomplete { return "Check incomplete" }
+        if items.isEmpty { return "No items found" }
+        if items.contains(where: \.needsManualAttention) { return "Manual checks needed" }
+        if items.allSatisfy({ $0.status == .current }) { return "Up to date" }
+        if !items.contains(where: { $0.status == .current }) { return "No items checked" }
+        return "No updates found"
+    }
+
+    var detail: String? {
+        let separate = items.count { $0.hasAvailableUpdate && !$0.isBatchCandidate }
+        if separate > 0 { return separate == 1 ? "1 needs a separate step" : "\(separate) need a separate step" }
+        let excluded = items.count { $0.status == .excluded }
+        return excluded > 0 ? "\(excluded) excluded" : nil
+    }
+
+    func missingListing(in category: UpdateResultsFilter.Category) -> Bool {
+        switch category {
+        case .all, .packages: !unavailableManagers.isEmpty
+        case .manager(let manager): unavailableManagers.contains(manager)
+        default: false
+        }
     }
 }
 
@@ -27,7 +75,7 @@ struct UpdateResultsFilter: Hashable {
     }
 
     enum Category: Hashable {
-        case all, apps, packages, system, appStore, current, manual
+        case all, apps, packages, system, appStore, current, manual, incomplete, excluded
         case manager(PackageManagerID)
 
         var title: String {
@@ -39,6 +87,8 @@ struct UpdateResultsFilter: Hashable {
             case .appStore: "App Store"
             case .current: "Up to date"
             case .manual: "Manual"
+            case .incomplete: "Incomplete"
+            case .excluded: "Excluded"
             case .manager(let manager): manager.title
             }
         }
@@ -49,9 +99,21 @@ struct UpdateResultsFilter: Hashable {
 
     static let installed = Self(group: .installed, category: .all)
     static let updates = Self(group: .updates, category: .all)
+    static let incomplete = Self(group: .installed, category: .incomplete)
 
     static func initial(for items: [UpdateItem], searching: Bool) -> Self {
         !searching && items.contains(where: \.hasAvailableUpdate) ? .updates : .installed
+    }
+
+    /// Keep a selected manager visible through a partial refresh, including when all its rows disappear.
+    func managerCategories(in items: [UpdateItem], unavailable: Set<PackageManagerID>) -> [Category] {
+        var managers = Set(items.compactMap(\.package?.manager)).union(unavailable)
+        if case .manager(let active) = category {
+            managers.insert(active)
+        } else if managers.count < 2 {
+            return []
+        }
+        return PackageManagerID.allCases.filter(managers.contains).map { .manager($0) }
     }
 
     func hasIncompleteChecks(in items: [UpdateItem]) -> Bool {
@@ -69,6 +131,8 @@ struct UpdateResultsFilter: Hashable {
         case .appStore: item.isMacAppStoreApp
         case .current: item.status == .current
         case .manual: item.needsManualAttention
+        case .incomplete: item.checkIncomplete
+        case .excluded: item.status == .excluded
         case .manager(let manager): item.package?.manager == manager
         }
     }
@@ -98,6 +162,7 @@ struct UpdateRowPresentation {
     var actionTitle: String? {
         guard !isInstalling, let action = item.action, !hasHeaderAction || action == .install || action == .enableStoreUpdates else { return nil }
         if item.status == .managedElsewhere, case .openLink = action { return "Update Guide" }
+        if item.status == .openUpdater, action == .install { return "Check and Update" }
         return action == .openApp && item.status == .checkInApp ? "Check in App" : action.title
     }
 

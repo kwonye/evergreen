@@ -289,12 +289,14 @@ struct UpdateCatalog: Sendable {
         return (item, route)
     }
 
-    func inventory(problems: UpdateProblems? = nil) throws -> [UpdateItem] {
+    func inventory(problems: UpdateProblems? = nil) throws -> UpdateInventory {
         let registries = discoveredRegistries()
         let apps = try platform.installedApps().map { item(for: $0, registries: registries).0 }
         let matched = Set(apps.compactMap(\.package))
-        let packages = PackageManagers.installed(packageManagers, problems: problems).values.filter { !matched.contains($0.package) }
-        return [system] + apps + Self.sorted(packages).map(packageItem)
+        let listing = PackageManagers.listing(packageManagers, problems: problems)
+        let packages = listing.packages.values.filter { !matched.contains($0.package) }
+        return UpdateInventory(items: [system] + apps + Self.sorted(packages).map(packageItem),
+                               unavailableManagers: listing.unavailable)
     }
 
     private static func sorted(_ packages: some Collection<InstalledPackage>) -> [InstalledPackage] {
@@ -328,6 +330,15 @@ struct UpdateCatalog: Sendable {
                 .map(packageItem)
         }
         return rows
+    }
+
+    /// A fresh check can withdraw an offer, but a new version needs its own approval.
+    static func recheck(_ app: ManagedApp, using backend: UpdateBackend, reviewedVersion: String) throws -> UpdateCheck {
+        let check = try backend.check(app, interactiveCatalog: true)
+        if backend.kind == .command, check.state == .available, check.target != reviewedVersion {
+            throw EngineFailure("This update changed. Check for updates again.")
+        }
+        return check
     }
 
     func install(_ target: UpdateItem, progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
@@ -391,11 +402,14 @@ struct UpdateCatalog: Sendable {
             case .backend(var adapter) where adapter.kind != .restart && adapter.kind != .appStore:
                 adapter.interactiveInstallation = true
                 backend = adapter
-                check = try adapter.check(app, interactiveCatalog: true)
+                check = try Self.recheck(app, using: adapter, reviewedVersion: target.offeredVersion)
             case .microsoft(let id):
                 backend = UpdateBackend(kind: .microsoft, process: process, executable: Self.microsoftUpdater, identifier: id)
                 guard let updates = microsoftUpdates() else {
                     throw EngineFailure("Couldn’t confirm an update. Open the app to check.")
+                }
+                if let version = updates[id], version != target.offeredVersion {
+                    throw EngineFailure("This update changed. Check for updates again.")
                 }
                 check = UpdateCheck(state: updates[id] == nil ? .current : .available)
             default:

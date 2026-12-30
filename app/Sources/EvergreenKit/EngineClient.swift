@@ -24,6 +24,11 @@ public struct RunOutcome: Sendable {
     }
 }
 
+package struct UpdateInventory: Sendable {
+    package let items: [UpdateItem]
+    package let unavailableManagers: Set<PackageManagerID>
+}
+
 /// Keeps blocking platform and updater work off the UI's main actor.
 public actor EngineClient {
     /// True when Homebrew, npm or another supported package manager is installed. The first call can wait
@@ -122,6 +127,10 @@ public actor EngineClient {
     }
 
     public func updateInventory(problems: UpdateProblems? = nil) throws -> [UpdateItem] {
+        try loadUpdateInventory(problems: problems).items
+    }
+
+    package func loadUpdateInventory(problems: UpdateProblems? = nil) throws -> UpdateInventory {
         try UpdateCatalog(configURL: configURL, stateDirectory: stateDirectory).inventory(problems: problems)
     }
 

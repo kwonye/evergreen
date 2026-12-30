@@ -220,15 +220,26 @@ enum PackageManagers {
         }
     }
 
-    /// Lists every manager at once. A manager that can't list its packages is left out.
+    struct Listing: Sendable {
+        var packages = [ManagedPackage: InstalledPackage]()
+        var unavailable = Set<PackageManagerID>()
+    }
+
     static func installed(_ managers: [any PackageManager], problems: UpdateProblems? = nil) -> [ManagedPackage: InstalledPackage] {
-        let results = OSAllocatedUnfairLock(initialState: [ManagedPackage: InstalledPackage]())
+        listing(managers, problems: problems).packages
+    }
+
+    /// A failed listing has no rows to carry its status. Keep that coverage local to this inventory.
+    static func listing(_ managers: [any PackageManager], problems: UpdateProblems? = nil) -> Listing {
+        let results = OSAllocatedUnfairLock(initialState: Listing())
         DispatchQueue.concurrentPerform(iterations: managers.count) { index in
-            guard let packages = try? managers[index].installed() else {
-                problems?.listingFailed(managers[index].id)
+            let manager = managers[index]
+            guard let packages = try? manager.installed() else {
+                results.withLock { _ = $0.unavailable.insert(manager.id) }
+                problems?.listingFailed(manager.id)
                 return
             }
-            results.withLock { $0.merge(packages, uniquingKeysWith: { first, _ in first }) }
+            results.withLock { $0.packages.merge(packages, uniquingKeysWith: { first, _ in first }) }
         }
         return results.withLock { $0 }
     }
@@ -276,8 +287,16 @@ private func entries(_ installed: [InstalledPackage]) -> [ManagedPackage: Instal
 }
 
 /// `{"name": {"current": …, "latest": …}}`, the shape `npm outdated --json` and `pnpm outdated --format json` share.
-private func javaScriptOffers(_ object: Any, manager: PackageManagerID) throws -> [String: PackageOffer] {
-    guard let rows = object as? [String: Any] else { throw EngineFailure("\(manager.title) returned invalid package data.") }
+private func javaScriptOffers(_ output: ProcessOutput, manager: PackageManagerID) throws -> [String: PackageOffer] {
+    let text = String(decoding: output.stdout, as: UTF8.self)
+    guard let rows = try jsonObject(text, from: manager) as? [String: Any],
+          output.exitCode == 0 || (output.exitCode == 1 && !rows.isEmpty) else { throw manager.invalidListing }
+    // "error" may itself be a package name. It must still be a real outdated row.
+    if let error = rows["error"] {
+        guard let fields = error as? [String: Any], fields["current"] is String, fields["latest"] is String else {
+            throw manager.invalidListing
+        }
+    }
     return Dictionary(rows.compactMap { name, value -> (String, PackageOffer)? in
         guard let fields = value as? [String: Any], let current = fields["current"] as? String, !current.isEmpty,
               let latest = fields["latest"] as? String, latest != current, ManagedPackage.isValidVersion(latest),
@@ -288,6 +307,16 @@ private func javaScriptOffers(_ object: Any, manager: PackageManagerID) throws -
 
 // MARK: - JavaScript
 
+private func globalDependencies(_ project: [String: Any], manager: PackageManagerID) throws -> [String: Any] {
+    guard let dependencies = (project["dependencies"] ?? [:]) as? [String: Any] else { throw manager.invalidListing }
+    if let error = project["error"] {
+        // npm can describe invalid peers and still list the installed packages.
+        guard manager == .npm, !dependencies.isEmpty,
+              (error as? [String: Any])?["code"] as? String == "ELSPROBLEMS" else { throw manager.invalidListing }
+    }
+    return dependencies
+}
+
 struct NPMPackages: PackageManager {
     let executable: String
     let process: UpdaterProcess
@@ -295,11 +324,10 @@ struct NPMPackages: PackageManager {
 
     func installed() throws -> [ManagedPackage: InstalledPackage] {
         // `npm ls` exits 1 for problems such as an invalid peer dependency but still prints the tree.
-        let text = try process.output([executable, "ls", "--global", "--depth=0", "--json", "--long"], 180, accepting: [0, 1])
-        guard let root = try jsonObject(text, from: .npm) as? [String: Any] else {
-            throw EngineFailure("npm returned invalid package data.")
-        }
-        let dependencies = root["dependencies"] as? [String: Any] ?? [:]
+        let result = try process.run([executable, "ls", "--global", "--depth=0", "--json", "--long"], 180)
+        guard let root = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
+              result.exitCode == 0 || (result.exitCode == 1 && root["dependencies"] != nil) else { throw id.invalidListing }
+        let dependencies = try globalDependencies(root, manager: id)
         return entries(dependencies.compactMap { name, value -> InstalledPackage? in
             // Linked packages are local checkouts; reinstalling from the registry would replace the link.
             guard let fields = value as? [String: Any], let version = fields["version"] as? String,
@@ -311,8 +339,7 @@ struct NPMPackages: PackageManager {
     }
 
     func outdated() async throws -> [String: PackageOffer] {
-        let text = try process.output([executable, "outdated", "--global", "--json"], 180, accepting: [0, 1])
-        return try javaScriptOffers(jsonObject(text, from: .npm), manager: .npm)
+        try javaScriptOffers(process.run([executable, "outdated", "--global", "--json"], 180), manager: id)
     }
 
     func upgrade(_ package: ManagedPackage, to version: String) throws {
@@ -328,9 +355,11 @@ struct PNPMPackages: PackageManager {
     func installed() throws -> [ManagedPackage: InstalledPackage] {
         let text = try process.output([executable, "list", "--global", "--json"], 180)
         let object = try jsonObject(text, from: .pnpm)
-        let projects = (object as? [[String: Any]]) ?? ((object as? [String: Any]).map { [$0] } ?? [])
-        return entries(projects.flatMap { project -> [InstalledPackage] in
-            (project["dependencies"] as? [String: Any] ?? [:]).compactMap { name, value in
+        guard let projects = (object as? [[String: Any]]) ?? (object as? [String: Any]).map({ [$0] }) else {
+            throw id.invalidListing
+        }
+        return try entries(projects.flatMap { project -> [InstalledPackage] in
+            try globalDependencies(project, manager: id).compactMap { name, value in
                 // Linked and local packages report `link:` or `file:` in place of a version.
                 guard let fields = value as? [String: Any], let version = fields["version"] as? String,
                       ManagedPackage.isValidVersion(version), version.first?.isNumber == true,
@@ -341,8 +370,7 @@ struct PNPMPackages: PackageManager {
     }
 
     func outdated() async throws -> [String: PackageOffer] {
-        let text = try process.output([executable, "outdated", "--global", "--format", "json"], 180, accepting: [0, 1])
-        return try javaScriptOffers(jsonObject(text, from: .pnpm), manager: .pnpm)
+        try javaScriptOffers(process.run([executable, "outdated", "--global", "--format", "json"], 180), manager: id)
     }
 
     func upgrade(_ package: ManagedPackage, to version: String) throws {
@@ -359,18 +387,27 @@ struct YarnPackages: PackageManager {
     /// Corepack would otherwise wait for an answer before downloading Yarn.
     private var command: [String] { ["/usr/bin/env", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", executable] }
 
-    private func globalFolder() -> URL? {
-        guard let result = try? process.run(command + ["global", "dir"], 60), result.exitCode == 0 else { return nil }
+    private func globalFolder() throws -> URL? {
+        let result = try process.run(command + ["global", "dir"], 60)
+        // Yarn versions without a global directory reject this command.
+        if result.exitCode == 1 {
+            let message = result.stderrText + String(decoding: result.stdout, as: UTF8.self)
+            if message.contains("yarn global") && message.contains("have been removed") { return nil }
+        }
         let path = String(decoding: result.stdout, as: UTF8.self)
             .split(whereSeparator: \.isNewline).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        return path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
+        guard result.exitCode == 0, path.hasPrefix("/") else { throw id.invalidListing }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     func installed() throws -> [ManagedPackage: InstalledPackage] {
-        guard let folder = globalFolder(),
-              let data = try? Data(contentsOf: folder.appendingPathComponent("package.json")),
-              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dependencies = manifest["dependencies"] as? [String: Any] else { return [:] }
+        guard let folder = try globalFolder() else { return [:] }
+        let data: Data
+        do { data = try Data(contentsOf: folder.appendingPathComponent("package.json")) }
+        catch CocoaError.fileReadNoSuchFile { return [:] }
+        catch { throw id.invalidListing }
+        guard let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dependencies = (manifest["dependencies"] ?? [:]) as? [String: Any] else { throw id.invalidListing }
         return entries(dependencies.keys.compactMap { name in
             guard let package = ManagedPackage(manager: .yarn, name: name) else { return nil }
             let installed = folder.appendingPathComponent("node_modules").appendingPathComponent(name)
@@ -383,7 +420,7 @@ struct YarnPackages: PackageManager {
     }
 
     func outdated() async throws -> [String: PackageOffer] {
-        guard let folder = globalFolder() else { throw EngineFailure("Yarn couldn’t find its global packages.") }
+        guard let folder = try globalFolder() else { throw EngineFailure("Yarn couldn’t find its global packages.") }
         let text = try process.output(command + ["--cwd", folder.path, "outdated", "--json"], 180, accepting: [0, 1])
         return Self.offers(fromJSONLines: text)
     }
@@ -528,12 +565,12 @@ struct PipxApps: PackageManager {
     var installsExactVersion: Bool { false }
 
     func installed() throws -> [ManagedPackage: InstalledPackage] {
-        Self.installed(fromJSON: try process.output([executable, "list", "--json"], 120))
+        try Self.installed(fromJSON: process.output([executable, "list", "--json"], 120))
     }
 
-    static func installed(fromJSON text: String) -> [ManagedPackage: InstalledPackage] {
+    static func installed(fromJSON text: String) throws -> [ManagedPackage: InstalledPackage] {
         guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-              let venvs = root["venvs"] as? [String: Any] else { return [:] }
+              let venvs = root["venvs"] as? [String: Any] else { throw PackageManagerID.pipx.invalidListing }
         return entries(venvs.compactMap { venv, value -> InstalledPackage? in
             guard let metadata = (value as? [String: Any])?["metadata"] as? [String: Any],
                   let main = metadata["main_package"] as? [String: Any],
@@ -722,9 +759,11 @@ struct ComposerPackages: PackageManager {
 
     func installed() throws -> [ManagedPackage: InstalledPackage] {
         // Composer exits 1 when there is no global composer.json yet, which means nothing is installed.
-        guard let result = try? process.run(command + ["show", "--direct", "--format=json"], 120), result.exitCode == 0,
+        let result = try process.run(command + ["show", "--direct", "--format=json"], 120)
+        if result.exitCode == 1, result.stderrText.contains("could not find a composer.json") { return [:] }
+        guard result.exitCode == 0,
               let root = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
-              let rows = root["installed"] as? [[String: Any]] else { return [:] }
+              let rows = root["installed"] as? [[String: Any]] else { throw id.invalidListing }
         return entries(rows.compactMap { row in
             guard let name = row["name"] as? String, let version = row["version"] as? String,
                   ManagedPackage.isValidVersion(version),

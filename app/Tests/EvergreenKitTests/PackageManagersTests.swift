@@ -12,6 +12,24 @@ struct PackageManagersTests {
         try #require(ManagedPackage(manager: manager, name: name))
     }
 
+    @Test func listingDistinguishesEmptyFromUnavailableWithoutDiagnostics() throws {
+        let runner = UpdaterProcess { args, _ in
+            switch args.first {
+            case "/npm": return self.output(#"{"dependencies":{"pencil":{"version":"1.0"}}}"#)
+            case "/pnpm": return self.output("[]")
+            default: throw EngineFailure("Sensitive tool output")
+            }
+        }
+        let managers = [PackageManagerID.npm, .pnpm, .uv, .pipx].map {
+            PackageManagers.make($0, executable: "/" + $0.rawValue, process: runner)
+        }
+        let listing = PackageManagers.listing(managers)
+        #expect(listing.unavailable == [.uv, .pipx])
+        #expect(listing.packages.keys.map(\.id) == ["npm:pencil"])
+        #expect(PackageManagers.listing([managers[1]]).unavailable.isEmpty)
+        #expect(PackageManagers.listing([]).packages.isEmpty)
+    }
+
     /// A temporary folder holding empty executables, so `UpdaterProcess.executable(named:)` finds them.
     private func toolFolder(_ names: [String]) throws -> URL {
         let root = temporaryURL()
@@ -169,8 +187,8 @@ struct PackageManagersTests {
         #expect(pipOffer(text, for: try package(.uv, "cowsay")) == nil)
     }
 
-    @Test func pipxKeepsPinsAndLeavesURLInstallsAlone() {
-        let installed = PipxApps.installed(fromJSON: """
+    @Test func pipxKeepsPinsAndLeavesURLInstallsAlone() throws {
+        let installed = try PipxApps.installed(fromJSON: """
         {"pipx_spec_version": "0.1", "venvs": {
           "black": {"metadata": {"main_package": {"package": "black", "package_or_url": "black", "package_version": "24.1.0"}}},
           "tool": {"metadata": {"main_package": {"package": "tool", "package_or_url": "git+https://example.com/tool.git", "package_version": "0.3.0"}}},
@@ -558,6 +576,72 @@ extension PackageManagersTests {
         #expect(throws: EngineFailure.self) { try manager.upgrade(tool, to: "1.0_0") }
     }
 
+    @Test func listingTimeoutsReachCoverageEvenForOptionalGlobalDirectories() {
+        let timeout = UpdaterProcess { _, _ in throw UpdaterTimeout(command: "fixture") }
+        let managers = [PackageManagerID.yarn, .composer].map {
+            PackageManagers.make($0, executable: "/fixture", process: timeout)
+        }
+        #expect(PackageManagers.listing(managers).unavailable == [.yarn, .composer])
+    }
+
+    @Test func legitimateEmptyPackageListsRemainEmpty() throws {
+        let directory = temporaryURL()
+        let absent = UpdaterProcess { args, _ in
+            let message = args.contains("dir")
+                ? "Usage Error: The 'yarn global' commands have been removed in 2.x"
+                : "Composer could not find a composer.json file in /fixture"
+            return ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data(message.utf8))
+        }
+        let empty = UpdaterProcess { args, _ in
+            if args.contains("/yarn") { return self.output(directory.path) }
+            return self.output(#"{"installed":[],"venvs":{}}"#)
+        }
+        for id in [PackageManagerID.yarn, .composer] {
+            #expect(try PackageManagers.make(id, executable: "/fixture", process: absent).installed().isEmpty)
+        }
+        for id in [PackageManagerID.yarn, .composer, .pipx] {
+            #expect(try PackageManagers.make(id, executable: "/" + id.rawValue, process: empty).installed().isEmpty)
+        }
+    }
+
+    @Test func commandErrorsAreNotEmptyGlobalFoldersOrDependencyTrees() {
+        let failed = UpdaterProcess { _, _ in
+            ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data("Access denied".utf8))
+        }
+        for id in [PackageManagerID.yarn, .composer, .npm] {
+            let manager = PackageManagers.make(id, executable: "/fixture", process: failed)
+            #expect(throws: EngineFailure.self) { try manager.installed() }
+        }
+        for response in [#"{"error":{"code":"EACCES"}}"#, #"{"error":{"code":"EACCES"},"dependencies":{}}"#,
+                         #"{"dependencies":"invalid"}"#] {
+            let invalid = UpdaterProcess { _, _ in self.output(response) }
+            for id in [PackageManagerID.npm, .pnpm] {
+                let manager = PackageManagers.make(id, executable: "/fixture", process: invalid)
+                #expect(throws: EngineFailure.self) { try manager.installed() }
+            }
+        }
+    }
+
+    @Test func outdatedErrorsNeverMarkPreviouslyListedToolsCurrent() async throws {
+        for response in ["", #"{"error":{"code":"EACCES"}}"#] {
+            let failed = UpdaterProcess { _, _ in self.output(response, exitCode: 1) }
+            for id in [PackageManagerID.npm, .pnpm] {
+                let manager = PackageManagers.make(id, executable: "/fixture", process: failed)
+                await #expect(throws: EngineFailure.self) { try await manager.outdated() }
+            }
+        }
+
+        let valid = UpdaterProcess { args, _ in
+            let response = args.contains("ls")
+                ? #"{"error":{"code":"ELSPROBLEMS"},"dependencies":{"error":{"version":"1"}}}"#
+                : #"{"error":{"current":"1","latest":"2"}}"#
+            return self.output(response, exitCode: 1)
+        }
+        let npm = NPMPackages(executable: "/fixture", process: valid)
+        #expect(try npm.installed().keys.map(\.name) == ["error"])
+        #expect(try await npm.outdated()["npm:error"]?.version == "2")
+    }
+
     @Test func failedChecksDoNotBecomeCleanInventories() async throws {
         let partial = UpdaterProcess { _, _ in
             ProcessOutput(exitCode: 0, stdout: Data("{}".utf8), stderr: Data("WARN Could not check 1 tool for updates".utf8))
@@ -569,7 +653,7 @@ extension PackageManagersTests {
         }
         await #expect(throws: EngineFailure.self) { try await PipUserPackages(executable: "/pip", process: runner).outdated() }
         let invalid = UpdaterProcess { _, _ in self.output("unknown table format") }
-        for id in [PackageManagerID.pip, .gem, .luarocks, .volta, .mise, .dotnet, .gh, .macports] {
+        for id in [PackageManagerID.pip, .gem, .luarocks, .volta, .mise, .dotnet, .gh, .macports, .yarn, .composer, .pipx] {
             let manager = PackageManagers.make(id, executable: "/tool", process: invalid)
             #expect(throws: EngineFailure.self) { try manager.installed() }
         }

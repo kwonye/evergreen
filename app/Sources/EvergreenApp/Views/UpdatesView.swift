@@ -15,33 +15,23 @@ struct UpdatesView: View {
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
     @State private var selection: UpdateResultsFilter?
+    @State private var priorSelection: UpdateResultsFilter?
     @State private var expandedIDs: Set<String> = []
     @State private var storeConfirmation: UpdateItem?
-    @State private var batchConfirmation: BatchReviewContext?
-    @State private var awaitingBatchReview = false
+    @State private var batchConfirmation: UpdateBatchSelection?
+    @State private var pendingReview: UpdateReviewRequest?
+    @State private var emptyReviewMessage: String?
 
     private var filter: UpdateResultsFilter {
         selection ?? .initial(for: scopedItems, searching: !search.isEmpty)
     }
 
-    private struct BatchReviewContext: Identifiable {
-        let id = UUID()
-        let primaryScope: UpdatesModel.Scope
-        let primaryTargets: [UpdateItem]
-        let secondaryTargets: [UpdateItem]
-        let visibleIDs: Set<String>?
-        let initiallyIncludeSecondary: Bool
+    private var reviewRequest: UpdateReviewRequest {
+        UpdateReviewRequest(scope: scope, filter: filter, search: search)
     }
 
     private var isAll: Bool { scope == .all }
     private var isPackages: Bool { scope == .packages }
-    private var otherScope: UpdatesModel.Scope? {
-        switch scope {
-        case .all: nil
-        case .software: .packages
-        case .packages: .software
-        }
-    }
     private var title: String {
         switch scope {
         case .all: SidebarSection.all.title
@@ -92,6 +82,7 @@ struct UpdatesView: View {
     }
 
     var body: some View {
+        let coverage = UpdateCoverage(items: model.items, unavailableManagers: model.unavailableManagers, scope: scope)
         let visibleSections = resultSections.filter { !$0.rows.isEmpty }
         let recent = model.recentUpdates(in: scope)
 
@@ -105,11 +96,24 @@ struct UpdatesView: View {
             } else if activity == .runningScheduledUpdates && scopedItems.isEmpty {
                 LoadingView(message: "Running scheduled updates…")
             } else if (model.state == .idle || model.state.isLoading || model.isChecking) && scopedItems.isEmpty {
-                LoadingView(message: isAll ? "Finding apps and packages…" : (isPackages ? "Finding packages…" : "Finding apps…"))
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(model.isCancellingCheck ? "Stopping check…" :
+                         (isAll ? "Finding apps and packages…" : (isPackages ? "Finding packages…" : "Finding apps…")))
+                        .foregroundStyle(.secondary)
+                    if model.canCancelCheck {
+                        Button("Cancel Check") { model.cancelCheck() }
+                            .accessibilityIdentifier("\(accessibilityPrefix).cancelCheck")
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        heroBanner
+                        heroBanner(coverage)
+                        if !model.isBusy && coverage.isIncomplete && !(isPackages && coverage.items.isEmpty) {
+                            incompleteChecks(coverage)
+                        }
                         if !recent.isEmpty && search.isEmpty {
                             RecentUpdatesCard(entries: recent) {
                                 withAnimation(.easeInOut(duration: 0.16)) {
@@ -117,7 +121,15 @@ struct UpdatesView: View {
                                 }
                             }
                         }
-                        if visibleSections.isEmpty && !search.isEmpty {
+                        if isPackages && coverage.items.isEmpty, let message = coverage.listingMessage {
+                            EvergreenCard {
+                                ErrorStateView(title: "Couldn’t Load Packages", message: message, retryDisabled: !model.canCheck) {
+                                    Task { await model.check() }
+                                }
+                                .padding(.vertical, 40)
+                                .frame(maxWidth: .infinity)
+                            }
+                        } else if visibleSections.isEmpty && !search.isEmpty {
                             EvergreenCard {
                                 ContentUnavailableView.search(text: search)
                                     .padding(.vertical, 40)
@@ -135,7 +147,8 @@ struct UpdatesView: View {
                                 if model.isChecking || model.state.isLoading {
                                     LoadingView(message: "Checking for updates…")
                                         .padding(.vertical, 40)
-                                } else if model.checkedAt == nil || filter.hasIncompleteChecks(in: scopedItems) {
+                                } else if model.checkedAt == nil || filter.hasIncompleteChecks(in: coverage.items)
+                                            || coverage.missingListing(in: filter.category) {
                                     ContentUnavailableView("Check Incomplete", systemImage: "arrow.clockwise",
                                                            description: Text("Choose Installed to see check status, or check for updates again."))
                                         .padding(.vertical, 40)
@@ -172,15 +185,24 @@ struct UpdatesView: View {
             refreshRunningApps()
             consumeCombinedBatchRequest()
         }
-        .onDisappear { awaitingBatchReview = false }
+        .onDisappear { pendingReview = nil }
         .onChange(of: scope) {
-            awaitingBatchReview = false
+            pendingReview = nil
+            emptyReviewMessage = nil
             selection = nil
+            priorSelection = nil
             expandedIDs.removeAll()
         }
-        .onChange(of: extraCategories) { old, new in
-            if let selection, old.contains(selection.category), !new.contains(selection.category) {
-                self.selection = .init(group: selection.group, category: .all)
+        .onChange(of: search) { resultsChanged() }
+        .onChange(of: selection) { resultsChanged() }
+        .onChange(of: model.isChecking) {
+            if model.isChecking { emptyReviewMessage = nil }
+            else { pendingReview = nil }
+        }
+        .onChange(of: model.installingID) { emptyReviewMessage = nil }
+        .onChange(of: model.checkedAt) {
+            if model.checkedAt != nil, selection == .incomplete, coverage.incompleteCount == 0 {
+                selectFilter(priorSelection)
             }
         }
         .onChange(of: pendingCombinedBatch.wrappedValue) { _, requested in
@@ -212,17 +234,20 @@ struct UpdatesView: View {
         } message: { item in
             Text("Evergreen will refresh the App Store listing and update \(item.name). macOS handles authorization.")
         }
-        .sheet(item: $batchConfirmation) { context in
-            UpdateBatchReview(
-                model: model,
-                busyReason: busyReason,
-                primaryScope: context.primaryScope,
-                primaryTargets: context.primaryTargets,
-                secondaryTargets: context.secondaryTargets,
-                visibleIDs: context.visibleIDs,
-                initiallyIncludeSecondary: context.initiallyIncludeSecondary
-            )
+        .sheet(item: $batchConfirmation) { selection in
+            UpdateBatchReview(model: model, busyReason: busyReason, review: selection)
         }
+    }
+
+    private func resultsChanged() {
+        emptyReviewMessage = nil
+        if pendingReview?.combined == false { pendingReview = nil }
+    }
+
+    private func selectFilter(_ next: UpdateResultsFilter?) {
+        guard next != selection else { return }
+        priorSelection = next == .incomplete ? selection : nil
+        selection = next
     }
 
     private func consumeCombinedBatchRequest() {
@@ -238,30 +263,61 @@ struct UpdatesView: View {
 
     private func requestBatchReview(combined: Bool) {
         guard model.canCheck else { return }
-        awaitingBatchReview = true
+        var request = reviewRequest
+        request.combined = combined
+        pendingReview = request
         model.startCheck {
-            guard awaitingBatchReview else { return }
-            awaitingBatchReview = false
+            guard pendingReview == request else { return }
+            pendingReview = nil
             refreshRunningApps()
-            let primary = model.batchCandidates(in: scope).map(withLiveRunningStatus)
-            let secondary = otherScope.map { model.batchCandidates(in: $0).map(withLiveRunningStatus) } ?? []
-            guard !primary.isEmpty || (combined && !secondary.isEmpty) else { return }
-            // The new check may have added or removed matches for the current search.
-            let visibleIDs = combined || search.isEmpty ? nil : Set(resultSections.flatMap { $0.rows.map(\.item.id) })
-            batchConfirmation = BatchReviewContext(
-                primaryScope: scope,
-                primaryTargets: primary,
-                secondaryTargets: secondary,
-                visibleIDs: visibleIDs,
-                initiallyIncludeSecondary: combined && !secondary.isEmpty
-            )
+            batchConfirmation = UpdateBatchSelection(request: request, items: model.items, running: runningApps)
+            if batchConfirmation == nil {
+                emptyReviewMessage = request.isFiltered
+                    ? "No matching updates are ready to install."
+                    : "Check finished. Nothing was installed."
+            }
         }
     }
 
     // MARK: - Hero Banner
 
-    private var heroBanner: some View {
-        let batchCount = model.batchCandidates(in: scope).count
+    private func incompleteChecks(_ coverage: UpdateCoverage) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                if coverage.incompleteCount > 0 {
+                    Text(coverage.incompleteCount == 1 ? "1 incomplete check" : "\(coverage.incompleteCount) incomplete checks")
+                        .font(.callout.weight(.medium))
+                }
+                if let message = coverage.listingMessage {
+                    Text(message)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            if coverage.incompleteCount > 0 && search.isEmpty {
+                Button(filter == .incomplete ? "Show Results" : "Review Checks") {
+                    selectFilter(filter == .incomplete ? priorSelection : .incomplete)
+                }
+                .accessibilityIdentifier("\(accessibilityPrefix).reviewChecks")
+            }
+            Button("Check Again") { Task { await model.check() } }
+                .disabled(!model.canCheck)
+                .help(model.canCheck ? "Check all installed items again" : (busyReason ?? ""))
+                .accessibilityIdentifier("\(accessibilityPrefix).checkAgain")
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func heroBanner(_ coverage: UpdateCoverage) -> some View {
+        let request = reviewRequest
+        let count = model.items.count(where: request.includes)
         let fraction = model.installingID != nil ? model.installProgress?.fractionCompleted : nil
         let showIndeterminateSpinner = model.isChecking || model.isEnablingStoreUpdates
             || activity == .runningScheduledUpdates || activity == .finalizingInstall
@@ -270,8 +326,8 @@ struct UpdatesView: View {
 
         return EvergreenHeroBanner(
             eyebrow: isAll ? "Apps, Packages & macOS" : (isPackages ? "Packages" : "Applications & macOS"),
-            title: summary,
-            subtitle: heroSubtitle,
+            title: summary(coverage),
+            subtitle: heroSubtitle(coverage),
             titleAccessibilityID: "\(accessibilityPrefix).summary",
             progress: model.installingID != nil ? model.activeBatchProgress : nil,
             progressFraction: fraction,
@@ -309,14 +365,7 @@ struct UpdatesView: View {
                     .disabled(true)
                     .help(busyReason ?? "")
 
-                    Button {} label: {
-                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
-                              systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(HeroButtonStyle(prominent: true))
-                    .disabled(true)
-                    .help(busyReason ?? "")
-                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+                    reviewButton(request, count: count)
                 }
             } else if model.isChecking {
                 heroActions {
@@ -330,14 +379,7 @@ struct UpdatesView: View {
                     .help(model.isCancellingCheck ? (busyReason ?? "") : "Stop checking for updates")
                     .accessibilityIdentifier("\(accessibilityPrefix).cancelCheck")
 
-                    Button {} label: {
-                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
-                              systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(HeroButtonStyle(prominent: true))
-                    .disabled(true)
-                    .help(busyReason ?? "")
-                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+                    reviewButton(request, count: count)
                 }
             } else {
                 heroActions {
@@ -351,16 +393,7 @@ struct UpdatesView: View {
                     .help(!model.canCheck ? (busyReason ?? "") : "Check for updates")
                     .accessibilityIdentifier("\(accessibilityPrefix).check")
 
-                    Button {
-                        requestBatchReview(combined: false)
-                    } label: {
-                        Label(batchCount > 0 ? "Update All (\(batchCount))…" : "Update All…",
-                              systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(HeroButtonStyle(prominent: true))
-                    .disabled(!model.canCheck)
-                    .help(!model.canCheck ? (busyReason ?? "") : "Check for updates and review what to install")
-                    .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
+                    reviewButton(request, count: count)
                 }
             }
         } footer: {
@@ -368,6 +401,19 @@ struct UpdatesView: View {
                 filterStrip
             }
         }
+    }
+
+    private func reviewButton(_ request: UpdateReviewRequest, count: Int) -> some View {
+        let canReview = !request.isFiltered || count > 0
+        return Button {
+            requestBatchReview(combined: false)
+        } label: {
+            Label(request.buttonTitle(count: count), systemImage: "arrow.down.circle.fill")
+        }
+        .buttonStyle(HeroButtonStyle(prominent: true))
+        .disabled(!model.canCheck || !canReview)
+        .help(busyReason ?? (canReview ? "Check again and review what to install" : "No matching updates are ready to install."))
+        .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
     }
 
     private func heroActions(@ViewBuilder buttons: () -> some View) -> some View {
@@ -379,11 +425,9 @@ struct UpdatesView: View {
 
     private var extraCategories: [UpdateResultsFilter.Category] {
         if isPackages {
-            let managers = Set(scopedItems.compactMap(\.package?.manager))
-            guard managers.count > 1 else { return [] }
-            return PackageManagerID.allCases.filter(managers.contains).map { .manager($0) }
+            return filter.managerCategories(in: scopedItems, unavailable: model.unavailableManagers)
         }
-        return scopedItems.contains(where: \.isMacAppStoreApp) ? [.appStore] : []
+        return filter.category == .appStore || scopedItems.contains(where: \.isMacAppStoreApp) ? [.appStore] : []
     }
 
     private var filterStrip: some View {
@@ -406,7 +450,7 @@ struct UpdatesView: View {
                         ForEach(primary, id: \.self) { category in
                             filterChip(.init(group: group, category: category), in: items, active: active)
                         }
-                        let categories = group == .installed ? extra + [.current, .manual] : extra
+                        let categories = group == .installed ? extra + [.current, .manual, .incomplete, .excluded] : extra
                         if !categories.isEmpty {
                             extraFilters(categories.map { .init(group: group, category: $0) }, in: items, active: active)
                         }
@@ -428,7 +472,7 @@ struct UpdatesView: View {
             Menu {
                 ForEach(options, id: \.self) { option in
                     Button {
-                        selection = option
+                        selectFilter(option)
                     } label: {
                         let title = "\(option.category.title) (\(items.count(where: option.includes)))"
                         if option == active { Label(title, systemImage: "checkmark") }
@@ -455,13 +499,13 @@ struct UpdatesView: View {
     private func filterChip(_ option: UpdateResultsFilter, in items: [UpdateItem], active: UpdateResultsFilter) -> some View {
         let count = items.count(where: option.includes)
         return HeroFilterChip(title: option.category.title, count: count, isSelected: active == option) {
-            selection = option
+            selectFilter(option)
         }
         .accessibilityLabel("\(option.group.rawValue), \(option.category.title), \(count)")
         .accessibilityAddTraits(active == option ? .isSelected : [])
     }
 
-    private var heroSubtitle: String? {
+    private func heroSubtitle(_ coverage: UpdateCoverage) -> String? {
         if let installingID = model.installingID {
             let name = model.items.first(where: { $0.id == installingID })?.name
             let phase = model.installProgress?.summary ?? "Updating…"
@@ -495,16 +539,19 @@ struct UpdatesView: View {
         if model.isChecking {
             if model.isCancellingCheck { return "Stopping update check…" }
             if isAll { return "Checking installed apps, packages, and macOS…" }
-            return isPackages ? "Checking installed packages…" : "Checking installed apps, catalogs, and macOS…"
+            return isPackages ? "Checking installed packages…" : "Checking installed apps and macOS…"
         }
+        if let emptyReviewMessage { return emptyReviewMessage }
         if let checkedAt = model.checkedAt {
-            return "Last checked \(checkedAt.relativeDescription)"
+            let last = "Last checked \(checkedAt.relativeDescription)"
+            return coverage.detail.map { "\(last) · \($0)" } ?? last
         }
+        if model.checkWasCancelled { return "Check again to see which updates are available." }
         if isAll { return "Check for updates to apps, packages, and macOS." }
-        return isPackages ? "Check for updates to packages from Homebrew, npm, and other package managers." : "Check for updates to apps and macOS."
+        return isPackages ? "Check for package updates." : "Check for updates to apps and macOS."
     }
 
-    private var summary: String {
+    private func summary(_ coverage: UpdateCoverage) -> String {
         if model.installingID != nil {
             if let progress = model.activeBatchProgress, isAll || model.installingScope == scope {
                 return "Updating \(progress.current) of \(progress.total)…"
@@ -520,19 +567,8 @@ struct UpdatesView: View {
         if activity == .installingSelfUpdate { return "Updating Evergreen…" }
         if model.isChecking { return model.isCancellingCheck ? "Stopping check…" : "Checking for updates…" }
         if model.state.isLoading { return isPackages ? "Finding packages…" : "Reading installed software…" }
-        if model.checkedAt != nil {
-            let count = model.updateCount(in: scope)
-            if count == 1 { return "1 update available" }
-            if count > 1 { return "\(count) updates available" }
-            if scopedItems.contains(where: \.checkIncomplete) {
-                return "Some updates couldn’t be checked"
-            }
-            if scopedItems.contains(where: { $0.status == .checkInApp || $0.status == .openUpdater }) {
-                return "Some updates need a manual check"
-            }
-            if scopedItems.contains(where: { $0.status == .managedElsewhere }) { return "No updates found for checked items" }
-            return isPackages ? "All packages are up to date" : "Everything is up to date"
-        }
+        if model.checkedAt != nil { return coverage.summary }
+        if model.checkWasCancelled { return "Check stopped" }
         if isAll { return "All Updates" }
         return isPackages ? "Package Updates" : "Software Updates"
     }
@@ -567,7 +603,13 @@ struct UpdatesView: View {
             let checks = apps.filter { !$0.hasAvailableUpdate }
             list.append(makeSection("Manual releases", items: releases, showSourceBadges: true))
             list.append(makeSection("Check in app & other", items: checks, showSourceBadges: true))
-            list.append(makeSection("Pinned & other packages", items: packages))
+            list.append(makeSection("Manual package updates", items: packages))
+        } else if active.category == .incomplete {
+            list.append(makeSection("Incomplete app checks", items: apps, showSourceBadges: true))
+            list.append(makeSection("Incomplete package checks", items: packages))
+        } else if active.category == .excluded {
+            list.append(makeSection("Excluded apps", items: apps, showSourceBadges: true))
+            list.append(makeSection("Excluded packages", items: packages))
         } else {
             let current = active.category == .current
             list.append(makeSection(current ? "Up to date · Apps" : "Installed apps", items: apps,
@@ -942,7 +984,7 @@ private struct UpdateCardRow: View {
                                     MicroBadge(title: "App Store", tint: .secondary)
                                 }
                                 if item.status == .excluded {
-                                    MicroBadge(title: item.package != nil ? "Pinned" : "Whitelisted", tint: .secondary)
+                                    MicroBadge(title: item.path == nil ? "Pinned" : (item.package == nil ? "Whitelisted" : "Excluded"), tint: .secondary)
                                 }
                             }
 
@@ -1307,146 +1349,75 @@ private struct MicroBadge: View {
 private struct UpdateBatchReview: View {
     let model: UpdatesModel
     let busyReason: String?
-    let primaryScope: UpdatesModel.Scope
-    let primaryTargets: [UpdateItem]
-    let secondaryTargets: [UpdateItem]
-    let visibleIDs: Set<String>?
+    @State var review: UpdateBatchSelection
     @Environment(\.dismiss) private var dismiss
-    @State private var includeSecondary: Bool
-    @State private var skipRunning = false
-    @State private var excludedIDs: Set<String> = []
     @State private var submissionError: String?
 
-    init(
-        model: UpdatesModel,
-        busyReason: String?,
-        primaryScope: UpdatesModel.Scope,
-        primaryTargets: [UpdateItem],
-        secondaryTargets: [UpdateItem],
-        visibleIDs: Set<String>?,
-        initiallyIncludeSecondary: Bool
-    ) {
-        self.model = model
-        self.busyReason = busyReason
-        self.primaryScope = primaryScope
-        self.primaryTargets = primaryTargets
-        self.secondaryTargets = secondaryTargets
-        self.visibleIDs = visibleIDs
-        _includeSecondary = State(initialValue: initiallyIncludeSecondary)
+    private func reviewTitle(_ selected: [UpdateItem]) -> String {
+        if selected.isEmpty { return "Select updates to install" }
+        let noun = if selected.allSatisfy({ $0.package == nil }) { "app" }
+            else if selected.allSatisfy({ $0.package != nil }) { "package" }
+            else { "item" }
+        return selected.count == 1 ? "Update 1 \(noun)?" : "Update \(selected.count) \(noun)s?"
     }
 
-    private var activeTargets: [UpdateItem] {
-        primaryTargets + (includeSecondary ? secondaryTargets : [])
-    }
-
-    private var preview: UpdateBatchPreview {
-        UpdateBatchPreview(targets: activeTargets, visibleIDs: includeSecondary ? nil : visibleIDs)
-    }
-
-    private var targetsByID: [String: UpdateItem] {
-        Dictionary(uniqueKeysWithValues: activeTargets.map { ($0.id, $0) })
-    }
-
-    private var selectedTargets: [UpdateItem] {
-        activeTargets.filter { !excludedIDs.contains($0.id) && (!skipRunning || !$0.isRunning) }
-    }
-
-    private var runningCount: Int {
-        activeTargets.count(where: \.isRunning)
-    }
-
-    private var hasMixedActiveScopes: Bool {
-        activeTargets.contains { $0.package == nil } && activeTargets.contains { $0.package != nil }
-    }
-
-    private var hasMixedScopes: Bool {
-        let hasApps = selectedTargets.contains { $0.package == nil }
-        let hasPackages = selectedTargets.contains { $0.package != nil }
-        return hasApps && hasPackages
-    }
-
-    private var reviewTitle: String {
-        let count = selectedTargets.count
-        if count == 0 { return "Select updates to install" }
-        if hasMixedScopes {
-            return count == 1 ? "Update 1 item?" : "Update \(count) items?"
-        }
-        let onlyPackages = selectedTargets.allSatisfy { $0.package != nil }
-        let noun = onlyPackages ? "package" : "app"
-        return count == 1 ? "Update 1 \(noun)?" : "Update \(count) \(noun)s?"
-    }
-
-    private var warningText: String {
-        let hasRunning = selectedTargets.contains(where: \.isRunning)
-        let hasStore = selectedTargets.contains(where: \.isMacAppStoreApp)
-        if !hasRunning {
-            let base = "Evergreen updates selected items one at a time."
-            return hasStore ? base + " macOS may ask for administrator approval." : base
-        }
-        let base = "Save your work first. Evergreen updates items one at a time and may close and reopen running apps."
-        return hasStore ? base + " macOS may ask for administrator approval." : base
-    }
-
-    private var searchNotice: String? {
-        guard preview.outsideSearchCount > 0 else { return nil }
-        let item = primaryScope == .all ? "item" : (primaryScope == .packages ? "package" : "app")
-        let count = preview.outsideSearchCount
-        return "Includes \(count) \(count == 1 ? item : item + "s") outside the current search."
+    private func warningText(_ selected: [UpdateItem]) -> String {
+        var text = selected.contains(where: \.isRunning)
+            ? "Save your work first. Evergreen may close and reopen running apps."
+            : "Evergreen updates selected items one at a time."
+        if selected.contains(where: \.isMacAppStoreApp) { text += " macOS may ask for administrator approval." }
+        return text
     }
 
     private var secondaryLabel: String {
-        let noun = primaryScope == .packages ? "app" : "package"
-        return "Include \(secondaryTargets.count) \(noun) \(secondaryTargets.count == 1 ? "update" : "updates")"
-    }
-
-    private var allEligibleSelected: Bool {
-        let eligible = activeTargets.filter { !skipRunning || !$0.isRunning }
-        return !eligible.isEmpty && eligible.allSatisfy { !excludedIDs.contains($0.id) }
+        let noun = review.secondary.first?.item.package == nil ? "app" : "package"
+        let count = review.secondary.count
+        return "Include \(count) \(noun) \(count == 1 ? "update" : "updates")"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let rows = review.rows
+        let selected = review.selectedTargets
+        let runningCount = rows.count { $0.item.isRunning }
+        let allSelected = !review.isFiltered && selected.count == rows.count && rows.count > 1
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(reviewTitle)
+                Text(reviewTitle(selected))
                     .font(.system(.title3, design: .serif))
                     .accessibilityAddTraits(.isHeader)
-                Text(warningText)
+                Text(warningText(selected))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let searchNotice {
-                Label(searchNotice, systemImage: "line.3.horizontal.decrease.circle")
+            if review.isFiltered || review.showsAllDespiteFilter {
+                Label(review.isFiltered ? "Only matching updates are included." : "Update All ignores this window’s filters.",
+                      systemImage: "line.3.horizontal.decrease.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("updateBatchReview.searchNotice")
             }
 
-            // Selection & scope controls
-            HStack(spacing: 12) {
-                Button(allEligibleSelected ? "Deselect All" : "Select All") {
-                    if allEligibleSelected {
-                        excludedIDs = Set(activeTargets.map(\.id))
-                    } else {
-                        excludedIDs.removeAll()
+            if rows.count > 1 || runningCount > 0 {
+                HStack(spacing: 12) {
+                    if rows.count > 1 {
+                        Button(review.allEligibleSelected ? "Deselect All" : "Select All") { review.toggleAll() }
+                            .buttonStyle(.link)
+                            .font(.caption.weight(.medium))
+                            .disabled(rows.allSatisfy(review.isSkipped))
                     }
-                }
-                .buttonStyle(.link)
-                .font(.caption.weight(.medium))
-
-                Spacer()
-
-                if runningCount > 0 {
-                    Toggle("Skip running (\(runningCount))", isOn: $skipRunning)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
+                    Spacer()
+                    if runningCount > 0 {
+                        Toggle("Skip running (\(runningCount))", isOn: $review.skipRunning)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                    }
                 }
             }
 
-            if !secondaryTargets.isEmpty {
-                Toggle(secondaryLabel, isOn: $includeSecondary)
+            if !review.secondary.isEmpty {
+                Toggle(secondaryLabel, isOn: $review.includeSecondary)
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .font(.callout)
@@ -1457,91 +1428,19 @@ private struct UpdateBatchReview: View {
             }
 
             EvergreenCard {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(preview.rows.enumerated()), id: \.element.id) { index, row in
-                            if index > 0 {
-                                Rectangle().fill(EvergreenTheme.rowDivider).frame(height: 0.5).padding(.leading, 48)
-                            }
-                            let target = targetsByID[row.id]
-                            let skippedByRunning = skipRunning && (target?.isRunning == true)
-                            let isChecked = !skippedByRunning && !excludedIDs.contains(row.id)
-
-                            Button {
-                                guard !skippedByRunning else { return }
-                                if excludedIDs.contains(row.id) {
-                                    excludedIDs.remove(row.id)
-                                } else {
-                                    excludedIDs.insert(row.id)
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                                        .font(.body)
-                                        .foregroundStyle(isChecked ? EvergreenTheme.accent : .secondary)
-                                        .accessibilityHidden(true)
-
-                                    if let path = target?.path {
-                                        ZStack(alignment: .bottomTrailing) {
-                                            AppIconView(path: path, size: 26)
-                                            if target?.isRunning == true {
-                                                Circle()
-                                                    .fill(EvergreenTheme.accent)
-                                                    .frame(width: 7, height: 7)
-                                                    .overlay(Circle().stroke(EvergreenTheme.cardBackground, lineWidth: 1))
-                                                    .offset(x: 1, y: 1)
-                                            }
-                                        }
-                                    } else {
-                                        Image(systemName: target?.package?.symbolName ?? "shippingbox")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 26, height: 26)
-                                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                                    }
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(row.name)
-                                                .font(.callout.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                            if hasMixedActiveScopes {
-                                                MicroBadge(title: target?.package?.kindTitle ?? "App", tint: .secondary)
-                                            }
-                                        }
-                                        if let target {
-                                            VersionDiffView(
-                                                installed: target.installedVersion,
-                                                offered: target.offeredVersion,
-                                                prefix: row.packageKindLabel
-                                            )
-                                        }
-                                        if let location = row.location {
-                                            Text((location as NSString).abbreviatingWithTildeInPath)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if skippedByRunning {
-                                        MicroBadge(title: "Running · skipped", tint: .orange)
-                                    } else if row.isOutsideSearch {
-                                        MicroBadge(title: "Outside search", tint: .secondary)
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .contentShape(Rectangle())
-                                .opacity(skippedByRunning ? 0.5 : 1)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityElement(children: .combine)
-                            .accessibilityValue(isChecked ? "Selected" : "Not selected")
-                        }
+                let entries = ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    if index > 0 {
+                        Rectangle().fill(EvergreenTheme.rowDivider).frame(height: 0.5).padding(.leading, 48)
                     }
+                    reviewRow(row)
                 }
-                .frame(height: 250)
-                .accessibilityLabel("Updates to install")
+                if rows.count <= 3 {
+                    VStack(spacing: 0) { entries }
+                } else {
+                    ScrollView { LazyVStack(spacing: 0) { entries } }
+                        .frame(height: 250)
+                        .accessibilityLabel("Updates to install")
+                }
             }
 
             if !model.canCheck {
@@ -1558,33 +1457,86 @@ private struct UpdateBatchReview: View {
             }
 
             if let submissionError {
-                Label(submissionError, systemImage: "exclamationmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                Label {
+                    Text(submissionError).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                .font(.callout)
             }
 
             HStack {
-                Text("\(selectedTargets.count) of \(activeTargets.count) selected")
+                Text("\(selected.count) of \(rows.count) selected")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(selectedTargets.count == activeTargets.count ? "Update All (\(selectedTargets.count))" : "Update \(selectedTargets.count)") {
-                    let chosen = selectedTargets
-                    if model.startInstallSelection(chosen) {
+                let action = allSelected ? "Update All" : "Update"
+                Button(selected.isEmpty ? action : "\(action) (\(selected.count))") {
+                    if review.deselectChangedApps(running: UpdatesModel.liveRunningApps()) {
+                        submissionError = "Evergreen deselected apps that opened or closed. Review your selection before continuing."
+                    } else if model.startInstallSelection(review.selectedTargets) {
                         dismiss()
                     } else {
-                        submissionError = busyReason ?? "Selected updates are no longer available to install."
+                        submissionError = busyReason ?? "The update list changed. Cancel and review updates again."
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedTargets.isEmpty || !model.canCheck)
+                .disabled(selected.isEmpty || !model.canCheck)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)
         .frame(width: 510)
+    }
+
+    private func reviewRow(_ row: UpdateBatchSelection.Row) -> some View {
+        let item = row.item
+        let skipped = review.isSkipped(row)
+        return Toggle(isOn: Binding(
+            get: { review.isSelected(row) },
+            set: { review.select(row, $0) }
+        )) {
+            HStack(spacing: 10) {
+                if let path = item.path {
+                    AppIconView(path: path, size: 26)
+                } else {
+                    Image(systemName: item.package?.symbolName ?? "shippingbox")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(2)
+                        .help(item.name)
+                    VersionDiffView(installed: item.installedVersion, offered: item.offeredVersion,
+                                    prefix: item.package?.kindTitle)
+                    if let location = row.location {
+                        Text((location as NSString).abbreviatingWithTildeInPath)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(location)
+                    }
+                }
+                Spacer()
+                if item.isRunning {
+                    MicroBadge(title: skipped ? "Running · skipped" : "Running", tint: skipped ? .secondary : EvergreenTheme.accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .toggleStyle(.checkbox)
+        .accessibilityLabel(skipped ? "\(row.accessibilityLabel), skipped" : row.accessibilityLabel)
+        .disabled(skipped)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }

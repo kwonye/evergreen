@@ -18,9 +18,14 @@ Guided setup walks you through App Store updates, when to restart apps, scheduli
 
 Press **⌘1** to open **All Updates** (apps and packages together when a package manager is installed), **⌘2** for **Apps**, or **⌘3** for **Packages**. In any pane, use the toolbar search field to find an app or package by name, status, or action.
 
-1. Open **Apps** to check installed apps. Evergreen checks on launch, hourly while open, and after an update run. It refreshes installed versions when you return. You can refresh the results with **Check for Updates** at the top of **Apps**, next to **Update All…**. If the button is dimmed, wait for Evergreen to finish starting up, loading results, checking for updates, installing an update, or handling a scheduled run. Checking never closes apps or installs anything.
-2. Choose an update to install it, or select **Update All…** to check again and review eligible updates. Evergreen installs only the items you confirm, one at a time. In **History**, select **Latest run** under **All Runs** to read the report stored on your Mac. **No Runs Yet** means reports will appear after your first update or scheduled run.
-3. A **Newer release** with an **Update** button can be installed from Evergreen. For Mac App Store apps, choose **Update…** beside an eligible app and confirm **Enable and Update** the first time. Other releases link to the app or its release page.
+1. Choose **Check for Updates** to refresh results without closing apps or installing anything. Evergreen also checks on launch, hourly while open, and after an update run. It refreshes installed versions when you return.
+2. If some checks didn’t finish, choose **Review Checks** to see the affected items or **Check Again** to retry. Evergreen also names any package managers it couldn’t read. **Installed** separates incomplete checks, manual steps, and excluded items.
+3. Choose **Update All…** to check again and review eligible updates. With a search or category filter, **Update Matches…** limits the review to matching items. **Update All…** in the menu bar always requests a review across apps and packages.
+4. Select the items you want or choose **Skip running** to leave running apps alone. If a selected app opens or closes during review, Evergreen deselects it and asks you to review again. Evergreen installs only the items you confirm, one at a time.
+
+You can also install a single update with **Update**. **Check and Update** can install an update if one is found. For Mac App Store apps, choose **Update…** beside an eligible app and confirm **Enable and Update** the first time. Other releases link to the app or its release page.
+
+In **History**, select **Latest run** under **All Runs** to read the report stored on your Mac. **No Runs Yet** means reports will appear after your first update or scheduled run.
 
 **Managed separately** lists recognized helpers, installers, and local development builds. When a helper matches one installed app or package, its row shows the result of that check. Only the app or package is included in **Update All…**.
 

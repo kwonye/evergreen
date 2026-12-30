@@ -18,9 +18,10 @@ public struct UpdateBatchPreview: Identifiable, Sendable {
     public var outsideSearchCount: Int { rows.count { $0.isOutsideSearch } }
 
     /// Pass nil when there is no search filter, or the visible item IDs when opening the confirmation.
-    public init(targets: [UpdateItem], visibleIDs: Set<String>?) {
+    /// A filtered review can identify copies against the full inventory without adding them as targets.
+    public init(targets: [UpdateItem], visibleIDs: Set<String>?, identifyingAmong inventory: [UpdateItem]? = nil) {
         self.targets = targets
-        let targetsByName = Dictionary(grouping: targets) { $0.name.localizedLowercase }
+        let targetsByName = Dictionary(grouping: inventory ?? targets) { $0.name.localizedLowercase }
         rows = targets.map { target in
             let peers = targetsByName[target.name.localizedLowercase] ?? []
             let location = target.path.flatMap { path in

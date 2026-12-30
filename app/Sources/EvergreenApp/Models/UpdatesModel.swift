@@ -45,6 +45,8 @@ final class UpdatesModel {
     @ObservationIgnored private var automaticChecksEnabled = false
     @ObservationIgnored private var displayedWhitelist: [String] = []
     private(set) var items: [UpdateItem] = []
+    private(set) var unavailableManagers = Set<PackageManagerID>()
+    private(set) var checkWasCancelled = false
     private(set) var state: LoadState = .idle
     private(set) var isChecking = false
     private(set) var isCancellingCheck = false
@@ -148,7 +150,7 @@ final class UpdatesModel {
         }
     }
     func batchCandidates(in scope: Scope) -> [UpdateItem] {
-        items.filter { scope.includes($0) && $0.hasAvailableUpdate && $0.action == .install }
+        items.filter { scope.includes($0) && $0.isBatchCandidate }
     }
     var allBatchCandidates: [UpdateItem] {
         batchCandidates(in: .software) + (app.hasPackageManagers ? batchCandidates(in: .packages) : [])
@@ -260,7 +262,9 @@ final class UpdatesModel {
                 // Only unchanged rows may inherit a previous check.
                 if state == .loaded, items.contains(where: { $0.status == .readyToCheck }) {
                     checkedAt = nil
-                    requestCheck()
+                    // Returning to the window may have queued this inventory during a cancelled check.
+                    // Keep the rows unchecked until a new check is requested or the cooldown ends.
+                    if !checkWasCancelled { requestCheck() }
                 }
                 refreshIfNeeded()
             }
@@ -274,7 +278,9 @@ final class UpdatesModel {
         await app.refreshPackageManagerAvailability()
         do {
             let patterns = app.config.patterns
-            let inventory = try await client.updateInventory(problems: problems)
+            let loaded = try await client.loadUpdateInventory(problems: problems)
+            let inventory = loaded.items
+            unavailableManagers = loaded.unavailableManagers
             displayedWhitelist = patterns
             if cacheClient !== client, let cached = await client.cachedUpdateCheck(), cached.matchesConfig,
                let completed = cached.check.checkedAt, !cached.check.allowsAutomaticCheck(at: Date()) {
@@ -290,12 +296,14 @@ final class UpdatesModel {
         } catch {
             checkedAt = nil
             items = []
+            unavailableManagers = []
             state = .failed("Evergreen couldn’t read your installed apps or configuration.")
             return nil
         }
     }
 
     private func performCheck(_ client: EngineClient) async {
+        checkWasCancelled = false
         defer {
             isChecking = false
             isCancellingCheck = false
@@ -340,6 +348,7 @@ final class UpdatesModel {
         } catch {
             items = inventory
             if error is CancellationError {
+                checkWasCancelled = true
                 app.telemetry.capture(.checkFinished, ["outcome": "cancelled"])
             } else {
                 self.error = "The check couldn’t finish. Try again."

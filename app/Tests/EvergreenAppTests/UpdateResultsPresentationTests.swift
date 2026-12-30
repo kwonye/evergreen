@@ -33,6 +33,8 @@ struct UpdateResultsPresentationTests {
         #expect(rows(.updates, .appStore) == [store])
         #expect(rows(.installed, .current) == [current, formula])
         #expect(rows(.installed, .manual) == [check])
+        let coverage = UpdateCoverage(items: items, unavailableManagers: [], scope: .all)
+        #expect(coverage.detail == "2 need a separate step")
         #expect(UpdateResultsFilter.initial(for: items, searching: false) == .updates)
         #expect(UpdateResultsFilter.initial(for: items, searching: true) == .installed)
     }
@@ -43,7 +45,60 @@ struct UpdateResultsPresentationTests {
         #expect(UpdateResultsFilter.initial(for: items, searching: false) == .installed)
         #expect(items.filter(UpdateResultsFilter.updates.includes).isEmpty)
         #expect(items.filter(UpdateResultsFilter(group: .installed, category: .current).includes).isEmpty)
-        #expect(items.filter(UpdateResultsFilter(group: .installed, category: .manual).includes) == Array(items.dropFirst()))
+        #expect(items.filter(UpdateResultsFilter(group: .installed, category: .manual).includes) == [items[3]])
+    }
+
+    @Test func nativeCheckThatCanInstallIsExplicitAboutBothSteps() {
+        let item = app("Browser", status: .openUpdater, action: .install)
+        let row = UpdateRowPresentation(item: item, hasHeaderAction: false, isInstalling: false)
+        #expect(row.actionTitle == "Check and Update")
+        #expect(!item.hasAvailableUpdate)
+    }
+
+    @Test func excludedItemsAreNotManualWork() {
+        let item = app("Protected", status: .excluded)
+        #expect(!UpdateResultsFilter(group: .installed, category: .manual).includes(item))
+        #expect(UpdateResultsFilter(group: .installed, category: .excluded).includes(item))
+        #expect(UpdateCoverage(items: [item], unavailableManagers: [], scope: .software).summary == "No items checked")
+        #expect(UpdateCoverage(items: [item], unavailableManagers: [], scope: .software).detail == "1 excluded")
+    }
+
+    @Test func missingPackageListsNeverBecomeAnAllClearOrAnAppFailure() {
+        let current = app("Calendar", status: .current)
+        let apps = UpdateCoverage(items: [current], unavailableManagers: [.npm], scope: .software)
+        #expect(!apps.isIncomplete)
+        #expect(apps.listingMessage == nil)
+        #expect(apps.summary == "Up to date")
+        for scope in [UpdatesModel.Scope.all, .packages] {
+            let coverage = UpdateCoverage(items: [current], unavailableManagers: [.npm], scope: scope)
+            #expect(coverage.summary == "Check incomplete")
+            #expect(coverage.listingMessage == "Couldn’t list packages from npm.")
+            #expect(coverage.missingListing(in: .manager(.npm)))
+            #expect(!coverage.missingListing(in: .manager(.pnpm)))
+            #expect(!coverage.missingListing(in: .apps))
+            #expect(coverage.missingListing(in: .all))
+            #expect(coverage.incompleteCount == 0)
+        }
+        let empty = UpdateCoverage(items: [current], unavailableManagers: [], scope: .packages)
+        #expect(!empty.isIncomplete)
+        #expect(empty.summary == "No items found")
+    }
+
+    @Test func reviewIncludesEveryIncompleteCheckWithoutPromotingItToAnOffer() throws {
+        let system = UpdateItem(name: "macOS", bundleID: nil, path: nil, installedVersion: "14",
+                                isRunning: true, isMacAppStoreApp: false, status: .failed, action: .openSystemSettings)
+        let package = try #require(ManagedPackage(manager: .npm, name: "pencil"))
+        let tool = UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
+                              installedVersion: "1", isRunning: false, isMacAppStoreApp: false, status: .failed)
+        let incomplete = [system, tool, app("Browser", status: .inconclusive), app("Notes", status: .readyToCheck)]
+        let items = incomplete + [app("Canvas", status: .available, action: .install), app("Mail", status: .current),
+                                  app("Manual", status: .checkInApp), app("Protected", status: .excluded)]
+        let all = UpdateCoverage(items: items, unavailableManagers: [.uv], scope: .all)
+        #expect(all.summary == "1 update available")
+        #expect(all.incompleteCount == 4)
+        #expect(all.items.filter(UpdateResultsFilter.incomplete.includes) == incomplete)
+        #expect(UpdateCoverage(items: items, unavailableManagers: [], scope: .packages).incompleteCount == 1)
+        #expect(UpdateCoverage(items: items, unavailableManagers: [], scope: .software).incompleteCount == 3)
     }
 
     @Test func manualFallbackKeepsTheConfirmedReleaseAndRecoveryActionVisible() {

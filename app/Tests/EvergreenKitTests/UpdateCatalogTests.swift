@@ -3,6 +3,22 @@ import Testing
 @testable import EvergreenKit
 
 struct UpdateCatalogTests {
+    @Test func aChangedCommandOfferCannotReplaceTheVersionApprovedInReview() throws {
+        let app = sample(path: "/Fixtures/Canvas.app")
+        let runner = UpdaterProcess { args, _ in
+            #expect(args == ["/check"])
+            return processOutput(stdout: #"{"state":"available","target_version":"3"}"#)
+        }
+        let adapter = UpdateBackend(kind: .command, process: runner, checkArguments: ["/check"])
+        #expect(throws: EngineFailure("This update changed. Check for updates again.")) {
+            try UpdateCatalog.recheck(app, using: adapter, reviewedVersion: "2")
+        }
+        #expect(try UpdateCatalog.recheck(app, using: adapter, reviewedVersion: "3").target == "3")
+        let current = UpdaterProcess { _, _ in processOutput(stdout: #"{"state":"current"}"#) }
+        let withdrawn = UpdateBackend(kind: .command, process: current, checkArguments: ["/check"])
+        #expect(try UpdateCatalog.recheck(app, using: withdrawn, reviewedVersion: "2").state == .current)
+    }
+
     @Test func studioPatchMatchesSignedBuildAndSelectsTheMacArchive() throws {
         let hash = String(repeating: "a", count: 64)
         let origin = "https://dl.google.com/android/studio/install"
