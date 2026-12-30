@@ -120,7 +120,37 @@ struct ReviewedInstallTests {
         try await exercise(scenario, running: true, newOwnerStatus: .excluded, mode: .confirmed)
     }
 
-    private func exercise(_ scenario: Scenario, running: Bool, newOwnerStatus: UpdateItem.Status, mode: RunMode? = nil) async throws {
+    @Test(arguments: [Scenario.caskSame, .unmanagedSparkle, .ownedDuringProbe, .ownedDuringQuit,
+                      .caskRemappedAtQuit, .cancelOwnershipRead, .cancelAfterQuitCheck])
+    func unrelatedCompactToolPreservesReviewedAction(_ scenario: Scenario) async throws {
+        try await exercise(scenario, running: true, newOwnerStatus: .excluded, compact: true)
+    }
+
+    @Test(arguments: [Scenario.caskSame, .caskRetapped, .caskRemappedDuringCheck, .caskRemappedAtQuit,
+                      .ownedDuringProbe, .ownedDuringQuit, .cancelOwnershipRead, .cancelAfterQuitCheck].flatMap { scenario in
+        (scenario.runningOnly ? [true] : [true, false]).map { (scenario, $0) }
+    })
+    func reviewedCompactRegistration(_ scenario: Scenario, running: Bool) async throws {
+        try await exercise(scenario, running: running, newOwnerStatus: .excluded, compact: true, compactOwner: true)
+    }
+
+    @Test(arguments: [Scenario.caskSame, .caskRetapped, .ownedDuringProbe, .ownedDuringQuit,
+                      .caskWrongTap, .caskAmbiguous, .caskMissingVersion, .caskChangedAtQuit])
+    func confirmedCompactRegistration(_ scenario: Scenario) async throws {
+        try await exercise(scenario, running: true, newOwnerStatus: .excluded, mode: .confirmed, compact: true, compactOwner: true)
+    }
+
+    enum ConfirmationChange: CaseIterable { case incomplete, replacedAfterQuit, withdrawnWithoutReceipt }
+
+    @Test(arguments: ConfirmationChange.allCases)
+    func confirmedCaskRequiresCurrentEvidence(_ change: ConfirmationChange) async throws {
+        try await exercise(.caskSame, running: true, newOwnerStatus: .excluded, mode: .confirmed,
+                           compact: true, compactOwner: true, change: change)
+    }
+
+    private func exercise(_ scenario: Scenario, running: Bool, newOwnerStatus: UpdateItem.Status,
+                          mode: RunMode? = nil, compact: Bool = false, compactOwner: Bool = false,
+                          change: ConfirmationChange? = nil) async throws {
         let root = temporaryURL()
         defer { try? FileManager.default.removeItem(at: root) }
         let bundle = root.appendingPathComponent("Canvas.app")
@@ -167,8 +197,20 @@ struct ReviewedInstallTests {
         let config = root.appendingPathComponent("config.json")
         let state = root.appendingPathComponent("state")
         let room = root.appendingPathComponent("Caskroom")
-        let metadata = room.appendingPathComponent("canvas/.metadata/one/two/Casks")
+        if compact { try writeCompactTool(in: room) }
+        let metadata = room.appendingPathComponent(compactOwner ? "canvas/.metadata/1/20261229123456.123/Casks" : "canvas/.metadata/one/two/Casks")
         @Sendable func mapCask(_ name: String, file: String = "canvas.json") throws {
+            if compactOwner {
+                if name == "canvas" {
+                    try writeCompactCanvas(in: room, bundle: bundle)
+                } else {
+                    // The replacement remains valid and uses the very same token, path and offer.
+                    let replacement = room.appendingPathComponent("canvas/.metadata/1/20261230123456.123/Casks")
+                    try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+                    try Data("{}".utf8).write(to: replacement.appendingPathComponent(file))
+                }
+                return
+            }
             try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
             try JSONSerialization.data(withJSONObject: ["full_token": name, "artifacts": [["app": [bundle.path]]]])
                 .write(to: metadata.appendingPathComponent(file))
@@ -191,7 +233,8 @@ struct ReviewedInstallTests {
         let settings: String
         if scenario.automaticSparkle {
             settings = #"{"sparkle_cli":"\#(root.path)/sparkle","schedule_scope":"apps","hour":0,"timezone":"UTC"}"#
-        } else if scenario.cask { settings = "{}" }
+        } else if change == .withdrawnWithoutReceipt { settings = #"{"restart_current":false}"# }
+        else if scenario.cask { settings = "{}" }
         else { settings = scenario.sparkle ? sparkle : command }
         try Data(settings.utf8).write(to: config)
         let approved = scenario == .caskComposite ? "2,123" : scenario.sparkle ? "" : "2"
@@ -226,6 +269,11 @@ struct ReviewedInstallTests {
                 return processOutput(stdout: #"{"formulae":[],"casks":[]}"#)
             }
             if args.contains("outdated") {
+                if final && change == .replacedAfterQuit && quit { try writeInfo(feed: "stable", version: "1.5") }
+                if final && change == .withdrawnWithoutReceipt {
+                    try FileManager.default.removeItem(at: room.appendingPathComponent("canvas/.metadata/INSTALL_RECEIPT.json"))
+                    return processOutput(stdout: #"{"casks":[]}"#)
+                }
                 if scenario.acquiresCask {
                     guard newOwnerStatus != .current, FileManager.default.fileExists(atPath: metadata.path) else {
                         return processOutput(stdout: #"{"formulae":[],"casks":[]}"#)
@@ -322,6 +370,9 @@ struct ReviewedInstallTests {
                 confirmed = try JSONDecoder().decode(RunReport.self, from: preview.data).results
                 try #require(confirmed?.map(\.status) == [.planned])
                 try #require(confirmed?.first?.previewID != nil)
+                if change == .incomplete {
+                    try Data("invalid".utf8).write(to: room.appendingPathComponent("tool/.metadata/INSTALL_RECEIPT.json"))
+                }
                 switch scenario {
                 case .ownedBeforeInstall: try mapCask("canvas")
                 case .caskRetapped: try mapCask("other/tap/canvas")
@@ -337,6 +388,11 @@ struct ReviewedInstallTests {
             let report = try JSONDecoder().decode(RunReport.self, from: result.data)
             #expect(!String(decoding: result.data, as: UTF8.self).contains("preview_id"))
             let events = platform.events.withLock { $0 }
+            if let change {
+                #expect(result.exitCode == 2 && report.results.map(\.status) == [.failed])
+                #expect(events == (change == .replacedAfterQuit ? ["quit", "verify", "verify", "relaunch"] : []))
+                return
+            }
             switch scenario {
             case .unmanagedSparkle, .caskSame, .derivedStable:
                 #expect(events.contains(where: { $0.hasPrefix("apply ") && $0.hasSuffix("cancelled=false") }))
@@ -350,6 +406,13 @@ struct ReviewedInstallTests {
             case .reopenedAfterQuit:
                 #expect(report.results.map(\.status) == [.failed])
                 #expect(events == ["sparkle probe", "quit", "verify", "opened"])
+            case .caskWrongTap, .caskAmbiguous, .caskMissingVersion:
+                #expect(report.results.map(\.status) == [.failed])
+                #expect(events.isEmpty)
+            case .caskChangedAtQuit:
+                #expect(report.results.map(\.status) == [.failed])
+                #expect(!events.contains(where: { $0.hasPrefix("apply ") }))
+                #expect(events.suffix(2) == ["verify", "relaunch"])
             case .roomUnavailable, .metadataUnreadable:
                 #expect(result.exitCode == 2 && report.results.map(\.status) == [.failed])
                 #expect(report.results.first?.status.needsAttention == true)
@@ -508,5 +571,77 @@ struct ReviewedInstallTests {
         #expect(checked.status == .failed)
         #expect(checked.action == nil)
         #expect(!checked.detail.contains("network failure"))
+    }
+}
+
+extension ReviewedInstallTests {
+    enum ToolChange: CaseIterable { case unchanged, contradictory, missing, policyChanged, acquiredApp, wrongOffer, cancelled, withdrawnMissing, withdrawnCancelled }
+
+    @Test(arguments: ToolChange.allCases, [true, false])
+    func standaloneToolMustStayStandalone(_ change: ToolChange, scheduled: Bool) async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let room = root.appendingPathComponent("Caskroom")
+        try writeCompactTool(in: room)
+        let brew = root.appendingPathComponent("brew")
+        try Data().write(to: brew)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+        let applying = OSAllocatedUnfairLock(initialState: false)
+        let upgrades = OSAllocatedUnfairLock(initialState: 0)
+        let process = UpdaterProcess(searchPath: root.path) { args, _ in
+            if args.contains("--caskroom") { return processOutput(stdout: room.path) }
+            if args.contains("info") {
+                let version = upgrades.withLock { $0 > 0 ? "2" : "1" }
+                return processOutput(stdout: #"{"formulae":[],"casks":[{"token":"tool","installed":"\#(version)","artifacts":[{"binary":["tool"]}]}]}"#)
+            }
+            if args.contains("outdated") {
+                if applying.withLock({ $0 }), !args.contains("HOMEBREW_FORCE_API_AUTO_UPDATE=1") {
+                    let meta = room.appendingPathComponent("tool/.metadata")
+                    switch change {
+                    case .unchanged: break
+                    case .cancelled: withUnsafeCurrentTask { $0?.cancel() }
+                    case .withdrawnCancelled, .withdrawnMissing:
+                        if change == .withdrawnMissing {
+                            try FileManager.default.removeItem(at: meta.appendingPathComponent("INSTALL_RECEIPT.json"))
+                        } else { withUnsafeCurrentTask { $0?.cancel() } }
+                        return processOutput(stdout: #"{"formulae":[],"casks":[]}"#)
+                    case .wrongOffer:
+                        return processOutput(stdout: #"{"formulae":[],"casks":[{"name":"tool","full_token":"other/tap/tool","current_version":"2"}]}"#)
+                    case .contradictory:
+                        try Data(#"{"artifacts":[]}"#.utf8).write(to: meta.appendingPathComponent("1/20261229123456.123/Casks/tool.json"))
+                    case .missing: try FileManager.default.removeItem(at: meta.appendingPathComponent("INSTALL_RECEIPT.json"))
+                    case .policyChanged: try Data(#"{"explicit":{"appdir":"/Other"}}"#.utf8).write(to: meta.appendingPathComponent("config.json"))
+                    case .acquiredApp:
+                        let bundle = root.appendingPathComponent("Other.app")
+                        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+                        try FileManager.default.createSymbolicLink(at: room.appendingPathComponent("tool/1/Other.app"), withDestinationURL: bundle)
+                        try writeCompactTool(in: room, artifacts: [["app": ["Other.app", ["target": bundle.path]]]])
+                    }
+                }
+                return processOutput(stdout: #"{"formulae":[],"casks":[{"name":"tool","current_version":"2"}]}"#)
+            }
+            if args.contains("upgrade") { upgrades.withLock { $0 += 1 }; return processOutput() }
+            throw EngineFailure("Unexpected fixture invocation")
+        }
+        let platform = Recorder(app: sample(), scenario: .commandSame)
+        let catalog = try UpdateCatalog(configURL: nil, stateDirectory: root, process: process, platform: platform)
+        if scheduled {
+            applying.withLock { $0 = true }
+            let result = await Task { try await catalog.scheduledPackages(apply: true, only: []) }.result
+            if change == .unchanged { #expect(try result.get().map(\.status) == [.updated]) }
+            else if change == .cancelled || change == .withdrawnCancelled { #expect(throws: CancellationError.self) { try result.get() } }
+            else { #expect(try result.get().map(\.status) == [.failed]) }
+        } else {
+            let row = try #require(catalog.inventory().items.first { $0.package?.name == "tool" })
+            let checked = OSAllocatedUnfairLock(initialState: UpdateItem?.none)
+            try await catalog.check([row]) { item in checked.withLock { $0 = item } }
+            let target = try #require(checked.withLock { $0 })
+            try #require(target.action == .install)
+            applying.withLock { $0 = true }
+            let result = await Task { try await catalog.install(target) }.result
+            if change == .unchanged { #expect(try result.get().status == .current) }
+            else { #expect(throws: (any Error).self) { try result.get() } }
+        }
+        #expect(upgrades.withLock { $0 } == (change == .unchanged ? 1 : 0))
     }
 }

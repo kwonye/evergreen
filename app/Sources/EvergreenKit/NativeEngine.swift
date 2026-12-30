@@ -101,14 +101,16 @@ struct NativeEngine {
         func handle(_ app: ManagedApp, preview: RunResult? = nil) -> AppOutcome {
             func validate(_ backend: UpdateBackend) throws {
                 try registry.confirmCaskOwnership(of: app.path, using: backend)
-                if backend.kind == .sparkle { try registry.confirmBundleRoute(for: app, using: backend) }
+                if backend.kind == .sparkle || backend.kind == .homebrew {
+                    try registry.confirmBundleRoute(for: app, using: backend)
+                }
                 try registry.confirmConfiguration(for: app, at: configURL)
             }
             return coordinator.handle(app, apply: apply, revalidateSelection: true,
-                                      preview: preview, cask: registry.casks[app.path],
+                                      preview: preview, cask: registry.registrationID(for: app.path),
                                       validateBeforeQuit: validate, validateAfterQuit: validate)
         }
-        let apps = inventory.filter { !due || registry.casks[$0.path] == nil }
+        let apps = inventory.filter { !due || registry.cask(for: $0.path) == nil }
         if let confirmed {
             let byIdentity = Dictionary(uniqueKeysWithValues: apps.map { ($0.identity, $0) })
             return confirmed.map { target in

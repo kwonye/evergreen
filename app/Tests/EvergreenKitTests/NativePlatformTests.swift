@@ -140,7 +140,7 @@ import Testing
         let runner = UpdaterProcess { args, _ in
             commands.withLock { $0.append(args) }
             if args[1] == "outdated", args[0] == "/brew" {
-                return processOutput(stdout: #"{"casks":[{"name":"sample"}]}"#)
+                return processOutput(stdout: #"{"casks":[{"name":"sample","current_version":"2"}]}"#)
             }
             if args[1] == "outdated" { return processOutput(stdout: "1234 Other (2)\n123 Sample (2)") }
             return processOutput()

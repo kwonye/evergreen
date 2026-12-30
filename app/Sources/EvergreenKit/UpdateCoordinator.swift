@@ -134,6 +134,10 @@ struct UpdateCoordinator {
             }
             if let preview {
                 guard let id = preview.previewID, id == UpdateCatalog.previewIdentity(for: app, backend: backend, cask: cask) else {
+                    // A lost registration might be a failed read. Surface incomplete
+                    // evidence as a failure even when it also changed the preview ID.
+                    if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, { try validateBeforeQuit(backend) }),
+                       rejection.status == .failed { return rejection }
                     return AppOutcome(app: app, status: .skipped, detail: "This app’s update action changed. Preview again to include it.")
                 }
             }
@@ -156,17 +160,17 @@ struct UpdateCoordinator {
                 result.detail = "Update availability is unknown. Evergreen leaves this app running."
                 return result
             }
+            let started = Date()
+            if check.state == .available { signer = try backend.stagedRelease?.team ?? platform.signer(app) }
+            if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, { try validateBeforeQuit(backend) }) {
+                return rejection
+            }
             if check.state == .current && !app.stale && !config.restartCurrent {
                 result.status = .current
                 result.detail = check.detail
                 return result
             }
 
-            let started = Date()
-            if check.state == .available { signer = try backend.stagedRelease?.team ?? platform.signer(app) }
-            if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, { try validateBeforeQuit(backend) }) {
-                return rejection
-            }
             if revalidateSelection, try !app.stillMatches(platform.current(app)) {
                 return AppOutcome(app: app, status: .skipped, detail: "The running instance changed after preview. Preview again to include it.")
             }
@@ -183,6 +187,13 @@ struct UpdateCoordinator {
                 if !backend.managesLifecycle, let validateAfterQuit {
                     try platform.checkSignature(app, expectedTeam: signer)
                     try Task.checkCancellation()
+                    if let version = check.caskVersion {
+                        let brew = BrewPackages(executable: backend.executable, process: backend.process)
+                        guard try brew.recheckedOffer(for: backend.identifier, reviewedVersion: version) != nil else {
+                            throw EngineFailure("This update changed. Check for updates again.")
+                        }
+                        try Task.checkCancellation()
+                    }
                     try validateAfterQuit(backend)
                     guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
                     try Task.checkCancellation()

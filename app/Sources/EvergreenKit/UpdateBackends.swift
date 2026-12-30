@@ -4,6 +4,8 @@ struct UpdateCheck {
     enum State: String { case available, current, unknown }
     let state: State
     var target = ""
+    /// The cask version can differ from the installed app’s marketing version.
+    var caskVersion: String?
     var detail = ""
     var requiresUserAction = false
 }
@@ -63,14 +65,10 @@ struct UpdateBackend: Sendable {
             default: throw EngineFailure("Sparkle probe exited \(result.exitCode); needs attention")
             }
         case .homebrew:
-            let output = try process.checked([executable, "outdated", "--cask", "--json=v2", identifier], 180)
-            let data = try object(output)
-            guard let casks = data["casks"] as? [[String: Any]] else {
-                throw EngineFailure("Homebrew returned an invalid cask list")
-            }
-            let token = identifier.split(separator: "/").last.map(String.init)
-            let listed = casks.contains { $0["name"] as? String == token && $0["pinned"] as? Bool != true }
-            return UpdateCheck(state: listed ? .available : .current, detail: "Homebrew cask catalog result")
+            let brew = BrewPackages(executable: executable, process: process)
+            let offer = try brew.recheckedOffer(for: identifier, reviewedVersion: nil)
+            return UpdateCheck(state: offer == nil ? .current : .available, caskVersion: offer?.version,
+                               detail: "Homebrew cask catalog result")
         case .appStore:
             let output = try process.checked([executable, "outdated"], 180)
             let listed = output.split(whereSeparator: \.isNewline).contains {
@@ -218,6 +216,7 @@ struct BackendRegistry: Sendable {
     let process: UpdaterProcess
     let config: EngineConfiguration
     let brew: String?
+    private let inventory: CaskInventory
     let casks: [String: String]
     let includeBundledSparkle: Bool
 
@@ -240,7 +239,21 @@ struct BackendRegistry: Sendable {
         self.config = config
         self.includeBundledSparkle = includeBundledSparkle
         brew = process.executable(named: "brew")
-        casks = brew.map { Self.installedCasks(brew: $0, process: includeBundledSparkle || resolveCaskroom ? process : nil) } ?? [:]
+        inventory = brew.map {
+            Self.inventory(brew: $0, process: includeBundledSparkle || resolveCaskroom ? process : nil)
+        } ?? CaskInventory()
+        casks = inventory.names
+    }
+
+    func cask(for path: String) -> String? {
+        guard !casks.isEmpty else { return nil }
+        return casks[path] ?? canonicalPath(path).flatMap { casks[$0] }
+    }
+
+    func registrationID(for path: String) -> String? {
+        guard inventory.complete else { return "unconfirmed" }
+        guard !casks.isEmpty else { return nil }
+        return (inventory.owners[path] ?? canonicalPath(path).flatMap { inventory.owners[$0] })?.registrationID
     }
 
     func discoverGoogleApps() -> [String: String] {
@@ -280,7 +293,7 @@ struct BackendRegistry: Sendable {
                                  applyArguments: try argv("apply", spec: spec))
         }
         if kind == "sparkle" || (automatic && app.metadata.hints.contains("sparkle") && sparkleCLI != nil
-                                 && (!includeBundledSparkle || casks[app.path] == nil)) {
+                                 && (!includeBundledSparkle || cask(for: app.path) == nil)) {
             let declared = try? BundleMetadata.info(app.path)["SUFeedURL"] as? String
             let publicFeed = app.metadata.hints.contains("sparkle") && isPublicSparkleFeed(declared)
             let feed = publicFeed ? nil : knownSparkleFeed(for: app)
@@ -291,8 +304,8 @@ struct BackendRegistry: Sendable {
                 return UpdateBackend(kind: .sparkle, process: process, executable: command, sparkleFeed: feed, bundleFeed: declared)
             }
         }
-        if kind == "homebrew" || (automatic && casks[app.path] != nil) {
-            guard let brew, let token = casks[app.path],
+        if kind == "homebrew" || (automatic && cask(for: app.path) != nil) {
+            guard let brew, let token = cask(for: app.path),
                   spec["cask"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }).map({ $0 == token }) ?? true else {
                 throw EngineFailure("Exact app path is not an installed Homebrew cask")
             }
@@ -422,22 +435,45 @@ struct BackendRegistry: Sendable {
     /// Only discovery can use the conventional location as a fallback. Missing evidence
     /// and conflicting registrations must never confirm that an app is unmanaged.
     func confirmCaskOwnership(of path: String, using backend: UpdateBackend? = nil) throws {
-        try Task.checkCancellation()
         let changed = EngineFailure("This app changed. Check for updates again.")
-        guard process.executable(named: "brew") == brew else { throw changed }
-        guard let brew else { return }
+        let live = try currentInventory()
+        let key = inventory.owners[path] == nil ? canonicalPath(path) ?? path : path
+        let reviewed = inventory.owners[key]
+        guard live.root == inventory.root, live.owners[key] == reviewed else { throw changed }
+        if let backend, backend.kind == .homebrew {
+            guard reviewed?.name == backend.identifier,
+                  live.owners.values.count(where: { $0.name == backend.identifier }) == 1 else { throw changed }
+        }
+    }
+
+    func standaloneID(for installed: InstalledPackage) -> String? {
+        guard inventory.complete, let registration = inventory.standalone[installed.package.name],
+              registration.version == installed.version else { return nil }
+        return registration.registrationID
+    }
+
+    /// A stale package listing must not turn an app update into an unattended tool upgrade.
+    func confirmStandalone(_ installed: InstalledPackage, registrationID: String?) throws {
+        let live = try currentInventory()
+        guard live.root == inventory.root, let registrationID, registrationID == standaloneID(for: installed),
+              live.standalone[installed.package.name] == inventory.standalone[installed.package.name] else {
+            throw EngineFailure("This package changed. Check for updates again.")
+        }
+    }
+
+    private func currentInventory() throws -> CaskInventory {
+        try Task.checkCancellation()
+        guard process.executable(named: "brew") == brew else {
+            throw EngineFailure("This app changed. Check for updates again.")
+        }
+        guard let brew else { return CaskInventory() }
         let root = Self.caskroom(brew: brew, process: process)
         try Task.checkCancellation()
         guard let root else { throw Self.ownershipUnavailable }
-        let live = Self.caskInventory(at: root)
+        let live = CaskInventory(at: root)
         try Task.checkCancellation()
-        let reviewed = casks[path]
-        guard live.complete else { throw Self.ownershipUnavailable }
-        guard live.owners[path] == reviewed.map({ Set([$0]) }) else { throw changed }
-        if let backend, backend.kind == .homebrew {
-            guard reviewed == backend.identifier,
-                  live.owners.values.count(where: { $0.contains(backend.identifier) }) == 1 else { throw changed }
-        }
+        guard inventory.complete, live.complete else { throw Self.ownershipUnavailable }
+        return live
     }
 
     private static func caskroom(brew: String, process: UpdaterProcess?) -> URL? {
@@ -447,50 +483,13 @@ struct BackendRegistry: Sendable {
     }
 
     static func installedCasks(brew: String, process: UpdaterProcess?) -> [String: String] {
-        let base = URL(fileURLWithPath: brew).resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
-        let prefix = base.lastPathComponent == "Homebrew" ? base.deletingLastPathComponent() : base
-        let root = caskroom(brew: brew, process: process) ?? prefix.appendingPathComponent("Caskroom")
-        return caskInventory(at: root).owners.compactMapValues { $0.count == 1 ? $0.first : nil }
+        inventory(brew: brew, process: process).names
     }
 
-    private static func caskInventory(at root: URL) -> (owners: [String: Set<String>], complete: Bool) {
-        var complete = true
-        func children(_ url: URL) -> [URL] {
-            do {
-                return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                // A fresh installation can have no casks, and not every version has JSON metadata.
-                return []
-            } catch {
-                complete = false
-                return []
-            }
-        }
-        var casks: [String: Set<String>] = [:]
-        for cask in children(root) where cask.hasDirectoryPath {
-            let metadata = children(cask.appendingPathComponent(".metadata")).filter(\.hasDirectoryPath).flatMap(children)
-            for version in metadata where version.hasDirectoryPath {
-                for file in children(version.appendingPathComponent("Casks")) where file.pathExtension == "json" {
-                    guard let raw = try? Data(contentsOf: file),
-                          let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                          let artifacts = object["artifacts"] as? [[String: Any]] else {
-                        complete = false
-                        continue
-                    }
-                    for artifact in artifacts where artifact["app"] != nil {
-                        guard let app = artifact["app"] as? [Any], let name = app.first as? String, !name.isEmpty else {
-                            complete = false
-                            continue
-                        }
-                        let options = app.dropFirst().first as? [String: Any]
-                        let destination = options?["target"] as? String ?? artifact["target"] as? String ?? name
-                        let path = destination.hasPrefix("/") ? destination : "/Applications/" + destination
-                        let token = object["full_token"] as? String ?? cask.lastPathComponent
-                        casks[path, default: []].insert(token)
-                    }
-                }
-            }
-        }
-        return (casks, complete)
+    private static func inventory(brew: String, process: UpdaterProcess?) -> CaskInventory {
+        if let root = caskroom(brew: brew, process: process) { return CaskInventory(at: root) }
+        let base = URL(fileURLWithPath: brew).resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
+        let prefix = base.lastPathComponent == "Homebrew" ? base.deletingLastPathComponent() : base
+        return CaskInventory(at: prefix.appendingPathComponent("Caskroom"), resolved: process == nil)
     }
 }

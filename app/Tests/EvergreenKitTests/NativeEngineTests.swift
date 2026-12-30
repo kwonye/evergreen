@@ -66,7 +66,7 @@ import Testing
     }
 
     enum OwnershipCheck: CaseIterable {
-        case unmanaged, lookupFailed, missingArtifacts, cancelled
+        case unmanaged, compactTool, lookupFailed, missingArtifacts, cancelled
     }
 
     @Test(arguments: OwnershipCheck.allCases)
@@ -83,6 +83,7 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
         let manifest = check == .missingArtifacts ? "{}" : #"{"artifacts":[{"app":["Other.app"]}]}"#
         try Data(manifest.utf8).write(to: metadata.appendingPathComponent("other.json"))
+        if check == .compactTool || check == .cancelled { try writeCompactTool(in: room) }
         let config = root.appendingPathComponent("config.json")
         try Data(#"{"restart_unmanaged":true}"#.utf8).write(to: config)
 
@@ -105,7 +106,7 @@ import Testing
         let report = try JSONDecoder().decode(RunReport.self, from: result.data)
         #expect(probes.withLock { $0 } == 2)
         switch check {
-        case .unmanaged:
+        case .unmanaged, .compactTool:
             #expect(report.results.map(\.status) == [.restartOnlyUnverified])
             #expect(platform.events.suffix(2) == ["relaunch", "verify"])
         case .lookupFailed, .missingArtifacts:
@@ -114,7 +115,7 @@ import Testing
         case .cancelled:
             #expect(Task.isCancelled && report.results.map(\.status) == [.deferred])
         }
-        if check != .unmanaged {
+        if check != .unmanaged && check != .compactTool {
             #expect(!platform.events.contains("quit") && !platform.events.contains("relaunch"))
         }
     }

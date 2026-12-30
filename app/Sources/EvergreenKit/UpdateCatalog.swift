@@ -269,7 +269,7 @@ struct UpdateCatalog: Sendable {
                               isMacAppStoreApp: app.metadata.hints.contains("app-store"),
                               repository: repository(for: app),
                               status: .readyToCheck, action: nil)
-        if let name = registry.casks[app.path], !item.isMacAppStoreApp {
+        if let name = registry.cask(for: app.path), !item.isMacAppStoreApp {
             item.package = ManagedPackage(name: name, kind: .cask)
         }
         if config.whitelisted(app.bundleID) {
@@ -320,7 +320,11 @@ struct UpdateCatalog: Sendable {
         case .system:
             item.sourceLabel = "macOS Software Update"
         }
-        item.routeID = route.identity
+        if let registration = registry.registrationID(for: app.path), let action = route.identity {
+            item.routeID = Route.digest([[action, registration]])
+        } else {
+            item.routeID = route.identity
+        }
         return (item, route)
     }
 
@@ -583,7 +587,7 @@ struct UpdateCatalog: Sendable {
     func scheduledReleases(_ installed: [ManagedApp], only: Set<String>, problems: UpdateProblems? = nil) async throws -> [AppOutcome] {
         let eligible = installed.filter { app in
             (only.isEmpty || only.contains(app.bundleID)) && !app.isProtected && !config.whitelisted(app.bundleID) &&
-                registry.casks[app.path] == nil && !app.metadata.hints.contains("app-store") &&
+                registry.cask(for: app.path) == nil && !app.metadata.hints.contains("app-store") &&
                 canonicalPath(app.path) == app.path
         }
         guard !eligible.isEmpty else { return [] }
@@ -662,8 +666,10 @@ struct UpdateCatalog: Sendable {
 
     private func packageItem(_ installed: InstalledPackage) -> UpdateItem {
         let package = installed.package
+        let registration = package.kind == .cask ? registry.standaloneID(for: installed) : nil
+        let eligible = installed.canUpgrade && (package.kind != .cask || registration != nil)
         return UpdateItem(name: package.name, bundleID: nil, path: nil, package: package,
-                          packageCanUpgrade: installed.canUpgrade, packageNote: installed.note,
+                          packageCanUpgrade: eligible, packageNote: installed.note, routeID: registration,
                           installedVersion: installed.version, isRunning: false, isMacAppStoreApp: false,
                           repository: nil, status: installed.pinned ? .excluded : .readyToCheck, action: nil,
                           detail: installed.pinned ? package.manager.pinnedDetail : installed.note,
@@ -703,13 +709,24 @@ struct UpdateCatalog: Sendable {
         return item
     }
 
+    private func recheckedOffer(_ package: ManagedPackage, version: String, manager: any PackageManager) async throws -> PackageOffer? {
+        if package.kind == .cask, let brew = manager as? BrewPackages {
+            return try brew.recheckedOffer(for: package.name, reviewedVersion: version)
+        }
+        return try await manager.outdated()[package.offerID]
+    }
+
     private func installPackage(_ package: ManagedPackage, target: UpdateItem) async throws -> UpdateItem {
         guard let manager = packageManager(package.manager), let before = try manager.installed()[package] else {
             throw EngineFailure("This package is no longer installed. Check for updates again.")
         }
         if before.pinned { return packageItem(before) }
-        let offers = try await manager.outdated()
-        guard let offer = offers[package.offerID] else { return packageResult(packageItem(before), offers: offers, canUpgrade: false) }
+        let offer = try await recheckedOffer(package, version: target.offeredVersion, manager: manager)
+        if package.kind == .cask { try registry.confirmStandalone(before, registrationID: target.routeID) }
+        try Task.checkCancellation()
+        guard let offer else {
+            return packageResult(packageItem(before), offers: [:], canUpgrade: false)
+        }
         guard Self.isInstallable(offer, canUpgrade: before.canUpgrade), !offer.pinned,
               before.version == target.installedVersion, offer.version == target.offeredVersion else {
             throw EngineFailure("This package changed. Check for updates again.")
@@ -788,7 +805,7 @@ struct UpdateCatalog: Sendable {
                                    manager: any PackageManager, apply: Bool, only: Set<String>) async throws -> [AppOutcome] {
         let apps = manager.id != .homebrew || registry.casks.isEmpty ? [] : try platform.installedApps()
         let byCask = Dictionary(grouping: apps.compactMap { app in
-            registry.casks[app.path].map { (name: $0, app: app) }
+            registry.cask(for: app.path).map { (name: $0, app: app) }
         }, by: \.name)
         var results: [AppOutcome] = []
         for before in installed.values.sorted(by: { $0.package.id < $1.package.id }) {
@@ -825,7 +842,10 @@ struct UpdateCatalog: Sendable {
                 return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The update is no longer eligible.")
             }
             // Homebrew answers in one quick call, so its offer is confirmed again right before the upgrade.
-            let currentOffer = manager.id == .homebrew ? try await manager.outdated()[package.offerID] : offer
+            let currentOffer = manager.id == .homebrew
+                ? try await recheckedOffer(package, version: offer.version, manager: manager) : offer
+            if package.kind == .cask { try registry.confirmStandalone(current, registrationID: registry.standaloneID(for: before)) }
+            try Task.checkCancellation()
             guard let currentOffer, !currentOffer.pinned else {
                 return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The update is no longer eligible.")
             }

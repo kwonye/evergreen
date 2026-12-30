@@ -99,6 +99,9 @@ extension BrewPackagesTests {
         try Data(#"{"hour":0,"minute":0,"schedule_scope":"packages","automatic_runs":true}"#.utf8).write(to: config)
         let commands = OSAllocatedUnfairLock(initialState: [String]())
         let refreshes = OSAllocatedUnfairLock(initialState: 0)
+        for token in ["ngrok", "android-commandlinetools"] {
+            try writeCompactTool(in: root.appendingPathComponent("Caskroom"), token: token)
+        }
         let runner = UpdaterProcess(searchPath: root.path) { args, _ in
             let output: String
             switch args {
@@ -115,6 +118,9 @@ extension BrewPackagesTests {
                   {"token":"other","installed":"1","artifacts":[{"binary":["other"]},{"artifact":["Other.app"],"target":"/Applications/Other.app"}]}
                 ]}
                 """
+            case [brew.path, "outdated", "--cask", "--json=v2", "ngrok"],
+                 [brew.path, "outdated", "--cask", "--json=v2", "android-commandlinetools"]:
+                output = #"{"casks":[{"name":"\#(args.last ?? "")","current_version":"2"}]}"#
             case freshBrewCheck(brew.path), [brew.path, "outdated", "--json=v2"]:
                 if args == freshBrewCheck(brew.path) { refreshes.withLock { $0 += 1 } }
                 guard refreshes.withLock({ $0 }) > 0 else {
