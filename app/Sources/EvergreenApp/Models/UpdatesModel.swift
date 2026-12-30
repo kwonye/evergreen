@@ -457,7 +457,7 @@ final class UpdatesModel {
         live.id == reviewed.id && live.bundleID == reviewed.bundleID && live.package == reviewed.package
             && live.installedVersion == reviewed.installedVersion && live.installedBuild == reviewed.installedBuild
             && live.offeredVersion == reviewed.offeredVersion && live.isMacAppStoreApp == reviewed.isMacAppStoreApp
-            && live.repository == reviewed.repository
+            && live.repository == reviewed.repository && live.hasSameUpdateRoute(as: reviewed)
     }
 
     private func reviewedTargets(_ approved: [UpdateItem], in candidates: [UpdateItem]) -> [UpdateItem] {

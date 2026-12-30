@@ -287,22 +287,27 @@ private func entries(_ installed: [InstalledPackage]) -> [ManagedPackage: Instal
 }
 
 /// `{"name": {"current": …, "latest": …}}`, the shape `npm outdated --json` and `pnpm outdated --format json` share.
-private func javaScriptOffers(_ output: ProcessOutput, manager: PackageManagerID) throws -> [String: PackageOffer] {
-    let text = String(decoding: output.stdout, as: UTF8.self)
-    guard let rows = try jsonObject(text, from: manager) as? [String: Any],
+private func javaScriptOffers(_ output: ProcessOutput, manager: PackageManagerID,
+                              linkedPackages: () throws -> Set<String> = { [] }) throws -> [String: PackageOffer] {
+    guard let rows = try? JSONSerialization.jsonObject(with: output.stdout) as? [String: Any],
           output.exitCode == 0 || (output.exitCode == 1 && !rows.isEmpty) else { throw manager.invalidListing }
-    // "error" may itself be a package name. It must still be a real outdated row.
-    if let error = rows["error"] {
-        guard let fields = error as? [String: Any], fields["current"] is String, fields["latest"] is String else {
-            throw manager.invalidListing
+    var offers: [String: PackageOffer] = [:]
+    var missingCurrent = Set<String>()
+    for (name, value) in rows {
+        guard let fields = value as? [String: Any], let package = ManagedPackage(manager: manager, name: name),
+              let latest = fields["latest"] as? String, ManagedPackage.isValidVersion(latest) else { throw manager.invalidListing }
+        // npm omits "current" for some linked checkouts. Confirm the link before ignoring such a row.
+        if fields["current"] == nil, let wanted = fields["wanted"] as? String, ManagedPackage.isValidVersion(wanted) {
+            missingCurrent.insert(name)
+            continue
+        }
+        guard let current = fields["current"] as? String, ManagedPackage.isValidVersion(current) else { throw manager.invalidListing }
+        if latest != current {
+            offers[package.offerID] = PackageOffer(version: latest, pinned: false)
         }
     }
-    return Dictionary(rows.compactMap { name, value -> (String, PackageOffer)? in
-        guard let fields = value as? [String: Any], let current = fields["current"] as? String, !current.isEmpty,
-              let latest = fields["latest"] as? String, latest != current, ManagedPackage.isValidVersion(latest),
-              let package = ManagedPackage(manager: manager, name: name) else { return nil }
-        return (package.offerID, PackageOffer(version: latest, pinned: false))
-    }, uniquingKeysWith: { first, _ in first })
+    if !missingCurrent.isEmpty, try !missingCurrent.isSubset(of: linkedPackages()) { throw manager.invalidListing }
+    return offers
 }
 
 // MARK: - JavaScript
@@ -322,24 +327,35 @@ struct NPMPackages: PackageManager {
     let process: UpdaterProcess
     var id: PackageManagerID { .npm }
 
-    func installed() throws -> [ManagedPackage: InstalledPackage] {
+    private func dependencies() throws -> [String: Any] {
         // `npm ls` exits 1 for problems such as an invalid peer dependency but still prints the tree.
         let result = try process.run([executable, "ls", "--global", "--depth=0", "--json", "--long"], 180)
         guard let root = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
               result.exitCode == 0 || (result.exitCode == 1 && root["dependencies"] != nil) else { throw id.invalidListing }
-        let dependencies = try globalDependencies(root, manager: id)
-        return entries(dependencies.compactMap { name, value -> InstalledPackage? in
+        return try globalDependencies(root, manager: id)
+    }
+
+    private func isLinked(_ fields: [String: Any]) -> Bool {
+        fields["link"] as? Bool == true || (fields["path"] as? String).map(isSymbolicLink) == true
+    }
+
+    func installed() throws -> [ManagedPackage: InstalledPackage] {
+        try entries(dependencies().compactMap { name, value -> InstalledPackage? in
             // Linked packages are local checkouts; reinstalling from the registry would replace the link.
             guard let fields = value as? [String: Any], let version = fields["version"] as? String,
-                  ManagedPackage.isValidVersion(version), fields["link"] as? Bool != true,
-                  !((fields["path"] as? String).map(isSymbolicLink) ?? false),
+                  ManagedPackage.isValidVersion(version), !isLinked(fields),
                   let package = ManagedPackage(manager: .npm, name: name) else { return nil }
             return InstalledPackage(package: package, versions: [version], pinned: false, canUpgrade: true)
         })
     }
 
     func outdated() async throws -> [String: PackageOffer] {
-        try javaScriptOffers(process.run([executable, "outdated", "--global", "--json"], 180), manager: id)
+        try javaScriptOffers(process.run([executable, "outdated", "--global", "--json"], 180), manager: id) {
+            Set(try dependencies().compactMap { name, value in
+                guard let fields = value as? [String: Any], isLinked(fields) else { return nil }
+                return name
+            })
+        }
     }
 
     func upgrade(_ package: ManagedPackage, to version: String) throws {
@@ -421,26 +437,44 @@ struct YarnPackages: PackageManager {
 
     func outdated() async throws -> [String: PackageOffer] {
         guard let folder = try globalFolder() else { throw EngineFailure("Yarn couldn’t find its global packages.") }
-        let text = try process.output(command + ["--cwd", folder.path, "outdated", "--json"], 180, accepting: [0, 1])
-        return Self.offers(fromJSONLines: text)
+        let result = try process.run(command + ["--cwd", folder.path, "outdated", "--json"], 180)
+        return try Self.offers(fromJSONLines: String(decoding: result.stdout, as: UTF8.self),
+                               stderr: result.stderrText, exitCode: result.exitCode)
     }
 
     /// `yarn outdated --json` prints one JSON object per line; the table holds Package, Current, Wanted, Latest.
-    static func offers(fromJSONLines text: String) -> [String: PackageOffer] {
+    static func offers(fromJSONLines text: String, stderr: String = "", exitCode: Int32 = 0) throws -> [String: PackageOffer] {
+        let failure = PackageManagerID.yarn.invalidListing
+        guard exitCode == 0 || exitCode == 1 else { throw failure }
         var offers: [String: PackageOffer] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
+        var seen = Set<String>()
+        var unrecognized = false
+        for line in (text + "\n" + stderr).split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
             guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  object["type"] as? String == "table", let table = object["data"] as? [String: Any],
+                  let type = object["type"] as? String else {
+                if trimmed.hasPrefix("{") || trimmed.lowercased().hasPrefix("error") { throw failure }
+                if !trimmed.hasPrefix("warning ") { unrecognized = true }
+                continue
+            }
+            if ["info", "warning", "success", "verbose", "step", "log"].contains(type) { continue }
+            guard type == "table", let table = object["data"] as? [String: Any],
                   let head = table["head"] as? [String], let body = table["body"] as? [[String]],
+                  Set(head).count == head.count,
                   let nameColumn = head.firstIndex(of: "Package"), let currentColumn = head.firstIndex(of: "Current"),
-                  let latestColumn = head.firstIndex(of: "Latest") else { continue }
-            for row in body where row.count > max(nameColumn, currentColumn, latestColumn) {
+                  let latestColumn = head.firstIndex(of: "Latest") else { throw failure }
+            for row in body {
+                guard row.count > max(nameColumn, currentColumn, latestColumn),
+                      let package = ManagedPackage(manager: .yarn, name: row[nameColumn]),
+                      seen.insert(package.offerID).inserted,
+                      ManagedPackage.isValidVersion(row[currentColumn]),
+                      ManagedPackage.isValidVersion(row[latestColumn]) else { throw failure }
                 let latest = row[latestColumn]
-                guard latest != row[currentColumn], ManagedPackage.isValidVersion(latest),
-                      let package = ManagedPackage(manager: .yarn, name: row[nameColumn]) else { continue }
-                offers[package.offerID] = PackageOffer(version: latest, pinned: false)
+                if latest != row[currentColumn] { offers[package.offerID] = PackageOffer(version: latest, pinned: false) }
             }
         }
+        if seen.isEmpty && (exitCode != 0 || unrecognized) { throw failure }
         return offers
     }
 

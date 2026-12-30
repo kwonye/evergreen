@@ -12,9 +12,9 @@ public enum StoreBundleInstaller {
             return
         }
         do {
-            guard geteuid() == 0, arguments.count == 6 else { throw EngineFailure("Administrator approval is required.") }
+            guard geteuid() == 0, arguments.count == 7 else { throw EngineFailure("Administrator approval is required.") }
             try replace(source: arguments[0], receiptPath: arguments[1], destination: arguments[2],
-                        id: arguments[3], oldVersion: arguments[4], oldBuild: arguments[5])
+                        id: arguments[3], oldVersion: arguments[4], oldBuild: arguments[5], reviewedVersion: arguments[6])
             print("installed")
         } catch {
             print(error.localizedDescription)
@@ -52,7 +52,7 @@ public enum StoreBundleInstaller {
     }
 
     private static func replace(source: String, receiptPath: String, destination: String,
-                                id: String, oldVersion: String, oldBuild: String) throws {
+                                id: String, oldVersion: String, oldBuild: String, reviewedVersion: String) throws {
         let fm = FileManager.default
         guard supportedDestination(destination), canonicalPath(source) == source, source != destination,
               try BundleMetadata.info(destination)["CFBundleIdentifier"] as? String == id,
@@ -69,6 +69,9 @@ public enum StoreBundleInstaller {
         try fm.copyItem(at: URL(fileURLWithPath: source), to: candidate)
         guard storeTeam(candidate.path, bundleID: id) == team else { throw EngineFailure("The staged app signature is invalid.") }
         let new = try BundleMetadata.read(candidate.path, observed: [], fingerprintExecutable: false)
+        guard matchesReview(new.version, reviewedVersion: reviewedVersion) else {
+            throw EngineFailure("The downloaded version changed. Check for updates again.")
+        }
         guard versionIncreases(oldVersion: oldVersion, oldBuild: oldBuild, newVersion: new.version, newBuild: new.build) else {
             throw EngineFailure("The replacement isn’t newer than the installed app.")
         }
@@ -99,6 +102,10 @@ public enum StoreBundleInstaller {
         guard renameatx_np(AT_FDCWD, candidate.path, AT_FDCWD, destination, UInt32(RENAME_SWAP)) == 0 else {
             throw NativeState.posixError()
         }
+    }
+
+    static func matchesReview(_ version: String, reviewedVersion: String) -> Bool {
+        version == reviewedVersion && !version.isEmpty && version == version.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func versionIncreases(oldVersion: String, oldBuild: String, newVersion: String, newBuild: String) -> Bool {

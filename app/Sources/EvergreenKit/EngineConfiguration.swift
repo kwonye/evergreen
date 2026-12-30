@@ -18,6 +18,8 @@ struct EngineConfiguration: Sendable {
     let patterns: [String]
     let sparkleCLI: String?
     let apps: [String: [String: JSONValue]]
+    let repositories: [String: JSONValue]
+    let electronFeeds: [String: JSONValue]
 
     init(url: URL?, skip: [String] = []) throws {
         let root: JSONValue
@@ -70,6 +72,10 @@ struct EngineConfiguration: Sendable {
             throw EngineFailure("sparkle_cli must be a path string")
         }
         sparkleCLI = object["sparkle_cli"]?.stringValue
+        if case .object(let mappings) = object["release_repositories"] { repositories = mappings }
+        else { repositories = [:] }
+        if case .object(let mappings) = object["electron_update_feeds"] { electronFeeds = mappings }
+        else { electronFeeds = [:] }
         apps = try Dictionary(uniqueKeysWithValues: specs.map { id, entry in
             guard case .object(let spec) = entry else {
                 throw EngineFailure("Every apps entry must be a bundle ID mapped to an object")

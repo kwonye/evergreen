@@ -13,6 +13,23 @@ enum ReleaseSource: Sendable {
     case vendor(VendorUpdateFeed)
     case publicCatalog
 
+    var identityFields: [String] {
+        switch self {
+        case .github(let repository, let explicit):
+            return ["github", repository.name, String(explicit)]
+        case .electron(let feed, let explicit):
+            let location: [String] = switch feed.source {
+            case .github(let repository): ["github", repository.name]
+            case .manifest(let url): ["manifest", url.absoluteString]
+            }
+            return ["electron", feed.channel, feed.architecture, String(explicit)] + location
+        case .productJSON(let feed): return ["product", feed.endpoint.absoluteString, feed.quality]
+        case .vendor(.androidStudio): return ["androidStudio"]
+        case .vendor(.firefox): return ["firefox"]
+        case .publicCatalog: return ["catalog"]
+        }
+    }
+
     var isPublicCatalog: Bool {
         if case .publicCatalog = self { return true }
         return false

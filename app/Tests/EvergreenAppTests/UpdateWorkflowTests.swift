@@ -41,6 +41,12 @@ struct UpdateWorkflowTests {
         #expect(!UpdatesModel.matchesOffer(rebuilt, target))
         #expect(!UpdatesModel.matchesOffer(appItem("Example", offered: "2.1"), target))
         #expect(!UpdatesModel.matchesOffer(appItem("Example", store: true), target))
+        var rerouted = target
+        rerouted.routeID = "new command"
+        #expect(!UpdatesModel.matchesOffer(rerouted, target))
+        rerouted = target
+        rerouted.sourceID = "different listing"
+        #expect(!UpdatesModel.matchesOffer(rerouted, target))
         #expect(!UpdatesModel.matchesOffer(brewItem("Example", version: "1.1"), brewItem("Example")))
     }
 

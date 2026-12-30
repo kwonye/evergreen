@@ -164,7 +164,11 @@ protocol ApplicationPlatform {
     func checkSignature(_ app: ManagedApp, expectedTeam: String) throws
 }
 
-struct MacApplications: ApplicationPlatform, Sendable {
+protocol CatalogPlatform: ApplicationPlatform, Sendable {
+    func installedApps() throws -> [ManagedApp]
+}
+
+struct MacApplications: CatalogPlatform {
     let process: UpdaterProcess
     let quitTimeout: TimeInterval
     var launchTimeout: TimeInterval = 60
@@ -262,7 +266,9 @@ struct MacApplications: ApplicationPlatform, Sendable {
 
     func quit(_ app: ManagedApp) throws -> Bool {
         guard !app.isProtected else { throw EngineFailure("Protected application") }
-        for row in try current(app) {
+        let processes = try current(app)
+        try Task.checkCancellation()
+        for row in processes {
             if let running = NSRunningApplication(processIdentifier: pid_t(row.pid)),
                let observed = Self.record(running), observed.identity == app.identity, observed.launched == row.launched {
                 _ = running.terminate()

@@ -127,13 +127,51 @@ struct PackageManagersTests {
         #expect(try await pnpm.outdated()["pnpm:is-number"]?.version == "7.0.0")
     }
 
-    @Test func yarnReadsTheTableLineAmongOtherJSONLines() {
-        let offers = YarnPackages.offers(fromJSONLines: """
+    @Test func yarnReadsTheTableLineAmongOtherJSONLines() throws {
+        let offers = try YarnPackages.offers(fromJSONLines: """
         {"type":"warning","data":"package.json: No license field"}
         not json at all
         {"type":"table","data":{"head":["Package","Current","Wanted","Latest","Package Type","URL"],"body":[["is-number","6.0.0","6.0.0","7.0.0","dependencies","https://example.com"],["same","1.0.0","1.0.0","1.0.0","dependencies",""]]}}
         """)
         #expect(offers.mapValues(\.version) == ["yarn:is-number": "7.0.0"])
+    }
+
+    @Test(arguments: [PackageManagerID.npm, .pnpm])
+    func validatesEveryOutdatedRow(_ id: PackageManagerID) async throws {
+        func manager(_ text: String, code: Int32) -> any PackageManager {
+            PackageManagers.make(id, executable: "/fixture", process: UpdaterProcess { args, _ in
+                if args.contains("ls") { return self.output(#"{"dependencies":{"canvas":{"version":"1"}}}"#) }
+                return self.output(text, exitCode: code)
+            })
+        }
+        for invalid in ["", "[]", #"{"canvas":null}"#, #"{"canvas":{"latest":"2"}}"#,
+                        #"{"canvas":{"current":1,"latest":"2"}}"#, #"{"canvas":{"wanted":"2","latest":"2"}}"#,
+                        #"{"canvas":{"current":"1","latest":" "}}"#, #"{"canvas":{"current":"1","latest":{}}}"#,
+                        #"{"valid":{"current":"1","latest":"2"},"canvas":{"current":"1"}}"#] {
+            for code: Int32 in [0, 1] {
+                await #expect(throws: EngineFailure.self) { try await manager(invalid, code: code).outdated() }
+            }
+        }
+        #expect(try await manager("{}", code: 0).outdated().isEmpty)
+        let valid = #"{"same":{"current":"2","latest":"2"},"@test/canvas":{"current":"1","latest":"2"}}"#
+        let offers = try await manager(valid, code: 1).outdated()
+        #expect(offers.mapValues(\.version) == [id.rawValue + ":@test/canvas": "2"])
+    }
+
+    @Test func yarnRequiresTrustworthyOutputEvenIfThereIsATable() throws {
+        let table = #"{"type":"table","data":{"head":["Package","Current","Latest"],"body":[["canvas","1","2"]]}}"#
+        let error = #"{"type":"error","data":"network failure"}"#
+        for code: Int32 in [0, 1] {
+            for text in [error, "not json", table + "\n" + error, #"{"type":"table","data":{}}"#,
+                         table.replacingOccurrences(of: #""1","2""#, with: #""1""#)] {
+                #expect(throws: EngineFailure.self) { try YarnPackages.offers(fromJSONLines: text, exitCode: code) }
+            }
+            #expect(throws: EngineFailure.self) { try YarnPackages.offers(fromJSONLines: table, stderr: error, exitCode: code) }
+            #expect(try YarnPackages.offers(fromJSONLines: table, exitCode: code)["yarn:canvas"]?.version == "2")
+        }
+        #expect(throws: EngineFailure.self) { try YarnPackages.offers(fromJSONLines: "", exitCode: 1) }
+        #expect(try YarnPackages.offers(fromJSONLines: "").isEmpty)
+        #expect(try YarnPackages.offers(fromJSONLines: #"{"type":"info","data":"All up to date."}"#).isEmpty)
     }
 
     @Test func bunReadsItsTreeAndBothTableStyles() {

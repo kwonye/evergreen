@@ -97,7 +97,8 @@ struct UpdateCoordinator {
     let backend: (ManagedApp) throws -> UpdateBackend
 
     func handle(_ app: ManagedApp, apply: Bool, revalidateSelection: Bool = false,
-                confirmedUpdate: UpdateCheck? = nil) -> AppOutcome {
+                confirmedUpdate: UpdateCheck? = nil, validateBeforeQuit: (() throws -> Void)? = nil,
+                validateAfterQuit: (() throws -> Void)? = nil) -> AppOutcome {
         if let reason = app.protectionReason {
             return AppOutcome(app: app, status: .excluded, detail: reason)
         }
@@ -135,6 +136,7 @@ struct UpdateCoordinator {
                 return result
             }
             let check = try confirmedUpdate ?? backend.check(app)
+            try Task.checkCancellation()
             if confirmedUpdate != nil && check.state != .available {
                 result.status = check.state == .current ? .current : .deferred
                 result.detail = check.state == .current ? "Already up to date." : "Couldn’t confirm an update."
@@ -153,9 +155,13 @@ struct UpdateCoordinator {
 
             let started = Date()
             if check.state == .available { signer = try backend.stagedRelease?.team ?? platform.signer(app) }
+            if let validateBeforeQuit, let rejection = try Self.reviewRejection(for: app, validateBeforeQuit) {
+                return rejection
+            }
             if revalidateSelection, try !app.stillMatches(platform.current(app)) {
                 return AppOutcome(app: app, status: .skipped, detail: "The running instance changed after preview. Preview again to include it.")
             }
+            try Task.checkCancellation()
             if !backend.managesLifecycle, try !platform.quit(app) {
                 result.status = .deferred
                 result.detail = "Quit refused or save prompt unresolved; no forced quit or update"
@@ -163,6 +169,14 @@ struct UpdateCoordinator {
             }
             recoveryNeeded = true
             if let signer {
+                // If cancellation arrived while waiting for a normal quit, reopen without installing.
+                try Task.checkCancellation()
+                if !backend.managesLifecycle, let validateAfterQuit {
+                    try platform.checkSignature(app, expectedTeam: signer)
+                    try Task.checkCancellation()
+                    try validateAfterQuit()
+                    try Task.checkCancellation()
+                }
                 installStarted = true
                 result.attemptedUpdate = true
                 result.phase = .installing
@@ -174,10 +188,13 @@ struct UpdateCoordinator {
                 try platform.checkSignature(app, expectedTeam: signer)
             }
             result.phase = .reopening
-            if try platform.current(app).contains(where: { app.pids.contains($0.pid) }), try !platform.quit(app) {
-                result.status = .deferred
-                result.detail = "Update attempted but original process has not exited"
-                return result
+            if try platform.current(app).contains(where: { app.pids.contains($0.pid) }) {
+                try Task.checkCancellation()
+                if try !platform.quit(app) {
+                    result.status = .deferred
+                    result.detail = "Update attempted but original process has not exited"
+                    return result
+                }
             }
             if try platform.current(app).isEmpty { try platform.relaunch(app) }
             let (metadata, pids) = try platform.verify(app, since: started, target: check.target)
@@ -209,7 +226,7 @@ struct UpdateCoordinator {
         } catch is CancellationError {
             result.status = .deferred
             result.wasCancelled = true
-            result.detail = "Update authorization was cancelled."
+            result.detail = Task.isCancelled ? "Update cancelled." : "Update authorization was cancelled."
         } catch is UpdateRequiresApp {
             result.status = .deferred
             result.needsApp = true
@@ -227,9 +244,11 @@ struct UpdateCoordinator {
         }
 
         if recoveryNeeded {
+            if result.wasCancelled { result.phase = .reopening }
             do {
                 if try platform.current(app).isEmpty {
-                    if installStarted, let signer { try platform.checkSignature(app, expectedTeam: signer) }
+                    // A normal quit can itself activate a staged replacement.
+                    if let signer { try platform.checkSignature(app, expectedTeam: signer) }
                     let recoveryStart = Date()
                     try platform.relaunch(app)
                     let (metadata, pids) = try platform.verify(app, since: recoveryStart, target: "")
@@ -244,5 +263,17 @@ struct UpdateCoordinator {
             }
         }
         return result
+    }
+
+    /// A rejected review is not an installation attempt. Keep it out of interactive install history.
+    static func reviewRejection(for app: ManagedApp, _ validate: () throws -> Void) throws -> AppOutcome? {
+        do {
+            try validate()
+            return nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return AppOutcome(app: app, status: .skipped, detail: "This app changed. Check for updates again.")
+        }
     }
 }

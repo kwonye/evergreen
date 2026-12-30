@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -81,6 +82,12 @@ public struct UpdateItem: Identifiable, Sendable, Equatable {
     var packageNote = ""
     var management: UpdateManagement? = nil
     var updater: UpdateBackend.Kind? = nil
+    var routeID: String?
+    var sourceID: String?
+
+    package func hasSameUpdateRoute(as other: Self) -> Bool {
+        updater == other.updater && routeID == other.routeID && sourceID == other.sourceID
+    }
     public var id: String { path ?? package?.id ?? "macos" }
     public let installedVersion: String
     public internal(set) var installedBuild = ""
@@ -107,33 +114,47 @@ struct UpdateCatalog: Sendable {
         case releases([ReleaseSource])
         case managed(UpdateManagement)
         case microsoft(String)
+
+        /// Preserve argument boundaries without putting command lines or feed URLs in the cache.
+        var identity: String? {
+            let fields: [[String]]
+            switch self {
+            case .backend(let backend):
+                fields = [[backend.kind.rawValue, backend.executable, backend.identifier,
+                           backend.sparkleFeed?.absoluteString ?? "", backend.bundleFeed ?? ""],
+                          backend.checkArguments, backend.applyArguments]
+            case .microsoft(let id): fields = [["microsoft", id]]
+            case .releases(let sources): fields = [["releases"]] + sources.map(\.identityFields)
+            case .store: fields = [["store"]]
+            case .system, .app, .managed: return nil
+            }
+            return Self.digest(fields)
+        }
+
+        static func digest(_ fields: [[String]]) -> String? {
+            guard let data = try? JSONEncoder().encode(fields) else { return nil }
+            return SHA256.hash(data: data).description
+        }
     }
 
     private let config: EngineConfiguration
-    private let platform: MacApplications
+    private let configURL: URL?
+    private let platform: any CatalogPlatform
+    private let releaseInstaller: ReleaseInstaller
     private let process: UpdaterProcess
     private let registry: BackendRegistry
     private var packageManagers: [any PackageManager] { PackageManagers.available(process: process, homebrew: registry.brew) }
-    private let repositories: [String: JSONValue]
-    private let electronFeeds: [String: JSONValue]
     private let state: NativeState
 
-    init(configURL: URL?, stateDirectory: URL, process: UpdaterProcess = .forGUI(), skip: [String] = []) throws {
+    init(configURL: URL?, stateDirectory: URL, process: UpdaterProcess = .forGUI(), skip: [String] = [],
+         platform: (any CatalogPlatform)? = nil) throws {
         self.process = process
+        self.configURL = configURL
         config = try EngineConfiguration(url: configURL, skip: skip)
         registry = BackendRegistry(process: process, config: config, includeBundledSparkle: true)
-        platform = MacApplications(process: process, quitTimeout: config.quitTimeout)
-        let document = try configURL.map { try ConfigStore(url: $0).load() }
-        if case .object(let mappings) = document?.root["release_repositories"] {
-            repositories = mappings
-        } else {
-            repositories = [:]
-        }
-        if case .object(let mappings) = document?.root["electron_update_feeds"] {
-            electronFeeds = mappings
-        } else {
-            electronFeeds = [:]
-        }
+        let mac = MacApplications(process: process, quitTimeout: config.quitTimeout)
+        self.platform = platform ?? mac
+        releaseInstaller = ReleaseInstaller(platform: mac, process: process)
         state = NativeState(directory: stateDirectory)
     }
 
@@ -184,7 +205,7 @@ struct UpdateCatalog: Sendable {
     }
 
     private func repository(for app: ManagedApp) -> ReleaseRepository? {
-        repositories[app.bundleID]?.stringValue.flatMap(ReleaseRepository.init)
+        config.repositories[app.bundleID]?.stringValue.flatMap(ReleaseRepository.init)
     }
 
     private struct AppRegistries: Sendable {
@@ -211,7 +232,7 @@ struct UpdateCatalog: Sendable {
         if let repository = repository(for: app) { return .releases([.github(repository, explicit: true)]) }
         let route = try scopedBackend(for: app, googleApps: registries.google)
         guard case .app = route else { return route }
-        let sources = ReleaseResolver.sources(for: app, repositories: repositories, electronFeeds: electronFeeds)
+        let sources = ReleaseResolver.sources(for: app, repositories: config.repositories, electronFeeds: config.electronFeeds)
         if sources.count == 1, sources[0].isPublicCatalog, let management = UpdateManagement(app: app) {
             return .managed(management)
         }
@@ -286,6 +307,7 @@ struct UpdateCatalog: Sendable {
         case .system:
             item.sourceLabel = "macOS Software Update"
         }
+        item.routeID = route.identity
         return (item, route)
     }
 
@@ -334,6 +356,10 @@ struct UpdateCatalog: Sendable {
 
     /// A fresh check can withdraw an offer, but a new version needs its own approval.
     static func recheck(_ app: ManagedApp, using backend: UpdateBackend, reviewedVersion: String) throws -> UpdateCheck {
+        if backend.kind == .homebrew {
+            return try BrewPackages(executable: backend.executable, process: backend.process)
+                .recheckCask(backend.identifier, reviewedVersion: reviewedVersion)
+        }
         let check = try backend.check(app, interactiveCatalog: true)
         if backend.kind == .command, check.state == .available, check.target != reviewedVersion {
             throw EngineFailure("This update changed. Check for updates again.")
@@ -341,7 +367,20 @@ struct UpdateCatalog: Sendable {
         return check
     }
 
+    private func confirmConfiguration(for app: ManagedApp) throws {
+        guard let configURL else { return }
+        guard let current = try? EngineConfiguration(url: configURL),
+              !current.whitelisted(app.bundleID), current.apps[app.bundleID] == config.apps[app.bundleID],
+              current.repositories[app.bundleID] == config.repositories[app.bundleID],
+              current.electronFeeds[app.bundleID] == config.electronFeeds[app.bundleID],
+              current.sparkleCLI == config.sparkleCLI,
+              !app.metadata.hints.contains("app-store") || current.directAppStoreUpdates == config.directAppStoreUpdates else {
+            throw EngineFailure("Update settings changed. Check for updates again.")
+        }
+    }
+
     func install(_ target: UpdateItem, progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
+        try Task.checkCancellation()
         guard geteuid() != 0, target.action == .install else {
             throw EngineFailure("This update needs to be opened in its updater.")
         }
@@ -362,7 +401,13 @@ struct UpdateCatalog: Sendable {
                   (discovered.metadata.version.isEmpty ? discovered.metadata.build : discovered.metadata.version) == target.installedVersion
             else { throw EngineFailure("This app changed. Check for updates again.") }
             let app = try fingerprinted(discovered)
-            let route = try route(for: app, registries: registries)
+            let (live, route) = item(for: app, registries: registries)
+            guard live.package == target.package, live.updater == target.updater,
+                  live.routeID != nil, live.routeID == target.routeID else {
+                throw EngineFailure("This app’s update action changed. Check again.")
+            }
+            try Task.checkCancellation()
+            try confirmConfiguration(for: app)
             if case .store = route { return try await installStoreApp(app, target: target, progress: progress) }
             let backend: UpdateBackend
             let check: UpdateCheck
@@ -373,7 +418,7 @@ struct UpdateCatalog: Sendable {
                 guard target.status == .newerRelease || target.status == .available else {
                     throw EngineFailure("This app’s update action changed. Check again.")
                 }
-                var manual = item(for: app, registries: registries).0
+                var manual = live
                 manual.status = target.status
                 manual.offeredVersion = target.offeredVersion
                 let resolved = try await ReleaseResolver.resolve(
@@ -386,7 +431,9 @@ struct UpdateCatalog: Sendable {
                 manual.action = resolved.manualAction
                 manual.detail = resolved.manualDetail
                 manual.sourceLabel = resolved.source.sourceLabel(for: resolved.release)
-                guard resolved.release.version == target.offeredVersion,
+                guard manual.repository == target.repository, target.sourceID != nil,
+                      target.sourceID == Route.digest([resolved.source.identityFields]),
+                      resolved.release.version == target.offeredVersion,
                       resolved.release.compare(to: target.installedVersion) == .orderedDescending else {
                     throw EngineFailure("This update changed. Check for updates again.")
                 }
@@ -416,7 +463,12 @@ struct UpdateCatalog: Sendable {
                 throw EngineFailure("This app’s update action changed. Check again.")
             }
 
+            try Task.checkCancellation()
             var result = target
+            // Even a withdrawn offer describes only the copy and route that were checked.
+            if check.requiresUserAction || check.state == .current {
+                try confirmReviewedCopy(app, using: backend)
+            }
             if check.requiresUserAction {
                 result.status = .available
                 result.action = .openApp
@@ -433,7 +485,11 @@ struct UpdateCatalog: Sendable {
             guard check.state == .available else { throw EngineFailure("Couldn’t confirm an update.") }
             progress?(InstallProgress(phase: .installing))
             let date = Date()
-            let outcome = try applyConfirmed(app, using: backend, check: check)
+            let outcome = try applyConfirmed(app, using: backend, check: check, reviewedVersion: target.offeredVersion)
+            if outcome.status == .skipped { throw EngineFailure("This app changed. Check for updates again.") }
+            if outcome.wasCancelled && Task.isCancelled && outcome.phase == .preparing {
+                throw CancellationError()
+            }
             try state.save(NativeState.json([
                 "started_at": ISO8601DateFormatter().string(from: date), "apply": true,
                 "timezone": config.timeZoneID, "results": [outcome.row],
@@ -447,7 +503,7 @@ struct UpdateCatalog: Sendable {
             switch outcome.status {
             case .updated, .updatedAndRelaunched, .unchanged, .checkedAndRelaunched, .current:
                 result = UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
-                                    package: target.package,
+                                    package: target.package, routeID: target.routeID,
                                     installedVersion: outcome.after.isEmpty ? target.installedVersion : outcome.after,
                                     installedBuild: outcome.afterBuild, isRunning: target.isRunning,
                                     isMacAppStoreApp: target.isMacAppStoreApp,
@@ -479,16 +535,60 @@ struct UpdateCatalog: Sendable {
 
     private func prepareRelease(_ release: PublishedRelease, for app: ManagedApp,
                                 progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> StagedRelease? {
-        let installer = ReleaseInstaller(platform: platform, process: process)
         guard release.compare(to: app.metadata.version) == .orderedDescending,
-              let artifact = release.artifact, let team = installer.publisher(of: app) else { return nil }
-        return try await installer.prepare(artifact, for: app, release: release, team: team, progress: progress)
+              let artifact = release.artifact, let team = releaseInstaller.publisher(of: app) else { return nil }
+        return try await releaseInstaller.prepare(artifact, for: app, release: release, team: team, progress: progress)
     }
 
-    private func applyConfirmed(_ app: ManagedApp, using backend: UpdateBackend, check: UpdateCheck) throws -> AppOutcome {
+    private func applyConfirmed(_ app: ManagedApp, using backend: UpdateBackend, check: UpdateCheck,
+                                reviewedVersion: String) throws -> AppOutcome {
+        try Task.checkCancellation()
         if app.processes.isEmpty { return try installClosed(app, using: backend, check: check) }
         return UpdateCoordinator(platform: platform, config: config, backend: { _ in backend })
-            .handle(app, apply: true, revalidateSelection: true, confirmedUpdate: check)
+            .handle(app, apply: true, revalidateSelection: true, confirmedUpdate: check, validateBeforeQuit: {
+                try confirmReviewedCopy(app, using: backend)
+            }) {
+                // A save prompt may have kept the app open, or quitting may have activated an update.
+                try confirmConfiguration(for: app)
+                guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
+                switch backend.kind {
+                case .command, .homebrew:
+                    guard try Self.recheck(app, using: backend, reviewedVersion: reviewedVersion).state == .available else {
+                        throw EngineFailure("This update is no longer available. Check again.")
+                    }
+                case .microsoft:
+                    guard microsoftApps()[app.path] == backend.identifier,
+                          microsoftUpdates()?[backend.identifier] == reviewedVersion else {
+                        throw EngineFailure("This update changed. Check for updates again.")
+                    }
+                default: break
+                }
+                try confirmReviewedCopy(app, using: backend)
+                guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
+            }
+    }
+
+    /// Run after slow provider checks. Cask ownership is separate from the selected updater:
+    /// for example, an app installed by a cask can have a custom command configured.
+    private func confirmReviewedCopy(_ app: ManagedApp, using backend: UpdateBackend? = nil) throws {
+        try Task.checkCancellation()
+        if let brew = registry.brew, let token = registry.casks[app.path] {
+            let casks = BackendRegistry.installedCasks(brew: brew, process: process)
+            guard casks[app.path] == token,
+                  backend?.kind != .homebrew || casks.values.count(where: { $0 == token }) == 1 else {
+                throw EngineFailure("This app changed. Check for updates again.")
+            }
+        }
+        try Task.checkCancellation()
+        let copy = try fingerprinted(app)
+        let info = try BundleMetadata.info(app.path)
+        guard copy.metadata.fingerprint == app.metadata.fingerprint, copy.metadata.hints == app.metadata.hints,
+              info["CFBundleIdentifier"] as? String == app.bundleID,
+              backend?.kind != .sparkle || info["SUFeedURL"] as? String == backend?.bundleFeed else {
+            throw EngineFailure("This app changed. Check for updates again.")
+        }
+        try confirmConfiguration(for: app)
+        try Task.checkCancellation()
     }
 
     /// The scheduler holds the run lock. Running Sparkle apps are handled by
@@ -556,7 +656,8 @@ struct UpdateCatalog: Sendable {
                 }
                 defer { staged.cleanUp() }
                 let backend = UpdateBackend(kind: .release, process: process, stagedRelease: staged)
-                outcomes.append(try applyConfirmed(current, using: backend, check: backend.check(current)))
+                outcomes.append(try applyConfirmed(current, using: backend, check: backend.check(current),
+                                                   reviewedVersion: release.version))
             } catch is CancellationError {
                 throw CancellationError()
             } catch is UpdateRequiresApp {
@@ -712,7 +813,7 @@ struct UpdateCatalog: Sendable {
             if before.pinned || offer.pinned {
                 outcome = AppOutcome(package: package, before: before.version, status: .excluded, detail: manager.id.pinnedDetail)
             } else if caskApps.count == 1, let app = caskApps.first?.app {
-                outcome = scheduledCask(app, apply: apply)
+                outcome = try scheduledCask(app, package: package, offer: offer, apply: apply)
             } else {
                 outcome = try await scheduledPackage(before, offer: offer, manager: manager, apply: apply)
             }
@@ -744,6 +845,7 @@ struct UpdateCatalog: Sendable {
             guard current.version == before.version, currentOffer.version == offer.version else {
                 return AppOutcome(package: package, before: before.version, status: .skipped, detail: "The offered or installed version changed.")
             }
+            try Task.checkCancellation()
             return upgradePackage(current, offer: currentOffer, manager: manager).0
         } catch is CancellationError {
             throw CancellationError()
@@ -752,12 +854,13 @@ struct UpdateCatalog: Sendable {
         }
     }
 
-    private func scheduledCask(_ app: ManagedApp, apply: Bool) -> AppOutcome {
+    private func scheduledCask(_ app: ManagedApp, package: ManagedPackage, offer: PackageOffer, apply: Bool) throws -> AppOutcome {
         if config.whitelisted(app.bundleID) {
             return AppOutcome(app: app, status: .excluded, detail: "Whitelisted by configuration.")
         }
         do {
-            guard case .backend(var backend) = try scopedBackend(for: app), backend.kind == .homebrew else {
+            guard case .backend(var backend) = try scopedBackend(for: app), backend.kind == .homebrew,
+                  backend.identifier == package.name else {
                 var result = AppOutcome(app: app, status: .unsupported, detail: "This cask needs to be updated manually.")
                 result.needsApp = true
                 result.diagnosticBackend = .homebrew
@@ -766,17 +869,16 @@ struct UpdateCatalog: Sendable {
             guard apply else { return AppOutcome(app: app, detail: "Install the available update.") }
             backend.interactiveInstallation = true
             let updater = backend
-            let check = try updater.check(app)
-            guard check.state == .available else { return AppOutcome(app: app, status: .current) }
-            let metadata = try BundleMetadata.read(app.path, observed: app.processes.map(\.executable))
-            guard !metadata.fingerprint.isEmpty, metadata.version == app.metadata.version, metadata.build == app.metadata.build else {
-                throw EngineFailure("The installed app changed before the update.")
+            let current = try fingerprinted(app)
+            let check = try Self.recheck(app, using: updater, reviewedVersion: offer.version)
+            try Task.checkCancellation()
+            guard check.state == .available else {
+                try confirmReviewedCopy(current, using: updater)
+                return AppOutcome(app: app, status: .current)
             }
-            let current = ManagedApp(bundleID: app.bundleID, name: app.name, path: app.path,
-                                     processes: app.processes, metadata: metadata, stale: false)
-            if current.processes.isEmpty { return try installClosed(current, using: updater, check: check) }
-            return UpdateCoordinator(platform: platform, config: config, backend: { _ in updater })
-                .handle(current, apply: true, revalidateSelection: true, confirmedUpdate: check)
+            return try applyConfirmed(current, using: updater, check: check, reviewedVersion: offer.version)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             var result = AppOutcome(app: app, status: .failed, detail: error.localizedDescription)
             result.diagnosticBackend = .homebrew
@@ -804,26 +906,39 @@ struct UpdateCatalog: Sendable {
 
     private func installStoreApp(_ app: ManagedApp, target: UpdateItem,
                                  progress: (@Sendable (InstallProgress) -> Void)? = nil) async throws -> UpdateItem {
-        guard config.directAppStoreUpdates, target.status == .available, canInstallStoreApp(app),
-              let id = storeID(for: app).flatMap(UInt64.init) else {
+        guard config.directAppStoreUpdates, target.status == .available, canInstallStoreApp(app) else {
             throw EngineFailure("Direct updates are unavailable for this copy. Open the App Store to update it.")
         }
+        let id = try await confirmStoreOffer(app, target: target)
         let date = Date()
         var outcome = AppOutcome(app: app)
         outcome.backend = "app-store"
         let signer = try platform.signer(app)
+        try confirmReviewedCopy(app)
         let running = try platform.current(app)
         guard app.processes.isEmpty ? running.isEmpty : app.stillMatches(running) else {
             throw EngineFailure("The app’s running state changed. Check for updates again.")
         }
         let wasRunning = !running.isEmpty
+        try Task.checkCancellation()
         guard try !wasRunning || platform.quit(app) else {
             throw EngineFailure("The app couldn’t close. Save your work and try again.")
         }
         var installerError: (any Error)?
+        var requestedInstall = false
         do {
+            try Task.checkCancellation()
+            if wasRunning {
+                try platform.checkSignature(app, expectedTeam: signer)
+                _ = try await confirmStoreOffer(app, target: target)
+                try confirmReviewedCopy(app)
+            }
             progress?(InstallProgress(phase: .installing))
-            try await NativeStoreUpdate.install(id: id, app: app, process: process)
+            try confirmConfiguration(for: app)
+            guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
+            try Task.checkCancellation()
+            requestedInstall = true
+            try await NativeStoreUpdate.install(id: id, reviewedVersion: target.offeredVersion, app: app, process: process)
             progress?(InstallProgress(phase: .verifying))
             try platform.checkSignature(app, expectedTeam: signer)
             let installed = try BundleMetadata.read(app.path, observed: [])
@@ -835,6 +950,9 @@ struct UpdateCatalog: Sendable {
             guard StoreBundleInstaller.versionIncreases(oldVersion: app.metadata.version, oldBuild: app.metadata.build,
                                                         newVersion: installed.version, newBuild: installed.build) else {
                 throw EngineFailure("The installed version hasn’t changed. Check the App Store before trying again.")
+            }
+            guard StoreBundleInstaller.matchesReview(installed.version, reviewedVersion: target.offeredVersion) else {
+                throw EngineFailure("The App Store installed a different version. Check the app before reopening it.")
             }
             outcome.after = installed.version
             outcome.afterBuild = installed.build
@@ -850,8 +968,9 @@ struct UpdateCatalog: Sendable {
         } catch {
             installerError = error
             outcome.status = error is CancellationError ? .deferred : .failed
-            outcome.detail = error is CancellationError ? "Administrator approval was cancelled." : error.localizedDescription
-            if wasRunning, !outcome.after.isEmpty || error is CancellationError {
+            outcome.detail = error is CancellationError
+                ? (Task.isCancelled ? "Update cancelled." : "Administrator approval was cancelled.") : error.localizedDescription
+            if wasRunning, !requestedInstall || !outcome.after.isEmpty || error is CancellationError {
                 // Reopen only if the copy still verifies. A timed-out store request can finish later.
                 if (try? platform.current(app).isEmpty) == true,
                    (try? platform.checkSignature(app, expectedTeam: signer)) != nil {
@@ -865,10 +984,17 @@ struct UpdateCatalog: Sendable {
         ]), at: date)
         if let installerError { throw installerError }
         return UpdateItem(name: target.name, bundleID: target.bundleID, path: target.path,
-                          installedVersion: outcome.after, installedBuild: outcome.afterBuild,
+                          routeID: target.routeID, installedVersion: outcome.after, installedBuild: outcome.afterBuild,
                           isRunning: wasRunning, isMacAppStoreApp: true,
                           repository: target.repository, status: .current, action: .openStore,
                           detail: "Update installed.", sourceLabel: target.sourceLabel)
+    }
+
+    private func confirmStoreOffer(_ app: ManagedApp, target: UpdateItem) async throws -> UInt64 {
+        try Task.checkCancellation()
+        let fresh = await storeResults([target], apps: [app.path: app])
+        try Task.checkCancellation()
+        return try Self.confirmedStoreID(for: target, liveID: storeID(for: app), fresh: fresh[app.path])
     }
 
     private func canInstallStoreApp(_ app: ManagedApp) -> Bool {
@@ -884,7 +1010,11 @@ struct UpdateCatalog: Sendable {
         do {
             let before = app.metadata
             let signer = try backend.stagedRelease?.team ?? platform.signer(app)
+            if let rejection = try UpdateCoordinator.reviewRejection(for: app, {
+                try confirmReviewedCopy(app, using: backend)
+            }) { return rejection }
             guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
+            try Task.checkCancellation()
             outcome.phase = .installing
             let result = try backend.apply(app)
             outcome.phase = .verifying
@@ -913,7 +1043,7 @@ struct UpdateCatalog: Sendable {
         } catch is CancellationError {
             outcome.status = .deferred
             outcome.wasCancelled = true
-            outcome.detail = "Update authorization was cancelled."
+            outcome.detail = Task.isCancelled ? "Update cancelled." : "Update authorization was cancelled."
         } catch is UpdateRequiresApp {
             outcome.status = .deferred
             outcome.needsApp = true
@@ -1015,6 +1145,7 @@ struct UpdateCatalog: Sendable {
                 }
                 let source = resolved.source
                 let release = resolved.release
+                item.sourceID = Route.digest([source.identityFields])
                 item.repository = source.repository ?? item.repository
                 item.action = resolved.manualAction
                 item.sourceLabel = source.sourceLabel(for: release)
@@ -1074,10 +1205,11 @@ struct UpdateCatalog: Sendable {
                 }
             case .store:
                 switch await store?.value[app.path] {
-                case .available(let version, let direct):
+                case .available(let id, let version, let direct):
                     item.status = .available
                     item.offeredVersion = version
-                    if direct && canInstallStoreApp(app) && storeID(for: app) != nil {
+                    item.sourceID = id
+                    if direct && canInstallStoreApp(app) && storeID(for: app) == id {
                         item.action = config.directAppStoreUpdates ? .install : .enableStoreUpdates
                     }
                 case .current:
@@ -1107,7 +1239,7 @@ struct UpdateCatalog: Sendable {
     }
 
     private func offerReleaseInstall(_ release: PublishedRelease, for app: ManagedApp, item: inout UpdateItem) {
-        guard release.artifact != nil, ReleaseInstaller(platform: platform, process: process).publisher(of: app) != nil else { return }
+        guard release.artifact != nil, releaseInstaller.publisher(of: app) != nil else { return }
         item.action = .install
         item.detail = ""
     }
@@ -1150,7 +1282,16 @@ struct UpdateCatalog: Sendable {
         return nil
     }
 
-    private enum StoreResult: Sendable { case current, available(String, direct: Bool) }
+    enum StoreResult: Sendable { case current, available(id: String, version: String, direct: Bool) }
+
+    static func confirmedStoreID(for target: UpdateItem, liveID: String?, fresh: StoreResult?) throws -> UInt64 {
+        guard case .available(let id, let version, true) = fresh, id == target.sourceID, id == liveID,
+              let numericID = UInt64(id), numericID > 0, String(numericID) == id,
+              StoreBundleInstaller.matchesReview(version, reviewedVersion: target.offeredVersion) else {
+            throw EngineFailure("This App Store update couldn’t be confirmed. Check for updates again.")
+        }
+        return numericID
+    }
 
     private func storeResults(_ items: [UpdateItem], apps: [String: ManagedApp]) async -> [String: StoreResult] {
         let local = items.compactMap { item -> (ManagedApp, String)? in
@@ -1164,7 +1305,7 @@ struct UpdateCatalog: Sendable {
             if let listing = listings[id],
                let comparison = listing.compareMacVersion(bundleID: app.bundleID, installed: app.metadata.version,
                                                            macOS: Self.installedOSVersion) {
-                if comparison == .orderedDescending { results[app.path] = .available(listing.version, direct: true) }
+                if comparison == .orderedDescending { results[app.path] = .available(id: id, version: listing.version, direct: true) }
                 else { results[app.path] = .current }
             }
         }
@@ -1178,7 +1319,8 @@ struct UpdateCatalog: Sendable {
                               let comparison = ReleaseRepository.compare(version, installed: app.metadata.version)
                         else { return (app.path, nil) }
                         let direct = listings[id]?.matchesUniversalPurchase(bundleID: app.bundleID) == true
-                        return (app.path, comparison == .orderedDescending ? .available(version, direct: direct) : .current)
+                        let offer = StoreResult.available(id: id, version: version, direct: direct)
+                        return (app.path, comparison == .orderedDescending ? offer : .current)
                     }
                 }
                 for await (path, result) in group { results[path] = result }

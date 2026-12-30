@@ -41,6 +41,7 @@ public struct UpdateCheckCache: Codable, Sendable {
                   cached.bundleID == item.bundleID, cached.isMacAppStoreApp == item.isMacAppStoreApp,
                   cached.version == item.installedVersion, cached.build == item.installedBuild,
                   cached.repository == item.repository?.name,
+                  cached.routeID == item.routeID,
                   cached.packageID == item.package?.id else { return item }
             return cached.restore(into: item)
         }
@@ -55,6 +56,8 @@ public struct UpdateCheckCache: Codable, Sendable {
         let build: String
         let repository: String?
         let packageID: String?
+        let routeID: String?
+        let sourceID: String?
         let status: UpdateItem.Status
         let offeredVersion: String
         let detail: String
@@ -65,7 +68,7 @@ public struct UpdateCheckCache: Codable, Sendable {
         /// `brewPackageID` predates other package managers; Homebrew IDs are unchanged.
         enum CodingKeys: String, CodingKey {
             case id, bundleID, isMacAppStoreApp, version, build, repository, packageID = "brewPackageID"
-            case status, offeredVersion, detail, sourceLabel, catalogToken, action
+            case status, offeredVersion, detail, sourceLabel, catalogToken, action, routeID, sourceID
         }
 
         init(_ item: UpdateItem) {
@@ -76,6 +79,8 @@ public struct UpdateCheckCache: Codable, Sendable {
             build = item.installedBuild
             repository = item.repository?.name
             packageID = item.package?.id
+            routeID = item.routeID
+            sourceID = item.sourceID
             status = item.status
             offeredVersion = item.offeredVersion
             detail = item.detail
@@ -98,6 +103,7 @@ public struct UpdateCheckCache: Codable, Sendable {
             var result = item
             result.status = status
             result.offeredVersion = offeredVersion
+            result.sourceID = sourceID
             result.detail = detail
             if let sourceLabel, !sourceLabel.isEmpty { result.sourceLabel = sourceLabel }
             switch action {

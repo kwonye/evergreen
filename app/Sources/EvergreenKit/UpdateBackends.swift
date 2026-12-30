@@ -33,6 +33,8 @@ struct UpdateBackend: Sendable {
     var applyArguments: [String] = []
     var preventVendorQuit = false
     var sparkleFeed: URL?
+    /// A declared appcast remains part of the reviewed route even when Sparkle reads it directly.
+    var bundleFeed: String?
     var interactiveInstallation = false
     var stagedRelease: StagedRelease?
 
@@ -101,7 +103,8 @@ struct UpdateBackend: Sendable {
             guard let raw = data["state"] as? String, let state = UpdateCheck.State(rawValue: raw) else {
                 throw EngineFailure("Adapter returned an invalid state")
             }
-            guard let target = (data["target_version"] ?? "") as? String, state != .available || !target.isEmpty else {
+            guard let target = (data["target_version"] ?? "") as? String,
+                  state != .available || (!target.isEmpty && target == target.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw EngineFailure("Available adapter update must include target_version")
             }
             return UpdateCheck(state: state, target: target)
@@ -110,6 +113,7 @@ struct UpdateBackend: Sendable {
 
     /// Returns Sparkle's explicit outcome when available. Other commands expose only exit status.
     func apply(_ app: ManagedApp) throws -> (outcome: String, detail: String)? {
+        try Task.checkCancellation()
         switch kind {
         case .release:
             guard let stagedRelease else { throw UpdateRequiresApp() }
@@ -142,6 +146,7 @@ struct UpdateBackend: Sendable {
         case .google:
             let productID = identifier.isEmpty ? app.bundleID : identifier
             _ = try check(app)
+            try Task.checkCancellation()
             _ = try process.checked([executable, "--install", "--productid", productID, "--user-store"], 900)
         case .microsoft:
             _ = try process.checked([executable, "--install", "--apps", identifier, "--wait", "840"], 900)
@@ -276,13 +281,14 @@ struct BackendRegistry: Sendable {
         }
         if kind == "sparkle" || (automatic && app.metadata.hints.contains("sparkle") && sparkleCLI != nil
                                  && (!includeBundledSparkle || casks[app.path] == nil)) {
-            let publicFeed = hasPublicSparkleFeed(app)
+            let declared = try? BundleMetadata.info(app.path)["SUFeedURL"] as? String
+            let publicFeed = app.metadata.hints.contains("sparkle") && isPublicSparkleFeed(declared)
             let feed = publicFeed ? nil : knownSparkleFeed(for: app)
             if kind == "sparkle" || !includeBundledSparkle || publicFeed || feed != nil {
                 guard let command = executable ?? sparkleCLI, isFile(command) else {
                     throw EngineFailure("Official Sparkle CLI not configured or missing")
                 }
-                return UpdateBackend(kind: .sparkle, process: process, executable: command, sparkleFeed: feed)
+                return UpdateBackend(kind: .sparkle, process: process, executable: command, sparkleFeed: feed, bundleFeed: declared)
             }
         }
         if kind == "homebrew" || (automatic && casks[app.path] != nil) {
@@ -365,10 +371,8 @@ struct BackendRegistry: Sendable {
         return URL(string: "https://persistent.oaistatic.com/codex-app-prod/appcast\(suffix).xml")
     }
 
-    private func hasPublicSparkleFeed(_ app: ManagedApp) -> Bool {
-        guard app.metadata.hints.contains("sparkle"),
-              let value = try? BundleMetadata.info(app.path)["SUFeedURL"] as? String,
-              let url = URL(string: value) else { return false }
+    private func isPublicSparkleFeed(_ value: String?) -> Bool {
+        guard let value, let url = URL(string: value) else { return false }
         return url.scheme == "https" && url.host != nil && url.user == nil && url.password == nil
     }
 

@@ -18,6 +18,30 @@ struct NativeStoreTests {
         #expect(document.root["direct_app_store_updates"] == .bool(true))
     }
 
+    @Test func directStoreUpdateRequiresTheReviewedListingAndExactVersion() throws {
+        var reviewed = UpdateItem(name: "Canvas", bundleID: "test.canvas", path: "/fixtures/Canvas.app",
+                                  installedVersion: "1", isRunning: true, isMacAppStoreApp: true,
+                                  status: .available, action: .install, offeredVersion: "2.0")
+        reviewed.sourceID = "42"
+        let matching = UpdateCatalog.StoreResult.available(id: "42", version: "2.0", direct: true)
+        #expect(try UpdateCatalog.confirmedStoreID(for: reviewed, liveID: "42", fresh: matching) == 42)
+        let rejected: [UpdateCatalog.StoreResult?] = [
+            nil, .current, .available(id: "42", version: "2.0", direct: false),
+            .available(id: "43", version: "2.0", direct: true), .available(id: "42", version: "3.0", direct: true),
+            .available(id: "42", version: "2.0.0", direct: true), .available(id: "42", version: "", direct: true),
+        ]
+        for offer in rejected {
+            #expect(throws: EngineFailure.self) { try UpdateCatalog.confirmedStoreID(for: reviewed, liveID: "42", fresh: offer) }
+        }
+        #expect(throws: EngineFailure.self) { try UpdateCatalog.confirmedStoreID(for: reviewed, liveID: "43", fresh: matching) }
+        reviewed.sourceID = nil
+        #expect(throws: EngineFailure.self) { try UpdateCatalog.confirmedStoreID(for: reviewed, liveID: "42", fresh: matching) }
+        #expect(StoreBundleInstaller.matchesReview("2.0", reviewedVersion: "2.0"))
+        #expect(!StoreBundleInstaller.matchesReview("3.0", reviewedVersion: "2.0"))
+        #expect(!StoreBundleInstaller.matchesReview("", reviewedVersion: ""))
+        #expect(!StoreBundleInstaller.matchesReview(" ", reviewedVersion: " "))
+    }
+
     @Test func installerRejectsTheSameVersionOrDowngrades() {
         #expect(StoreBundleInstaller.versionIncreases(oldVersion: "1.9", oldBuild: "20", newVersion: "1.10", newBuild: "1"))
         #expect(StoreBundleInstaller.versionIncreases(oldVersion: "2.0", oldBuild: "20", newVersion: "2.0.0", newBuild: "21"))

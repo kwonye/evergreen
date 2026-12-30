@@ -67,18 +67,49 @@ struct BrewPackages: PackageManager {
         try offers(environment: [])
     }
 
+    private func offer(_ row: [String: Any], kind: ManagedPackage.Kind) throws -> (ManagedPackage, PackageOffer) {
+        guard let name = row["name"] as? String, let package = ManagedPackage(name: name, kind: kind),
+              let version = row["current_version"] as? String, !version.isEmpty,
+              version == version.trimmingCharacters(in: .whitespacesAndNewlines),
+              case .bool(let pinned) = try JSONValue(foundation: row["pinned"] ?? false) else {
+            throw id.invalidListing
+        }
+        return (package, PackageOffer(version: version, pinned: pinned))
+    }
+
+    /// A cask's exact version can be a composite (for example, "2,123"). It identifies the
+    /// Homebrew offer, not necessarily either version field in the downloaded app bundle.
+    func recheckCask(_ name: String, reviewedVersion: String) throws -> UpdateCheck {
+        guard let cask = ManagedPackage(name: name, kind: .cask) else { throw id.invalidListing }
+        let data = try json(["outdated", "--cask", "--json=v2", cask.name])
+        let entries = try rows(data, for: "casks")
+        if entries.isEmpty { return UpdateCheck(state: .current) }
+        guard entries.count == 1, let row = entries.first else { throw id.invalidListing }
+        let (package, offer) = try offer(row, kind: .cask)
+        let token = name.split(separator: "/").last.map(String.init)
+        guard package.name == name || package.name == token,
+              row["full_token"] == nil || row["full_token"] as? String == name,
+              row["token"] == nil || row["token"] as? String == token,
+              !offer.pinned, !["HEAD", "latest"].contains(offer.version), offer.version == reviewedVersion else {
+            throw EngineFailure("This update changed. Check for updates again.")
+        }
+        return UpdateCheck(state: .available)
+    }
+
     private func offers(environment: [String]) throws -> [String: PackageOffer] {
         let data = try json(["outdated", "--json=v2"], environment: environment)
         let lists: [(ManagedPackage.Kind, [[String: Any]])] = [
             (.formula, try rows(data, for: "formulae")), (.cask, try rows(data, for: "casks")),
         ]
-        return Dictionary(lists.flatMap { kind, entries in
-            entries.compactMap { row -> (String, PackageOffer)? in
-                guard let name = row["name"] as? String, let package = ManagedPackage(name: name, kind: kind),
-                      let version = row["current_version"] as? String, !version.isEmpty else { return nil }
-                return (package.offerID, PackageOffer(version: version, pinned: row["pinned"] as? Bool == true))
+        var result: [String: PackageOffer] = [:]
+        for (kind, entries) in lists {
+            for row in entries {
+                let (package, value) = try offer(row, kind: kind)
+                guard result[package.offerID] == nil else { throw id.invalidListing }
+                result[package.offerID] = value
             }
-        }, uniquingKeysWith: { first, _ in first })
+        }
+        return result
     }
 
     /// Homebrew installs its newest version, which is the version `outdated` offered.

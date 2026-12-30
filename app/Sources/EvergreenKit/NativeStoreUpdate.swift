@@ -17,7 +17,8 @@ struct NativeStoreUpdate {
 
     static var isAvailable: Bool { installer != nil && DBStoreIsAvailable() }
 
-    static func install(id: UInt64, app: ManagedApp, process: UpdaterProcess) async throws {
+    static func install(id: UInt64, reviewedVersion: String, app: ManagedApp, process: UpdaterProcess) async throws {
+        try Task.checkCancellation()
         guard let installer, isAvailable else {
             throw EngineFailure("Direct App Store updates are unavailable in this build.")
         }
@@ -25,6 +26,7 @@ struct NativeStoreUpdate {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: staging) }
+        try Task.checkCancellation()
         let result: Download = try await withCheckedThrowingContinuation { continuation in
             DBStoreUpdate(id, staging) { installed, package, receipt, message in
                 if let message {
@@ -34,7 +36,10 @@ struct NativeStoreUpdate {
                 }
             }
         }
+        // An ID-only Store request can finish installation itself. The caller must verify
+        // the resulting copy even if cancellation arrived while the request was pending.
         if result.installed { return }
+        try Task.checkCancellation()
         guard let package = result.package, let receipt = result.receipt else {
             throw EngineFailure("The App Store didn’t return the update files.")
         }
@@ -48,11 +53,15 @@ struct NativeStoreUpdate {
               StoreBundleInstaller.versionIncreases(oldVersion: app.metadata.version, oldBuild: app.metadata.build,
                                                    newVersion: updated.version, newBuild: updated.build)
         else { throw EngineFailure("The downloaded update couldn’t be matched to a newer App Store version.") }
+        guard StoreBundleInstaller.matchesReview(updated.version, reviewedVersion: reviewedVersion) else {
+            throw EngineFailure("The downloaded version changed. Check for updates again.")
+        }
         try validateInstallTool(installer)
 
         var message: NSString?
+        try Task.checkCancellation()
         let status = DBRunStoreInstaller(installer, [candidate, receipt.path, app.path, app.bundleID,
-                                                     app.metadata.version, app.metadata.build], &message)
+                                                     app.metadata.version, app.metadata.build, reviewedVersion], &message)
         if status == errAuthorizationCanceled { throw CancellationError() }
         guard status == errAuthorizationSuccess else {
             throw EngineFailure("macOS didn’t authorize the update. You can finish it in the App Store.")
