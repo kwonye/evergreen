@@ -16,11 +16,10 @@ struct MenuBarPanel: View {
         model.hasPackageManagers ? model.updates.updateCount(in: .packages) : 0
     }
 
-    private var batchUpdateCount: Int {
-        model.updates.allBatchCandidates.count
-    }
-
     var body: some View {
+        let count = model.updates.allBatchCandidates.count
+        let request = UpdateReviewRequest.menuBar(hasPackageManagers: model.hasPackageManagers)
+        let reviewDisabled = model.updates.reviewDisabledReason(request, count: count)
         let runStatus = MenuBarRunStatus(isInstalling: model.updates.installingID != nil,
                                          isChecking: model.updates.isChecking,
                                          isRunningSchedule: model.scheduler.isBusy,
@@ -48,7 +47,7 @@ struct MenuBarPanel: View {
                             .background(.white.opacity(0.92), in: Capsule())
                     }
                 }
-                Text(model.scheduler.waitingForNetwork ? "Scheduled updates are waiting for a network connection." : runStatus.message)
+                Text(model.busyReason ?? (model.scheduler.waitingForNetwork ? "Scheduled updates are waiting for a network connection." : runStatus.message))
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.80))
                     .fixedSize(horizontal: false, vertical: true)
@@ -66,16 +65,17 @@ struct MenuBarPanel: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                menuRow("Update All…", icon: "arrow.down.circle.fill",
-                        badge: batchUpdateCount > 0 ? batchUpdateCount : nil, accent: true) {
-                    model.pendingCombinedBatch = true
-                    showWindow(model.defaultUpdatesSection)
+                menuRow(model.updates.reviewState.isPreparing ? "Preparing Review…" : "Update All…", icon: "arrow.down.circle.fill",
+                        badge: reviewDisabled == nil && count > 0 ? count : nil, accent: true) {
+                    if model.updates.requestReview(request) { showWindow(model.defaultUpdatesSection) }
                 }
-                .disabled(!model.updates.canCheck)
+                .disabled(reviewDisabled != nil)
+                .help(reviewDisabled ?? "Check again and review all app and package updates")
+                .accessibilityHint(reviewDisabled ?? "Checks again and opens a review across apps and packages.")
                 .accessibilityIdentifier("menuBar.updateAll")
 
                 menuRow("Open \(AppInfo.displayName)", icon: "macwindow", badge: totalPending > 0 ? totalPending : nil) {
-                    showWindow(model.defaultUpdatesSection)
+                    showWindow(model.updates.reviewState.isActive ? nil : model.defaultUpdatesSection)
                 }
                 .accessibilityIdentifier("menuBar.open")
 

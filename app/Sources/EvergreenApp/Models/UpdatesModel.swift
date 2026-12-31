@@ -18,9 +18,14 @@ final class UpdatesModel {
     }
 
     struct RowFailure: Equatable {
+        let offer: UpdateItem
         let message: String
         let recommendsHistory: Bool
         let offersAppStore: Bool
+
+        @MainActor func applies(to item: UpdateItem) -> Bool {
+            item.action == .install && item.status == offer.status && UpdatesModel.matchesOffer(item, offer)
+        }
     }
 
     struct RecentUpdate: Identifiable, Equatable {
@@ -62,8 +67,10 @@ final class UpdatesModel {
     var isStoppingBatch: Bool { installStopMode != .none }
     private(set) var rowFailures: [String: RowFailure] = [:]
     private(set) var recentUpdates: [RecentUpdate] = []
+    private(set) var reviewState: UpdateReviewState = .idle
     private var completedInBatch = 0
-    private var isBatchRun = false
+    private var batchTotal: Int?
+    private var isBatchRun: Bool { batchTotal != nil }
     private(set) var checkedAt: Date?
     /// The alert on screen. Its actions belong to this one message, so dismissing the alert
     /// or showing another message can't carry them over.
@@ -91,10 +98,10 @@ final class UpdatesModel {
     init(app: AppModel) { self.app = app }
 
     var isBusy: Bool { isChecking || state.isLoading || installingID != nil || isFinalizingInstall || isEnablingStoreUpdates }
-    var canCheck: Bool { !isBusy && app.isEngineReady && !app.scheduler.isBusy && !app.selfUpdate.isInstalling }
+    private var canRefresh: Bool { !isBusy && app.isEngineReady && !app.scheduler.isBusy && !app.selfUpdate.isInstalling }
+    var canCheck: Bool { canRefresh && !reviewState.isActive }
     var canCancelCheck: Bool { isChecking && !isCancellingCheck && !isEnablingStoreUpdates }
     var canCancelInstall: Bool { installingID != nil && !isCancellingInstall }
-    var hasPendingQueue: Bool { !queuedItems.isEmpty }
     var canStopAfterCurrent: Bool {
         installingID != nil && installStopMode == .none && !queuedItems.isEmpty
     }
@@ -105,6 +112,7 @@ final class UpdatesModel {
 
     func canQueue(_ item: UpdateItem) -> Bool {
         item.action == .install
+            && !reviewState.isActive
             && !app.scheduler.isBusy
             && !app.selfUpdate.isInstalling
             && !isChecking
@@ -134,10 +142,8 @@ final class UpdatesModel {
     }
 
     var activeBatchProgress: (current: Int, total: Int)? {
-        guard installingID != nil else { return nil }
-        let total = completedInBatch + 1 + queuedItems.count
-        guard isBatchRun || total > 1 else { return nil }
-        return (completedInBatch + 1, total)
+        guard installingID != nil, let batchTotal, batchTotal > 1 else { return nil }
+        return (completedInBatch + 1, batchTotal)
     }
 
     func batchProgress(in scope: Scope) -> (current: Int, total: Int)? {
@@ -177,11 +183,14 @@ final class UpdatesModel {
     }
 
     func dequeue(_ id: String) {
-        queuedItems.removeAll { $0.id == id }
+        guard let index = queuedItems.firstIndex(where: { $0.id == id }) else { return }
+        queuedItems.remove(at: index)
+        batchTotal? -= 1
     }
 
     func cancelCheck() {
         guard canCancelCheck else { return }
+        reviewState.clearRequest()
         isCancellingCheck = true
         activeCheckTask?.cancel()
     }
@@ -222,35 +231,63 @@ final class UpdatesModel {
     func requestCheck() { refreshQueue.request(.check) }
     func requestInventory() { refreshQueue.request(.inventory) }
 
+    func reviewDisabledReason(_ request: UpdateReviewRequest, count: Int) -> String? {
+        if app.showingSetup { return "Finish setup or choose Not Now before reviewing updates." }
+        if error != nil { return "Dismiss the update message in the main window first." }
+        guard canCheck else { return app.busyReason ?? "Wait for the current check to finish." }
+        return request.unavailableReason(count: count, checked: checkedAt != nil)
+    }
+
+    @discardableResult
+    func requestReview(_ request: UpdateReviewRequest) -> Bool {
+        guard reviewDisabledReason(request, count: items.count(where: request.includes)) == nil,
+              app.launchOptions.snapshotDirectory == nil else { return false }
+        reviewState = .checking(request)
+        guard startCheck() != nil else {
+            reviewState = .idle
+            return false
+        }
+        return true
+    }
+
+    func clearReviewRequest(in scope: Scope, filtersChanged: Bool = false) {
+        reviewState.clearRequest(in: scope, filtersChanged: filtersChanged)
+    }
+
+    func dismissReview(_ review: UpdateBatchSelection) {
+        reviewState.dismiss(review)
+    }
+
+    /// SwiftUI can keep the main window's views alive after the window closes.
+    /// Discovery may finish in the background, but never reopen a review for it.
+    func closeReview() {
+        reviewState = .idle
+    }
+
     func check() async {
+        guard canCheck else { return }
         await startCheck()?.value
     }
 
-    @discardableResult
-    func startCheck(onSuccess: (() -> Void)? = nil) -> Task<Void, Never>? {
-        guard canCheck, app.launchOptions.snapshotDirectory == nil else { return nil }
+    private func startCheck() -> Task<Void, Never>? {
+        guard canRefresh, app.launchOptions.snapshotDirectory == nil else { return nil }
         automaticChecksEnabled = true
         error = nil
         requestCheck()
-        return refreshIfNeeded(onSuccess: onSuccess)
+        return refreshIfNeeded()
     }
 
     @discardableResult
-    func refreshIfNeeded(onSuccess: (() -> Void)? = nil) -> Task<Void, Never>? {
+    func refreshIfNeeded() -> Task<Void, Never>? {
         guard let client = app.client,
-              let job = refreshQueue.takeIfReady(automaticChecksEnabled && canCheck, at: Date()) else { return nil }
+              let job = refreshQueue.takeIfReady(automaticChecksEnabled && canRefresh, at: Date()) else { return nil }
         // The app owns the task so leaving the pane doesn't cancel a refresh.
         switch job {
         case .check:
+            if case .empty = reviewState { reviewState = .idle }
             isChecking = true
             isCancellingCheck = false
-            let task = Task {
-                await performCheck(client)
-                // Capture the review before a queued inventory refresh can start.
-                guard !Task.isCancelled, app.client === client, canCheck, state == .loaded,
-                      checkedAt != nil, refreshQueue.pending != .check else { return }
-                onSuccess?()
-            }
+            let task = Task { await performCheck(client) }
             activeCheckTask = task
             return task
         case .inventory:
@@ -265,6 +302,8 @@ final class UpdatesModel {
                     // Returning to the window may have queued this inventory during a cancelled check.
                     // Keep the rows unchecked until a new check is requested or the cooldown ends.
                     if !checkWasCancelled { requestCheck() }
+                } else if state == .loaded {
+                    reconcileFailures()
                 }
                 refreshIfNeeded()
             }
@@ -272,7 +311,8 @@ final class UpdatesModel {
     }
 
     @discardableResult
-    private func reloadInventory(preserving previous: UpdateCheckCache? = nil, problems: UpdateProblems? = nil) async -> [UpdateItem]? {
+    private func reloadInventory(preserving previous: UpdateCheckCache? = nil, publish: Bool = true,
+                                 problems: UpdateProblems? = nil) async -> [UpdateItem]? {
         guard let client = app.client else { return nil }
         state = .loading
         await app.refreshPackageManagerAvailability()
@@ -282,11 +322,11 @@ final class UpdatesModel {
             let inventory = loaded.items
             unavailableManagers = loaded.unavailableManagers
             displayedWhitelist = patterns
-            if cacheClient !== client, let cached = await client.cachedUpdateCheck(), cached.matchesConfig,
+            if publish, cacheClient !== client, let cached = await client.cachedUpdateCheck(), cached.matchesConfig,
                let completed = cached.check.checkedAt, !cached.check.allowsAutomaticCheck(at: Date()) {
                 items = cached.check.restore(into: inventory)
                 if !isChecking, !items.contains(where: { $0.status == .readyToCheck }) { checkedAt = completed }
-            } else {
+            } else if publish {
                 items = previous?.restore(into: inventory) ?? inventory
             }
             cacheClient = client
@@ -302,12 +342,25 @@ final class UpdatesModel {
         }
     }
 
+    /// A review is prepared from one complete fresh scan. Partial results must
+    /// neither reshuffle the window during preflight nor inherit an old offer.
+    @MainActor private final class ReviewResults {
+        var rows: [String: UpdateItem] = [:]
+        func record(_ row: UpdateItem) { rows[row.id] = row }
+    }
+
     private func performCheck(_ client: EngineClient) async {
         checkWasCancelled = false
         defer {
             isChecking = false
             isCancellingCheck = false
             activeCheckTask = nil
+            if reviewState.isPreparing {
+                let valid = !Task.isCancelled && app.client === client && state == .loaded && error == nil
+                reviewState.finishCheck(items: items, running: Self.liveRunningApps(),
+                                        completed: valid && checkedAt != nil,
+                                        superseded: valid && refreshQueue.pending == .check)
+            }
             if !isEnablingStoreUpdates {
                 Task { @MainActor [weak self] in
                     await self?.app.scheduler.runQueuedIfReady()
@@ -319,7 +372,8 @@ final class UpdatesModel {
         let started = Date()
         let fingerprint = await client.updateConfigFingerprint()
         let batch = app.telemetry.problems?.begin()
-        guard let inventory = await reloadInventory(problems: batch?.problems) else {
+        let reviewResults = reviewState.isPreparing ? ReviewResults() : nil
+        guard let inventory = await reloadInventory(publish: reviewResults == nil, problems: batch?.problems) else {
             app.telemetry.capture(.checkFinished, ["outcome": Task.isCancelled ? "cancelled" : "failed"])
             return
         }
@@ -328,13 +382,17 @@ final class UpdatesModel {
         do {
             try Task.checkCancellation()
             try await client.checkForUpdates(inventory) { [weak self] result in
-                await self?.replace(result)
+                if let reviewResults { await reviewResults.record(result) }
+                else { await self?.replace(result) }
             }
             try Task.checkCancellation()
             guard await client.updateConfigFingerprint() == fingerprint, refreshQueue.pending != .check else {
                 requestCheck()
                 return
             }
+            try Task.checkCancellation()
+            if let reviewResults { items = inventory.map { reviewResults.rows[$0.id] ?? $0 } }
+            reconcileFailures()
             if let batch {
                 items.forEach(batch.problems.checked)
                 app.telemetry.problems?.submit(batch)
@@ -351,10 +409,23 @@ final class UpdatesModel {
                 checkWasCancelled = true
                 app.telemetry.capture(.checkFinished, ["outcome": "cancelled"])
             } else {
-                self.error = "The check couldn’t finish. Try again."
+                // A visible review explains the failed refresh inline.
+                if reviewState.selection == nil { self.error = "The check couldn’t finish. Try again." }
                 app.telemetry.capture(.checkFinished, ["outcome": "failed"])
             }
         }
+    }
+
+    private func reconcileFailures() {
+        guard !rowFailures.isEmpty else { return }
+        rowFailures = items.reduce(into: [:]) { remaining, item in
+            if let failure = failure(for: item) { remaining[item.id] = failure }
+        }
+    }
+
+    func failure(for item: UpdateItem) -> RowFailure? {
+        guard let failure = rowFailures[item.id], failure.applies(to: item) else { return nil }
+        return failure
     }
 
     func enableStoreUpdates(for target: UpdateItem? = nil) async {
@@ -413,44 +484,40 @@ final class UpdatesModel {
         return item.withRunningStatus(apps.contains(ApplicationIdentity(bundleID: id, path: path)))
     }
 
-    func install(_ item: UpdateItem) async {
-        await enqueue(item)
-    }
-
-    func enqueue(_ item: UpdateItem) async {
+    func enqueue(_ item: UpdateItem) {
         guard canQueue(item) else { return }
-        rowFailures.removeValue(forKey: item.id)
         if installingID != nil {
             queuedItems.append(item)
-            isBatchRun = true
+            batchTotal = completedInBatch + 1 + queuedItems.count
             return
         }
-        guard canCheck, let client = app.client,
-              let task = startInstallTask([item], asBatch: false, client: client) else { return }
-        await task.value
-    }
-
-    func installAll(_ approved: [UpdateItem], in scope: Scope) async {
         guard canCheck, let client = app.client else { return }
-        let targets = reviewedTargets(approved, in: batchCandidates(in: scope))
-        guard !targets.isEmpty, let task = startInstallTask(targets, asBatch: true, client: client) else { return }
-        await task.value
+        _ = startInstallTask([item], asBatch: false, client: client)
     }
 
-    @discardableResult
-    func startInstallSelection(_ approved: [UpdateItem]) -> Bool {
-        guard canCheck, let client = app.client else { return false }
-        let selected = reviewedTargets(approved, in: allBatchCandidates)
-        guard !selected.isEmpty else { return false }
-        return startInstallTask(selected, asBatch: selected.count > 1, client: client) != nil
+    func reviewIssue(_ review: UpdateBatchSelection) -> String? {
+        guard reviewState.selection === review else { return "This review has ended." }
+        guard canRefresh else { return app.busyReason ?? "Wait for the current activity to finish." }
+        guard checkedAt != nil else { return "The check couldn’t finish. Cancel and check for updates again." }
+        guard refreshQueue.pending != .check, review.matches(allBatchCandidates) else {
+            return "The update list changed. Cancel and review updates again."
+        }
+        return nil
     }
 
-    func installSelection(_ approved: [UpdateItem]) async {
-        guard canCheck, let client = app.client else { return }
-        let selected = reviewedTargets(approved, in: allBatchCandidates)
-        guard !selected.isEmpty,
-              let task = startInstallTask(selected, asBatch: selected.count > 1, client: client) else { return }
-        await task.value
+    /// Keep the last check, validation of the user's choices and reservation of
+    /// the queue in the same main-actor turn. A stale sheet cannot submit twice.
+    func submitReview(_ review: UpdateBatchSelection) -> String? {
+        if let issue = reviewIssue(review) { return issue }
+        if review.deselectChangedApps(running: Self.liveRunningApps()) {
+            return "Evergreen deselected apps that opened or closed. Review your selection before continuing."
+        }
+        let selected = review.selectedTargets
+        guard let client = app.client, !selected.isEmpty,
+              startInstallTask(selected, asBatch: selected.count > 1, client: client) != nil else {
+            return "Select updates to install."
+        }
+        return nil
     }
 
     static func matchesOffer(_ live: UpdateItem, _ reviewed: UpdateItem) -> Bool {
@@ -458,19 +525,6 @@ final class UpdatesModel {
             && live.installedVersion == reviewed.installedVersion && live.installedBuild == reviewed.installedBuild
             && live.offeredVersion == reviewed.offeredVersion && live.isMacAppStoreApp == reviewed.isMacAppStoreApp
             && live.repository == reviewed.repository && live.hasSameUpdateRoute(as: reviewed)
-    }
-
-    private func reviewedTargets(_ approved: [UpdateItem], in candidates: [UpdateItem]) -> [UpdateItem] {
-        let current = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        guard approved.allSatisfy({ item in
-            guard let live = current[item.id] else { return false }
-            return Self.matchesOffer(live, item)
-        }) else {
-            error = "The update list changed. Review it again before installing."
-            return []
-        }
-        // The installer also checks that the reviewed running state still matches.
-        return deduplicated(approved)
     }
 
     private func deduplicated(_ targets: [UpdateItem]) -> [UpdateItem] {
@@ -506,7 +560,8 @@ final class UpdatesModel {
         installProgress = InstallProgress(phase: .preparing)
         queuedItems = Array(deduped.dropFirst())
         installStopMode = .none
-        isBatchRun = asBatch || deduped.count > 1
+        batchTotal = asBatch || deduped.count > 1 ? deduped.count : nil
+        reviewState = .idle
         completedInBatch = 0
         error = nil
     }
@@ -521,32 +576,21 @@ final class UpdatesModel {
 
     private func runInstallLoop(first: UpdateItem,
                                 using installer: (UpdateItem) async throws -> UpdateItem) async {
-        defer {
-            installingID = nil
-            installingScope = nil
-            installProgress = nil
-            queuedItems.removeAll()
-            installStopMode = .none
-            isBatchRun = false
-            completedInBatch = 0
-            isFinalizingInstall = false
-        }
-        var messages: [String] = []
-        var offersAppStore = false
-        var offersHistory = false
+        var failures: [RowFailure] = []
         var cancelled = false
         let batch = app.telemetry.problems?.begin()
         var nextItem: UpdateItem? = first
         while let item = nextItem {
             if installStopMode == .cancelling || Task.isCancelled {
                 cancelled = true
-                queuedItems.removeAll()
-                if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             }
             installingScope = Scope.packages.includes(item) ? .packages : .software
             installingID = item.id
             installProgress = InstallProgress(phase: .preparing)
+            // A retry replaces the previous attempt only once it actually starts.
+            // Removing it from the queue must leave the original failure intact.
+            failures.removeAll { $0.offer.id == item.id }
             rowFailures.removeValue(forKey: item.id)
 
             do {
@@ -556,30 +600,28 @@ final class UpdatesModel {
                 recordRecentUpdate(from: item, to: updated)
             } catch is CancellationError {
                 cancelled = true
-                queuedItems.removeAll()
-                if isBatchRun { messages.append("Update All stopped. Any remaining apps can be updated later.") }
                 break
             } catch {
                 if !Task.isCancelled && installStopMode != .cancelling { batch?.problems.installFailed(item, error: error) }
                 let recommendsHistory = (error as? UpdateInstallFailure)?.recommendsHistory == true
-                rowFailures[item.id] = RowFailure(
+                let failure = RowFailure(
+                    offer: item,
                     message: error.localizedDescription,
                     recommendsHistory: recommendsHistory,
                     offersAppStore: item.isMacAppStoreApp
                 )
-                messages.append("\(item.name)\n\(error.localizedDescription)")
-                offersAppStore = offersAppStore || item.isMacAppStoreApp
-                // A batch can't point to one app's History, so only a single install offers it.
-                offersHistory = !isBatchRun && recommendsHistory
+                rowFailures[item.id] = failure
+                failures.append(failure)
             }
             completedInBatch += 1
-            if installStopMode != .none {
-                queuedItems.removeAll()
-                break
-            }
+            if installStopMode != .none { break }
             nextItem = queuedItems.isEmpty ? nil : queuedItems.removeFirst()
         }
         let stopped = cancelled || installStopMode != .none
+        var messages = failures.map { "\($0.offer.name)\n\($0.message)" }
+        if cancelled && isBatchRun { messages.append("Updates stopped. You can try the remaining updates later.") }
+        // A batch can't point to one app's History.
+        let offersHistory = !isBatchRun && failures.contains(where: \.recommendsHistory)
         app.telemetry.problems?.submit(batch)
         app.telemetry.capture(.installFinished, [
             "outcome": stopped ? "cancelled" : (messages.isEmpty ? "completed" : "failed"),
@@ -591,7 +633,7 @@ final class UpdatesModel {
         installProgress = nil
         queuedItems.removeAll()
         installStopMode = .none
-        isBatchRun = false
+        batchTotal = nil
         completedInBatch = 0
         await Task { @MainActor [app] in
             await app.history.refresh()
@@ -600,12 +642,18 @@ final class UpdatesModel {
         isFinalizingInstall = false
         if !messages.isEmpty {
             presentedError = PresentedError(message: messages.joined(separator: "\n\n"),
-                                            offersAppStore: offersAppStore, offersHistory: offersHistory)
+                                            offersAppStore: failures.contains(where: \.offersAppStore),
+                                            offersHistory: offersHistory)
         }
         requestInventory()
-        Task { @MainActor [weak self] in
-            await self?.app.scheduler.runQueuedIfReady()
-            self?.refreshIfNeeded()
+        if app.scheduler.hasQueuedRun {
+            Task { @MainActor [weak self] in
+                await self?.app.scheduler.runQueuedIfReady()
+                self?.refreshIfNeeded()
+            }
+        } else {
+            // Reserve the refresh before another click can target pre-install rows.
+            refreshIfNeeded()
         }
     }
 

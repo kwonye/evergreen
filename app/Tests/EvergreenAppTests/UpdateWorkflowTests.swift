@@ -75,6 +75,53 @@ struct UpdateWorkflowTests {
         #expect(updates.rowFailures[target.id] == nil)
     }
 
+    @Test func failedAttemptCannotFollowAReplacementOfferOrClaimSuccess() async throws {
+        let app = appModel()
+        let updates = app.updates
+        let target = appItem("Canvas")
+        let other = brewItem("terminalkit")
+        await updates.performInstall([target, other], asBatch: true) { item in
+            if item.id == target.id { throw EngineFailure("Verification failed.") }
+            return updatedCopy(item)
+        }
+        let failure = try #require(updates.rowFailures[target.id])
+        #expect(failure.applies(to: target))
+        #expect(!failure.applies(to: updatedCopy(target)))
+        #expect(!failure.applies(to: appItem("Canvas", offered: "3.0")))
+        var replaced = target
+        replaced.routeID = "different route"
+        #expect(!failure.applies(to: replaced))
+        #expect(updates.recentUpdates.map(\.id) == [other.id])
+        #expect(updates.error?.contains(target.name) == true)
+    }
+
+    @Test(arguments: [true, false])
+    func retryDuringBatchReportsOnlyUnresolvedFailures(removeRetry: Bool) async {
+        let app = appModel()
+        let updates = app.updates
+        let first = appItem("Canvas", store: true)
+        let second = brewItem("terminalkit")
+        var attempts = [String]()
+        await updates.performInstall([first, second], asBatch: true) { item in
+            attempts.append(item.id)
+            if attempts.count == 1 { throw EngineFailure("Couldn’t update Canvas.") }
+            if item.id == second.id {
+                updates.enqueue(first)
+                #expect(updates.isQueued(first.id))
+                if removeRetry {
+                    updates.dequeue(first.id)
+                    #expect(updates.failure(for: first) != nil)
+                }
+            }
+            return updatedCopy(item)
+        }
+        #expect(attempts == (removeRetry ? [first.id, second.id] : [first.id, second.id, first.id]))
+        #expect(updates.offerAppStoreOnError == removeRetry)
+        #expect((updates.error != nil) == removeRetry)
+        #expect((updates.failure(for: first) != nil) == removeRetry)
+        #expect(updates.recentUpdates.contains { $0.id == first.id } == !removeRetry)
+    }
+
     @Test func recentUpdatesTracksCompletedVersionsAndClearsByScope() async {
         let app = appModel()
         let updates = app.updates
@@ -126,8 +173,8 @@ struct UpdateWorkflowTests {
         await withCheckedContinuation { alphaStarted = $0 }
         #expect(updates.installingID == alpha.id)
         #expect(updates.canQueue(beta))
-        await updates.enqueue(beta)
-        await updates.enqueue(gamma)
+        updates.enqueue(beta)
+        updates.enqueue(gamma)
         #expect(updates.isQueued(beta.id))
         #expect(updates.isQueued(gamma.id))
 
@@ -166,8 +213,11 @@ struct UpdateWorkflowTests {
 
         await withCheckedContinuation { alphaStarted = $0 }
         #expect(updates.canStopAfterCurrent)
+        #expect(updates.activeBatchProgress?.total == 2)
         updates.stopAfterCurrent()
         #expect(updates.isStoppingBatch)
+        #expect(updates.activeBatchProgress?.current == 1)
+        #expect(updates.activeBatchProgress?.total == 2)
 
         releaseAlpha?.resume()
         await runTask.value
@@ -232,7 +282,7 @@ struct UpdateWorkflowTests {
         #expect(updates.batchProgress(in: .software)?.current == 1)
         #expect(updates.batchProgress(in: .software)?.total == 3)
 
-        await updates.enqueue(beta)
+        updates.enqueue(beta)
         #expect(updates.batchProgress(in: .software)?.total == 3)
 
         updates.dequeue(beta.id)
@@ -283,7 +333,7 @@ struct UpdateWorkflowTests {
         #expect(updates.canCancelInstall)
         #expect(updates.queuedItems.isEmpty)
 
-        await updates.enqueue(gamma)
+        updates.enqueue(gamma)
         #expect(updates.queuedItems.isEmpty)
 
         releaseAlpha?.resume()
@@ -316,6 +366,7 @@ struct UpdateWorkflowTests {
         await withCheckedContinuation { alphaStarted = $0 }
         updates.cancelCurrentInstall()
         #expect(updates.isCancellingInstall)
+        #expect(updates.activeBatchProgress?.total == 2)
         #expect(!updates.isStoppingAfterCurrent)
         #expect(updates.isStoppingBatch)
         #expect(!updates.canCancelInstall)
@@ -326,7 +377,7 @@ struct UpdateWorkflowTests {
         releaseAlpha?.resume()
         await runTask.value
 
-        #expect(updates.error == "Update All stopped. Any remaining apps can be updated later.")
+        #expect(updates.error == "Updates stopped. You can try the remaining updates later.")
         #expect(updates.installingID == nil)
     }
 
@@ -349,6 +400,21 @@ struct UpdateWorkflowTests {
         updates.dismissError(id: secondID)
         #expect(updates.error == nil)
         #expect(updates.errorID == nil)
+    }
+
+    @Test func menuReviewCannotTakeOverSetupOrAnUpdateMessage() {
+        let app = appModel()
+        let updates = app.updates
+        let request = UpdateReviewRequest.menuBar(hasPackageManagers: true)
+        app.showingSetup = true
+        #expect(updates.reviewDisabledReason(request, count: 1)?.contains("setup") == true)
+        #expect(!updates.requestReview(request))
+        #expect(app.showingSetup)
+        app.showingSetup = false
+        updates.error = "Check failed"
+        #expect(updates.reviewDisabledReason(request, count: 1)?.contains("message") == true)
+        #expect(!updates.requestReview(request))
+        #expect(updates.error == "Check failed")
     }
 
     @Test func appModelActivityAndGatesTrackInstallStopAndCancel() async throws {

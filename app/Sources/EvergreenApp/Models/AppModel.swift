@@ -76,6 +76,7 @@ final class AppModel {
         case idle
         case loadingInventory
         case checkingUpdates(cancelling: Bool)
+        case reviewingUpdates
         case enablingStoreUpdates
         case installingUpdates(cancelling: Bool, stoppingAfterCurrent: Bool)
         case finalizingInstall
@@ -107,8 +108,12 @@ final class AppModel {
     /// Sidebar selection, persisted across launches (a `--pane` launch argument overrides it).
     var selection: SidebarSection? {
         didSet {
+            // Menu and keyboard navigation can change panes behind a sheet.
+            // Retire its approval before the new pane can receive input.
+            guard selection != oldValue else { return }
+            if let review = updates.reviewState.selection { updates.dismissReview(review) }
             // Snapshot/QA runs must not overwrite the user's remembered pane.
-            if selection != oldValue, launchOptions.snapshotDirectory == nil {
+            if launchOptions.snapshotDirectory == nil {
                 UserDefaults.standard.set(selection?.rawValue, forKey: DefaultsKey.selection)
             }
         }
@@ -145,6 +150,7 @@ final class AppModel {
     @ObservationIgnored private var configFingerprint: String?
 
     var hasCompletedSetup: Bool { UserDefaults.standard.bool(forKey: DefaultsKey.setupCompleted) }
+    var showingSetup = false
 
     var shouldOfferSetup: Bool {
         !hasCompletedSetup && !UserDefaults.standard.bool(forKey: DefaultsKey.setupPostponed)
@@ -249,6 +255,13 @@ final class AppModel {
         }
         let workspace = NSWorkspace.shared.notificationCenter
         returnObservers = [
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil,
+                                                   queue: .main) { [weak self] notification in
+                guard let window = notification.object as? NSWindow else { return }
+                MainActor.assumeIsolated {
+                    if window === self?.mainWindow { self?.updates.closeReview() }
+                }
+            },
             NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
                                                    queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refreshOnReturn() }
@@ -272,7 +285,6 @@ final class AppModel {
     var settingsRequest = 0
     var requestedSettingsTab: String?
     var whitelistAddRequest = 0
-    var pendingCombinedBatch = false
 
     func openSettings(tab: String? = nil) {
         requestedSettingsTab = tab
@@ -308,6 +320,7 @@ final class AppModel {
         if updates.isFinalizingInstall { return .finalizingInstall }
         if updates.isChecking { return .checkingUpdates(cancelling: updates.isCancellingCheck) }
         if updates.state.isLoading { return .loadingInventory }
+        if updates.reviewState.selection != nil { return .reviewingUpdates }
         return .idle
     }
 
@@ -318,6 +331,7 @@ final class AppModel {
         case .loadingInventory: "Loading installed apps and packages…"
         case .checkingUpdates(cancelling: true): "Stopping update check…"
         case .checkingUpdates(cancelling: false): "Checking for updates…"
+        case .reviewingUpdates: "Finish reviewing updates in the main window."
         case .enablingStoreUpdates: "Enabling in-app App Store updates…"
         case .installingUpdates(cancelling: true, _): "Cancelling current update…"
         case .installingUpdates(_, stoppingAfterCurrent: true): "Finishing current update…"
@@ -349,7 +363,7 @@ final class AppModel {
         if isApplying { return "Check again after the current update run finishes." }
         if activity.isBusy {
             return switch activity {
-            case .starting, .loadingInventory: busyReason
+            case .starting, .loadingInventory, .reviewingUpdates: busyReason
             default: "Check again after the current update check finishes."
             }
         }
@@ -507,6 +521,7 @@ final class AppModel {
         client = newClient
         configFingerprint = await newClient.updateConfigFingerprint()
         updates.requestCheck()
+        showingSetup = shouldOfferSetup
         engineState = .ready
         async let inventoryLoad: Void = inventory.refresh()
         async let historyLoad: Void = history.refresh()

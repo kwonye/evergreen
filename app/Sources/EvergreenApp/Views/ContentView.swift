@@ -3,7 +3,6 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var model: AppModel
-    @State private var showingSetup = false
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
@@ -86,12 +85,14 @@ struct ContentView: View {
         }
         .task {
             await model.startIfNeeded()
-            if model.shouldOfferSetup { showingSetup = true }
             if let directory = model.launchOptions.snapshotDirectory {
                 await Snapshotter.run(model: model, directory: directory)
             }
         }
-        .sheet(isPresented: $showingSetup) { SetupView(model: model) }
+        .sheet(item: reviewBinding) { review in
+            UpdateBatchReview(model: model.updates, review: review)
+        }
+        .sheet(isPresented: $model.showingSetup) { SetupView(model: model) }
         .onAppear {
             if model.launchOptions.openSettings { openSettings() }
         }
@@ -108,6 +109,13 @@ struct ContentView: View {
         } message: {
             Text(model.config.actionError ?? "")
         }
+    }
+
+    private var reviewBinding: Binding<UpdateBatchSelection?> {
+        let current = model.updates.reviewState.selection
+        return Binding(get: { model.updates.reviewState.selection }, set: { selection in
+            if selection == nil, let current { model.updates.dismissReview(current) }
+        })
     }
 
     private var missedBannerSubtitle: String {
@@ -150,18 +158,15 @@ struct ContentView: View {
             case .all:
                 UpdatesView(model: model.updates, config: model.config, scope: .all,
                             activity: model.activity, busyReason: model.busyReason,
-                            canEditConfig: model.canEditConfiguration,
-                            pendingCombinedBatch: $model.pendingCombinedBatch)
+                            canEditConfig: model.canEditConfiguration)
             case .updates:
                 UpdatesView(model: model.updates, config: model.config, scope: .software,
                             activity: model.activity, busyReason: model.busyReason,
-                            canEditConfig: model.canEditConfiguration,
-                            pendingCombinedBatch: $model.pendingCombinedBatch)
+                            canEditConfig: model.canEditConfiguration)
             case .packages:
                 UpdatesView(model: model.updates, config: model.config, scope: .packages,
                             activity: model.activity, busyReason: model.busyReason,
-                            canEditConfig: model.canEditConfiguration,
-                            pendingCombinedBatch: $model.pendingCombinedBatch)
+                            canEditConfig: model.canEditConfiguration)
             case .whitelist:
                 WhitelistView(config: model.config, inventory: model.inventory,
                               addRequest: model.whitelistAddRequest,

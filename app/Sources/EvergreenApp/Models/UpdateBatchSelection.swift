@@ -1,8 +1,13 @@
 import EvergreenKit
 import Foundation
+import Observation
 
 /// Capture the user's scope before refreshing. The menu bar explicitly requests all updates.
 struct UpdateReviewRequest: Equatable {
+    static func menuBar(hasPackageManagers: Bool) -> Self {
+        Self(scope: hasPackageManagers ? .all : .software, filter: .updates, search: "", combined: true)
+    }
+
     let scope: UpdatesModel.Scope
     let filter: UpdateResultsFilter
     let search: String
@@ -22,10 +27,65 @@ struct UpdateReviewRequest: Equatable {
         let action = isFiltered ? "Update Matches" : "Update All"
         return count > 0 ? "\(action) (\(count))…" : "\(action)…"
     }
+
+    func unavailableReason(count: Int, checked: Bool) -> String? {
+        guard count == 0 else { return nil }
+        if isFiltered { return "No matching updates are ready to install." }
+        return checked ? "No updates are ready to install. Check for updates again to refresh the list." : nil
+    }
+}
+
+/// One request spans the window, menu and any replacement scan. A presented
+/// selection belongs to exactly one sheet, including during dismissal.
+@MainActor
+enum UpdateReviewState {
+    case idle
+    case checking(UpdateReviewRequest)
+    case ready(UpdateBatchSelection)
+    case empty(UpdateReviewRequest)
+
+    var isActive: Bool { isPreparing || selection != nil }
+
+    var isPreparing: Bool {
+        if case .checking = self { return true }
+        return false
+    }
+
+    var selection: UpdateBatchSelection? {
+        if case .ready(let review) = self { return review }
+        return nil
+    }
+
+    mutating func finishCheck(items: [UpdateItem], running: Set<ApplicationIdentity>, completed: Bool, superseded: Bool) {
+        guard case .checking(let request) = self else { return }
+        guard !superseded else { return }
+        guard completed else { self = .idle; return }
+        if let review = UpdateBatchSelection(request: request, items: items, running: running) {
+            self = .ready(review)
+        } else {
+            self = .empty(request)
+        }
+    }
+
+    mutating func clearRequest(in scope: UpdatesModel.Scope? = nil, filtersChanged: Bool = false) {
+        switch self {
+        case .checking(let request) where request.combined && filtersChanged: break
+        case .checking(let request), .empty(let request):
+            guard scope == nil || request.scope == scope || (filtersChanged && request.combined) else { return }
+            self = .idle
+        case .idle, .ready: break
+        }
+    }
+
+    mutating func dismiss(_ review: UpdateBatchSelection) {
+        if selection === review { self = .idle }
+    }
 }
 
 /// Only reviewed rows can ever be selected, even after changing bulk selection or restart options.
-struct UpdateBatchSelection: Identifiable {
+@MainActor
+@Observable
+final class UpdateBatchSelection: Identifiable {
     struct Row: Identifiable {
         let item: UpdateItem
         let location: String?
@@ -49,11 +109,10 @@ struct UpdateBatchSelection: Identifiable {
     var skipRunning = false
     private var excludedIDs = Set<String>()
 
-    @MainActor
     init?(request: UpdateReviewRequest, items: [UpdateItem], running: Set<ApplicationIdentity>) {
         isFiltered = request.isFiltered
-        showsAllDespiteFilter = request.combined && (request.filter.category != .all || !request.search.isEmpty)
-        let candidates = isFiltered ? items.filter(request.includes) : items.filter(\.isBatchCandidate)
+        showsAllDespiteFilter = request.combined
+        let candidates = request.isFiltered ? items.filter(request.includes) : items.filter(\.isBatchCandidate)
         let preview = UpdateBatchPreview(targets: candidates, visibleIDs: nil, identifyingAmong: items)
         let rows = zip(candidates, preview.rows).map { item, label in
             Row(item: UpdatesModel.withLiveRunningStatus(item, running: running), location: label.location)
@@ -67,10 +126,17 @@ struct UpdateBatchSelection: Identifiable {
     var rows: [Row] { includeSecondary ? primary + secondary : primary }
     var selectedTargets: [UpdateItem] { rows.filter(isSelected).map(\.item) }
 
+    func matches(_ candidates: [UpdateItem]) -> Bool {
+        let current = Dictionary(grouping: candidates, by: \.id)
+        return selectedTargets.allSatisfy { item in
+            guard let matches = current[item.id], matches.count == 1, let live = matches.first else { return false }
+            return live.isBatchCandidate && UpdatesModel.matchesOffer(live, item)
+        }
+    }
+
     /// Stop before starting the queue if any approved app opened or closed during review.
     /// Refresh only the selection so a skipped app can never be added by a change in state.
-    @MainActor
-    mutating func deselectChangedApps(running: Set<ApplicationIdentity>) -> Bool {
+    func deselectChangedApps(running: Set<ApplicationIdentity>) -> Bool {
         let selected = Set(selectedTargets.map(\.id))
         var changed = Set<String>()
         func refresh(_ row: Row) -> Row {
@@ -89,7 +155,7 @@ struct UpdateBatchSelection: Identifiable {
     func isSkipped(_ row: Row) -> Bool { skipRunning && row.item.isRunning }
     func isSelected(_ row: Row) -> Bool { !isSkipped(row) && !excludedIDs.contains(row.id) }
 
-    mutating func select(_ row: Row, _ selected: Bool) {
+    func select(_ row: Row, _ selected: Bool) {
         guard !isSkipped(row) else { return }
         if selected { excludedIDs.remove(row.id) } else { excludedIDs.insert(row.id) }
     }
@@ -99,7 +165,7 @@ struct UpdateBatchSelection: Identifiable {
         return !eligible.isEmpty && eligible.allSatisfy(isSelected)
     }
 
-    mutating func toggleAll() {
+    func toggleAll() {
         let selectAll = !allEligibleSelected
         for row in rows { select(row, selectAll) }
     }

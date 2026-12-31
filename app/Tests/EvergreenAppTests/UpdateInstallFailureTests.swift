@@ -155,7 +155,7 @@ struct UpdateInstallFailureTests {
             Beta
             The update couldn’t finish installing. See History for details.
 
-            Update All stopped. Any remaining apps can be updated later.
+            Updates stopped. You can try the remaining updates later.
             """)
         #expect(!updates.offerHistoryOnError)
         #expect(updates.offerAppStoreOnError)

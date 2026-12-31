@@ -10,7 +10,6 @@ struct UpdatesView: View {
     var activity: AppModel.Activity = .idle
     var busyReason: String? = nil
     var canEditConfig: Bool = true
-    var pendingCombinedBatch: Binding<Bool> = .constant(false)
     @Environment(\.undoManager) private var undoManager
     @State private var runningApps = Set<ApplicationIdentity>()
     @State private var search = ""
@@ -18,9 +17,6 @@ struct UpdatesView: View {
     @State private var priorSelection: UpdateResultsFilter?
     @State private var expandedIDs: Set<String> = []
     @State private var storeConfirmation: UpdateItem?
-    @State private var batchConfirmation: UpdateBatchSelection?
-    @State private var pendingReview: UpdateReviewRequest?
-    @State private var emptyReviewMessage: String?
 
     private var filter: UpdateResultsFilter {
         selection ?? .initial(for: scopedItems, searching: !search.isEmpty)
@@ -181,35 +177,20 @@ struct UpdatesView: View {
         .navigationTitle(title)
         .searchable(text: $search, placement: .toolbar,
                     prompt: isAll ? "App, package, status, or action" : (isPackages ? "Package, manager, status, or action" : "App name, status, or action"))
-        .onAppear {
-            refreshRunningApps()
-            consumeCombinedBatchRequest()
-        }
-        .onDisappear { pendingReview = nil }
-        .onChange(of: scope) {
-            pendingReview = nil
-            emptyReviewMessage = nil
+        .onAppear { refreshRunningApps() }
+        .onDisappear { model.clearReviewRequest(in: scope) }
+        .onChange(of: scope) { previous, _ in
+            model.clearReviewRequest(in: previous)
             selection = nil
             priorSelection = nil
             expandedIDs.removeAll()
         }
-        .onChange(of: search) { resultsChanged() }
-        .onChange(of: selection) { resultsChanged() }
-        .onChange(of: model.isChecking) {
-            if model.isChecking { emptyReviewMessage = nil }
-            else { pendingReview = nil }
-        }
-        .onChange(of: model.installingID) { emptyReviewMessage = nil }
+        .onChange(of: search) { model.clearReviewRequest(in: scope, filtersChanged: true) }
+        .onChange(of: selection) { model.clearReviewRequest(in: scope, filtersChanged: true) }
         .onChange(of: model.checkedAt) {
             if model.checkedAt != nil, selection == .incomplete, coverage.incompleteCount == 0 {
                 selectFilter(priorSelection)
             }
-        }
-        .onChange(of: pendingCombinedBatch.wrappedValue) { _, requested in
-            if requested { consumeCombinedBatchRequest() }
-        }
-        .onChange(of: model.state) {
-            consumeCombinedBatchRequest()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification))
@@ -220,7 +201,6 @@ struct UpdatesView: View {
             if !canCheck {
                 storeConfirmation = nil
             } else {
-                consumeCombinedBatchRequest()
                 Task { await model.syncInventoryIfNeeded() }
             }
         }
@@ -234,49 +214,12 @@ struct UpdatesView: View {
         } message: { item in
             Text("The App Store lists version \(item.offeredVersion) for \(item.name). Evergreen will check again before updating. macOS may ask for administrator approval.\n\n\(UpdateRowPresentation.storeVersionNotice)")
         }
-        .sheet(item: $batchConfirmation) { selection in
-            UpdateBatchReview(model: model, busyReason: busyReason, review: selection)
-        }
-    }
-
-    private func resultsChanged() {
-        emptyReviewMessage = nil
-        if pendingReview?.combined == false { pendingReview = nil }
     }
 
     private func selectFilter(_ next: UpdateResultsFilter?) {
         guard next != selection else { return }
         priorSelection = next == .incomplete ? selection : nil
         selection = next
-    }
-
-    private func consumeCombinedBatchRequest() {
-        guard pendingCombinedBatch.wrappedValue else { return }
-        if model.installingID != nil || model.isFinalizingInstall || model.isEnablingStoreUpdates {
-            pendingCombinedBatch.wrappedValue = false
-            return
-        }
-        guard model.canCheck else { return }
-        pendingCombinedBatch.wrappedValue = false
-        requestBatchReview(combined: true)
-    }
-
-    private func requestBatchReview(combined: Bool) {
-        guard model.canCheck else { return }
-        var request = reviewRequest
-        request.combined = combined
-        pendingReview = request
-        model.startCheck {
-            guard pendingReview == request else { return }
-            pendingReview = nil
-            refreshRunningApps()
-            batchConfirmation = UpdateBatchSelection(request: request, items: model.items, running: runningApps)
-            if batchConfirmation == nil {
-                emptyReviewMessage = request.isFiltered
-                    ? "No matching updates are ready to install."
-                    : "Check finished. Nothing was installed."
-            }
-        }
     }
 
     // MARK: - Hero Banner
@@ -319,7 +262,7 @@ struct UpdatesView: View {
         let request = reviewRequest
         let count = model.items.count(where: request.includes)
         let fraction = model.installingID != nil ? model.installProgress?.fractionCompleted : nil
-        let showIndeterminateSpinner = model.isChecking || model.isEnablingStoreUpdates
+        let showIndeterminateSpinner = model.isChecking || model.state.isLoading || model.isEnablingStoreUpdates
             || activity == .runningScheduledUpdates || activity == .finalizingInstall
             || activity == .installingSelfUpdate
             || (model.installingID != nil && fraction == nil && model.activeBatchProgress == nil)
@@ -349,11 +292,12 @@ struct UpdatesView: View {
                     Button {
                         model.cancelCurrentInstall()
                     } label: {
-                        Label(model.isCancellingInstall ? "Cancelling…" : "Cancel", systemImage: "xmark.circle")
+                        Label(model.isCancellingInstall ? "Cancelling…" : (model.canStopAfterCurrent ? "Cancel All" : "Cancel"),
+                              systemImage: "xmark.circle")
                     }
                     .buttonStyle(HeroButtonStyle(prominent: false))
                     .disabled(!model.canCancelInstall)
-                    .help(model.isCancellingInstall ? "Cancelling current update…" : "Cancel current update")
+                    .help(model.canStopAfterCurrent ? "Cancel the current update and clear the queue" : "Cancel the current update")
                     .accessibilityIdentifier("\(accessibilityPrefix).cancelInstall")
                 }
             } else if model.isEnablingStoreUpdates {
@@ -404,15 +348,19 @@ struct UpdatesView: View {
     }
 
     private func reviewButton(_ request: UpdateReviewRequest, count: Int) -> some View {
-        let canReview = !request.isFiltered || count > 0
+        let disabledReason = model.reviewDisabledReason(request, count: count)
+        let preparing = model.reviewState.isPreparing && !model.isCancellingCheck
+        let title = preparing ? "Preparing Review…" : request.buttonTitle(count: model.isChecking ? 0 : count)
+        let hint = disabledReason ?? "Check again and review what to install"
         return Button {
-            requestBatchReview(combined: false)
+            model.requestReview(request)
         } label: {
-            Label(request.buttonTitle(count: count), systemImage: "arrow.down.circle.fill")
+            Label(title, systemImage: preparing ? "hourglass" : "arrow.down.circle.fill")
         }
-        .buttonStyle(HeroButtonStyle(prominent: true))
-        .disabled(!model.canCheck || !canReview)
-        .help(busyReason ?? (canReview ? "Check again and review what to install" : "No matching updates are ready to install."))
+        .buttonStyle(HeroButtonStyle(prominent: disabledReason == nil))
+        .disabled(disabledReason != nil)
+        .help(hint)
+        .accessibilityHint(hint)
         .accessibilityIdentifier("\(accessibilityPrefix).updateAll")
     }
 
@@ -538,10 +486,13 @@ struct UpdatesView: View {
         }
         if model.isChecking {
             if model.isCancellingCheck { return "Stopping update check…" }
+            if model.reviewState.isPreparing { return "You’ll review the latest updates before installing." }
             if isAll { return "Checking installed apps, packages, and macOS…" }
             return isPackages ? "Checking installed packages…" : "Checking installed apps and macOS…"
         }
-        if let emptyReviewMessage { return emptyReviewMessage }
+        if case .empty(let request) = model.reviewState, request.combined || request.scope == scope {
+            return request.isFiltered ? "No matching updates are ready to install." : "Check finished. Nothing was installed."
+        }
         if let checkedAt = model.checkedAt {
             let last = "Last checked \(checkedAt.relativeDescription)"
             return coverage.detail.map { "\(last) · \($0)" } ?? last
@@ -662,11 +613,12 @@ struct UpdatesView: View {
                     canQueue: model.canQueue(current),
                     isAnotherInstalling: model.installingID != nil && model.installingID != current.id,
                     isQueued: model.isQueued(current.id),
+                    cancelsQueue: model.canStopAfterCurrent,
                     isCancellingInstall: model.isCancellingInstall,
                     isStoppingBatch: model.isStoppingBatch,
                     busyReason: busyReason,
                     installProgress: presentation.isInstalling ? model.installProgress : nil,
-                    failure: model.rowFailures[current.id],
+                    failure: model.failure(for: current),
                     isExpanded: expandedIDs.contains(current.id),
                     whitelistLabel: exactWhitelist != nil ? "Remove from Whitelist" : (matchedByPattern ? nil : "Add to Whitelist"),
                     canEditWhitelist: canEditConfig,
@@ -681,7 +633,7 @@ struct UpdatesView: View {
                     },
                     activate: {
                         if current.action == .install {
-                            Task { await model.enqueue(current) }
+                            model.enqueue(current)
                         } else if current.action == .enableStoreUpdates {
                             storeConfirmation = current
                         } else {
@@ -690,7 +642,7 @@ struct UpdatesView: View {
                     },
                     onCancelInstall: { model.cancelCurrentInstall() },
                     onDequeue: { model.dequeue(current.id) },
-                    onRetry: { Task { await model.enqueue(current) } },
+                    onRetry: { model.enqueue(current) },
                     onShowHistory: { model.showHistory() },
                     onOpenAppStore: { model.openAppStore() },
                     onDismissFailure: { model.dismissFailure(for: current.id) },
@@ -936,6 +888,7 @@ private struct UpdateCardRow: View {
     let canQueue: Bool
     let isAnotherInstalling: Bool
     let isQueued: Bool
+    let cancelsQueue: Bool
     let isCancellingInstall: Bool
     let isStoppingBatch: Bool
     let busyReason: String?
@@ -1230,8 +1183,8 @@ private struct UpdateCardRow: View {
                     .buttonStyle(.plain)
                     .disabled(isCancellingInstall)
                     .opacity(isCancellingInstall ? 0.45 : 1)
-                    .help(isCancellingInstall ? "Cancelling update…" : "Cancel update")
-                    .accessibilityLabel("Cancel update for \(item.name)")
+                    .help(cancelsQueue ? "Cancel the current update and clear the queue" : "Cancel update")
+                    .accessibilityLabel(cancelsQueue ? "Cancel update for \(item.name) and clear the queue" : "Cancel update for \(item.name)")
                 }
             } else if isQueued {
                 HStack(spacing: 5) {
@@ -1348,11 +1301,9 @@ private struct MicroBadge: View {
 
 // MARK: - Batch Confirmation Sheet
 
-private struct UpdateBatchReview: View {
+struct UpdateBatchReview: View {
     let model: UpdatesModel
-    let busyReason: String?
-    @State var review: UpdateBatchSelection
-    @Environment(\.dismiss) private var dismiss
+    @Bindable var review: UpdateBatchSelection
     @State private var submissionError: String?
 
     private func reviewTitle(_ selected: [UpdateItem]) -> String {
@@ -1382,6 +1333,7 @@ private struct UpdateBatchReview: View {
     var body: some View {
         let rows = review.rows
         let selected = review.selectedTargets
+        let issue = model.reviewIssue(review)
         let runningCount = rows.count { $0.item.isRunning }
         let allSelected = !review.isFiltered && selected.count == rows.count && rows.count > 1
         return VStack(alignment: .leading, spacing: 14) {
@@ -1396,7 +1348,7 @@ private struct UpdateBatchReview: View {
             }
 
             if review.isFiltered || review.showsAllDespiteFilter {
-                Label(review.isFiltered ? "Only matching updates are included." : "Update All ignores this window’s filters.",
+                Label(review.isFiltered ? "Only matching updates are included." : "Includes all eligible updates, regardless of window filters.",
                       systemImage: "line.3.horizontal.decrease.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1447,24 +1399,15 @@ private struct UpdateBatchReview: View {
                 }
             }
 
-            if !model.canCheck {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(busyReason ?? "Wait for the current activity to finish.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
-            if let submissionError {
+            if let message = issue ?? submissionError, model.reviewState.selection === review {
                 Label {
-                    Text(submissionError).fixedSize(horizontal: false, vertical: true)
+                    Text(message).fixedSize(horizontal: false, vertical: true)
                 } icon: {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    if model.isBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    }
                 }
                 .font(.callout)
             }
@@ -1475,20 +1418,17 @@ private struct UpdateBatchReview: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Cancel", role: .cancel) { model.dismissReview(review) }
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("updateBatchReview.cancel")
                 let action = allSelected ? "Update All" : "Update"
                 Button(selected.isEmpty ? action : "\(action) (\(selected.count))") {
-                    if review.deselectChangedApps(running: UpdatesModel.liveRunningApps()) {
-                        submissionError = "Evergreen deselected apps that opened or closed. Review your selection before continuing."
-                    } else if model.startInstallSelection(review.selectedTargets) {
-                        dismiss()
-                    } else {
-                        submissionError = busyReason ?? "The update list changed. Cancel and review updates again."
-                    }
+                    submissionError = model.submitReview(review)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selected.isEmpty || !model.canCheck)
+                .disabled(selected.isEmpty || issue != nil)
+                .accessibilityIdentifier("updateBatchReview.confirm")
+                .accessibilityHint(issue ?? (selected.isEmpty ? "Select at least one update." : "Installs only the selected updates."))
                 .keyboardShortcut(.defaultAction)
             }
         }
