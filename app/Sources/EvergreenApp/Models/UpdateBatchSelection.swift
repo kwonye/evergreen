@@ -69,7 +69,9 @@ enum UpdateReviewState {
 
     mutating func clearRequest(in scope: UpdatesModel.Scope? = nil, filtersChanged: Bool = false) {
         switch self {
-        case .checking(let request) where request.combined && filtersChanged: break
+        // A menu check belongs to the window. Discovery can replace its starting
+        // pane when package managers change. Cancel Check passes no pane.
+        case .checking(let request) where request.combined && scope != nil: break
         case .checking(let request), .empty(let request):
             guard scope == nil || request.scope == scope || (filtersChanged && request.combined) else { return }
             self = .idle

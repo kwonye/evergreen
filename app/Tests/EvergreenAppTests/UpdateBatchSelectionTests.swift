@@ -65,13 +65,29 @@ struct UpdateBatchSelectionTests {
     }
 
     @Test(arguments: [true, false])
-    func menuReviewBelongsToThePaneItOpens(hasPackageManagers: Bool) {
+    func menuReviewSurvivesPaneReplacementAndUsesFreshItems(hasPackageManagers: Bool) throws {
         let request = UpdateReviewRequest.menuBar(hasPackageManagers: hasPackageManagers)
-        #expect(request.combined)
+        var flow = UpdateReviewState.checking(request)
+        // Inventory can remove All Updates or discover packages during the check.
+        flow.clearRequest(in: request.scope)
+        flow.clearRequest(in: .software, filtersChanged: true)
+        flow.clearRequest(in: .packages)
+        #expect(flow.isPreparing)
+        let canvas = app("Canvas")
+        let package = try tool(.npm)
+        let fresh = hasPackageManagers ? [canvas] : [canvas, package]
+        flow.finishCheck(items: fresh, running: [], completed: true, superseded: false)
+        let review = try #require(flow.selection)
+        #expect(review.showsAllDespiteFilter)
+        #expect(review.selectedTargets == fresh)
+    }
+
+    @Test func leavingTheOriginatingPaneStillRetiresALocalReview() {
+        let request = UpdateReviewRequest(scope: .all, filter: .updates, search: "")
         var flow = UpdateReviewState.checking(request)
         flow.clearRequest(in: .packages)
         #expect(flow.isPreparing)
-        flow.clearRequest(in: hasPackageManagers ? .all : .software)
+        flow.clearRequest(in: .all)
         flow.finishCheck(items: [app("Canvas")], running: [], completed: true, superseded: false)
         #expect(flow.selection == nil)
     }

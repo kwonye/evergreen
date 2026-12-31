@@ -108,10 +108,13 @@ final class AppModel {
     /// Sidebar selection, persisted across launches (a `--pane` launch argument overrides it).
     var selection: SidebarSection? {
         didSet {
-            // Menu and keyboard navigation can change panes behind a sheet.
-            // Retire its approval before the new pane can receive input.
             guard selection != oldValue else { return }
-            if let review = updates.reviewState.selection { updates.dismissReview(review) }
+            // Pending menu reviews can move between update panes. History and
+            // Whitelist have no progress or cancel controls. Never carry an
+            // already presented approval onto a different pane.
+            if selection == .history || selection == .whitelist || updates.reviewState.selection != nil {
+                updates.closeReview()
+            }
             // Snapshot/QA runs must not overwrite the user's remembered pane.
             if launchOptions.snapshotDirectory == nil {
                 UserDefaults.standard.set(selection?.rawValue, forKey: DefaultsKey.selection)
