@@ -86,22 +86,37 @@ struct NativeStoreUpdate {
         }
     }
 
-    private static func extractApp(_ payload: URL, bundleID: String) throws -> String {
+    /// Locate the unique candidate. The caller must still verify its App Store signature.
+    static func packagedApp(in payload: URL, bundleID: String) throws -> String? {
         let fm = FileManager.default
         guard let root = canonicalPath(payload.path),
-              let files = fm.enumerator(at: payload, includingPropertiesForKeys: [.isDirectoryKey],
-                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+              let files = fm.enumerator(at: payload, includingPropertiesForKeys: [.isPackageKey],
+                                        options: [.skipsHiddenFiles]) else {
             throw EngineFailure("The App Store update couldn’t be unpacked.")
         }
-        var matches: [String] = []
-        for case let url as URL in files where url.pathExtension == "app" {
+        var match: String?
+        for case let url as URL in files {
+            // pkgutil expands component packages into .pkg directories containing the payload.
+            // Descend into those, but keep other packages and app helpers opaque.
+            guard url.pathExtension == "app" else {
+                if url.pathExtension != "pkg", try url.resourceValues(forKeys: [.isPackageKey]).isPackage == true {
+                    files.skipDescendants()
+                }
+                continue
+            }
             files.skipDescendants()
             if let path = canonicalPath(url.path), path.hasPrefix(root + "/"),
                (try? BundleMetadata.info(path)["CFBundleIdentifier"] as? String) == bundleID {
-                matches.append(path)
+                guard match == nil else { return nil }
+                match = path
             }
         }
-        guard matches.count == 1, let app = matches.first, StoreBundleInstaller.isStoreSigned(app, bundleID: bundleID) else {
+        return match
+    }
+
+    private static func extractApp(_ payload: URL, bundleID: String) throws -> String {
+        guard let app = try packagedApp(in: payload, bundleID: bundleID),
+              StoreBundleInstaller.isStoreSigned(app, bundleID: bundleID) else {
             throw EngineFailure("The App Store package doesn’t contain a single verifiable copy of this app.")
         }
         return app
