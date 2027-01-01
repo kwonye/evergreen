@@ -197,6 +197,40 @@ struct UpdateCatalogTests {
         #expect(unmatched == nil)
     }
 
+    @Test(arguments: [false, true])
+    func scheduledReleaseRetainsCurrentRunningCopy(buildOnly: Bool) async throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("Sample.app")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let app = sample(path: try #require(canonicalPath(bundle.path)))
+        let metadata = BundleMetadata(version: buildOnly ? "" : "1.0", build: "1.0", executable: app.metadata.executable,
+                                      fingerprint: "", hints: [], executableSource: "plist")
+        let running = ManagedApp(bundleID: app.bundleID, name: app.name, path: app.path, processes: app.processes,
+                                 metadata: metadata, stale: false)
+        let closed = ManagedApp(bundleID: app.bundleID, name: app.name, path: app.path, processes: [],
+                                metadata: metadata, stale: false)
+        let rows = Data("""
+        [{"version":"1.0","deprecated":false,"disabled":false,
+          "artifacts":[{"app":["Sample.app"]},{"uninstall":[{"quit":"com.example.App"}]}]}]
+        """.utf8)
+        let listing = try HomebrewCatalog(data: rows)
+        let unmatched = try HomebrewCatalog(data: Data("[]".utf8))
+        let process = UpdaterProcess(searchPath: root.path) { _, _ in processOutput() }
+        let catalog = try UpdateCatalog(configURL: nil, stateDirectory: root, process: process)
+        let results = try await catalog.scheduledReleases([running], only: [], fetchCatalog: { listing })
+        #expect(results.map(\.status) == [.current])
+        #expect(results.map(\.backend) == ["release"])
+        #expect(results.map(\.path) == [app.path])
+        #expect(try await catalog.scheduledReleases([running], only: [], fetchCatalog: { unmatched }).isEmpty)
+        #expect(try await catalog.scheduledReleases([closed], only: [], fetchCatalog: { listing }).isEmpty)
+
+        let config = root.appendingPathComponent("config.json")
+        try Data(#"{"restart_unmanaged":true,"restart_current":true}"#.utf8).write(to: config)
+        let restart = try UpdateCatalog(configURL: config, stateDirectory: root, process: process)
+        #expect(try await restart.scheduledReleases([running], only: [], fetchCatalog: { listing }).isEmpty)
+    }
+
     @Test func missingDownloadUsesOnlyMatchingVerifiedRelease() async throws {
         let repo = try #require(ReleaseRepository("example/app"))
         let sources: [ReleaseSource] = [.github(repo, explicit: false), .publicCatalog]
