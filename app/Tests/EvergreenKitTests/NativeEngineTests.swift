@@ -380,6 +380,133 @@ import Testing
         #expect(platform.events.contains("verify"))
     }
 
+    @Test func googleCheckUsesScopedReadOnlyOfferAndNeverInstallsWhenCurrent() throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("Helpers/GoogleSoftwareUpdate.bundle/Contents/Helpers/ksadmin")
+        let updater = root.appendingPathComponent("MacOS/GoogleUpdater")
+        for file in [helper, updater] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        let app = sample(id: "com.google.Chrome")
+        let commands = OSAllocatedUnfairLock(initialState: [[String]]())
+        let runner = UpdaterProcess { args, _ in
+            commands.withLock { $0.append(args) }
+            switch args[1] {
+            case "--print-tickets":
+                return processOutput(stdout: "productID=com.google.Chrome\nversion=1.0\nxc=<KSPathExistenceChecker:0x1 path=\(app.path)>")
+            case "--list": return processOutput(stdout: "Available updates: (\n)\n")
+            default: Issue.record("Unexpected installer command"); return processOutput(code: 1)
+            }
+        }
+        let backend = UpdateBackend(kind: .google, process: runner, executable: helper.path, identifier: app.bundleID)
+        #expect(try backend.check(app).state == .current)
+        let platform = FakePlatform([app])
+        let configFile = root.appendingPathComponent("config.json")
+        try Data(#"{"restart_current":false}"#.utf8).write(to: configFile)
+        let coordinator = UpdateCoordinator(platform: platform, config: try EngineConfiguration(url: configFile)) { _ in backend }
+        let result = coordinator.handle(app, apply: true)
+        #expect(result.status == .current)
+        #expect(result.problem == nil)
+        #expect(!platform.events.contains("quit"))
+        #expect(commands.withLock { $0.allSatisfy { $0.suffix(3) == ["--productid", app.bundleID, "--user-store"] } })
+    }
+
+    @Test func googleChangedOfferCannotInstall() throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("Helpers/GoogleSoftwareUpdate.bundle/Contents/Helpers/ksadmin")
+        for file in [helper, root.appendingPathComponent("MacOS/GoogleUpdater")] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        let app = sample(id: "com.google.Chrome")
+        let runner = UpdaterProcess { args, _ in
+            switch args[1] {
+            case "--print-tickets":
+                return processOutput(stdout: "productID=com.google.Chrome\nversion=1.0\nxc=<KSPathExistenceChecker:0x1 path=\(app.path)>")
+            case "--list":
+                return processOutput(stdout: """
+                Available updates: (
+                    {
+                    kServerProductID = "com.google.chrome";
+                    kServerDisplayVersion = "3.0.1";
+                    kServerVersion = "3.0.1";
+                    }
+                )
+                """)
+            default: Issue.record("Unexpected installer command"); return processOutput(code: 1)
+            }
+        }
+        let backend = UpdateBackend(kind: .google, process: runner, executable: helper.path, identifier: app.bundleID)
+        #expect(try UpdateCatalog.recheck(app, using: backend, reviewedVersion: "3.0.1").target == "3.0.1")
+        #expect(throws: EngineFailure.self) { try UpdateCatalog.recheck(app, using: backend, reviewedVersion: "2.0") }
+        #expect(throws: EngineFailure.self) { try backend.apply(app, reviewedTarget: "2.0") }
+    }
+
+    @Test func googleOfferIsRecheckedAndAppliedExactlyOnce() throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("Helpers/GoogleSoftwareUpdate.bundle/Contents/Helpers/ksadmin")
+        for file in [helper, root.appendingPathComponent("MacOS/GoogleUpdater")] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        let app = sample(id: "com.google.Chrome")
+        let installs = OSAllocatedUnfairLock(initialState: 0)
+        let runner = UpdaterProcess { args, _ in
+            #expect(args.suffix(3) == ["--productid", app.bundleID, "--user-store"])
+            switch args[1] {
+            case "--print-tickets":
+                return processOutput(stdout: "productID=com.google.Chrome\nversion=1.0\nxc=<KSPathExistenceChecker:0x1 path=\(app.path)>")
+            case "--list":
+                if installs.withLock({ $0 }) != 0 { return processOutput(stdout: "Available updates: (\n)\n") }
+                return processOutput(stdout: """
+                Available updates: (
+                    {
+                    kServerProductID = "com.google.Chrome";
+                    kServerDisplayVersion = "2.0.1";
+                    kServerVersion = "2.0.1";
+                    }
+                )
+                """)
+            case "--install":
+                installs.withLock { $0 += 1 }
+                return processOutput()
+            default: Issue.record("Unexpected command"); return processOutput(code: 1)
+            }
+        }
+        let backend = UpdateBackend(kind: .google, process: runner, executable: helper.path, identifier: app.bundleID)
+        #expect(try backend.check(app).target == "2.0.1")
+        _ = try backend.apply(app, reviewedTarget: "2.0.1")
+        #expect(backend.remainingUpdate(app) == nil)
+        #expect(try backend.apply(app, reviewedTarget: "2.0.1")?.outcome == "no_update")
+        #expect(installs.withLock { $0 } == 1)
+    }
+
+    @Test(arguments: ["Docker Desktop 4.103.0 is already the latest version", "Couldn’t check for updates"])
+    func dockerCoordinatorDoesNotApplyWithoutConfirmedOffer(output: String) throws {
+        let root = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let configFile = root.appendingPathComponent("config.json")
+        try Data(#"{"restart_current":false,"restart_unmanaged":true,"apps":{"com.docker.docker":{"allow_workload_interruption":true}}}"#.utf8).write(to: configFile)
+        let app = sample(id: "com.docker.docker")
+        let platform = FakePlatform([app])
+        let runner = UpdaterProcess { args, _ in
+            #expect(args == ["/docker", "desktop", "update", "--check-only"])
+            return processOutput(stdout: output)
+        }
+        let coordinator = UpdateCoordinator(platform: platform, config: try EngineConfiguration(url: configFile)) { _ in
+            UpdateBackend(kind: .docker, process: runner, executable: "/docker")
+        }
+        let outcome = coordinator.handle(app, apply: true)
+        #expect(outcome.status == (output.contains("latest version") ? .current : .unsupported))
+        #expect(!outcome.attemptedUpdate)
+        #expect(!platform.events.contains("quit"))
+    }
+
     @Test func uncertainInstallerNeverReopensOrRetries() throws {
         let app = sample()
         let platform = FakePlatform([app])

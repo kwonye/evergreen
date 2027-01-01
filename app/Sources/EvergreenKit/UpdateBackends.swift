@@ -77,7 +77,12 @@ struct UpdateBackend: Sendable {
             return UpdateCheck(state: listed ? .available : .current,
                                detail: listed ? "mas reports an update" : "mas did not list this app as outdated")
         case .docker:
-            return UpdateCheck(state: .available, detail: "Request native check/apply; availability unknown until finished")
+            let output = try process.checked([executable, "desktop", "update", "--check-only"], 120)
+            switch UpdateCatalog.dockerStatus(output) {
+            case .current: return UpdateCheck(state: .current)
+            case .available: return UpdateCheck(state: .available)
+            default: return UpdateCheck(state: .unknown, detail: "Open the app to confirm whether an update is available.")
+            }
         case .microsoft:
             return UpdateCheck(state: .unknown)
         case .google:
@@ -94,7 +99,9 @@ struct UpdateBackend: Sendable {
                   Self.field(#"(?m)^\s*version=(.+)$"#, in: output) != nil else {
                 throw EngineFailure("Google registration does not match this app path")
             }
-            return UpdateCheck(state: .available, detail: "Scoped native check/apply; availability unknown until finished")
+            let list = try process.checked([executable, "--list", "--productid", productID, "--user-store"], 120)
+            return Self.googleUpdateList(list, productID: productID) ?? UpdateCheck(
+                state: .unknown, detail: "Open the app to confirm whether an update is available.")
         case .command:
             let output = try process.checked(expand(checkArguments, app: app), 180)
             let data = try object(output)
@@ -109,8 +116,25 @@ struct UpdateBackend: Sendable {
         }
     }
 
-    /// Returns Sparkle's explicit outcome when available. Other commands expose only exit status.
-    func apply(_ app: ManagedApp) throws -> (outcome: String, detail: String)? {
+    /// Chromium's ksadmin prints an OpenStep array after this exact header.
+    /// A successful command with unexpected data is not evidence of an update.
+    static func googleUpdateList(_ output: String, productID: String) -> UpdateCheck? {
+        let lines = output.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        guard lines.first == "Available updates: (", lines.last == ")" else { return nil }
+        if lines.count == 2 { return UpdateCheck(state: .current) }
+        guard lines.count == 7, lines[1] == "{", lines[5] == "}",
+              let product = lines[2].wholeMatch(of: /kServerProductID = "([A-Za-z0-9.-]+)";/),
+              product.1.lowercased() == productID.lowercased(),
+              let display = lines[3].wholeMatch(of: /kServerDisplayVersion = "([0-9]+(?:\.[0-9]+){1,3})";/),
+              let version = lines[4].wholeMatch(of: /kServerVersion = "([0-9]+(?:\.[0-9]+){1,3})";/),
+              display.1 == version.1 else { return nil }
+        return UpdateCheck(state: .available, target: String(version.1))
+    }
+
+    /// Returns explicit outcomes when available. Never infer an upgrade solely from exit status.
+    func apply(_ app: ManagedApp, reviewedTarget: String? = nil) throws -> (outcome: String, detail: String)? {
         try Task.checkCancellation()
         switch kind {
         case .release:
@@ -143,7 +167,12 @@ struct UpdateBackend: Sendable {
             _ = try process.checked([executable, "desktop", "update", "--quiet"], 1200)
         case .google:
             let productID = identifier.isEmpty ? app.bundleID : identifier
-            _ = try check(app)
+            let fresh = try check(app)
+            if fresh.state == .current { return ("no_update", "No update was offered at install time") }
+            guard fresh.state == .available, !fresh.target.isEmpty,
+                  reviewedTarget == nil || fresh.target == reviewedTarget else {
+                throw EngineFailure("This update changed. Check for updates again.")
+            }
             try Task.checkCancellation()
             _ = try process.checked([executable, "--install", "--productid", productID, "--user-store"], 900)
         case .microsoft:
@@ -163,12 +192,10 @@ struct UpdateBackend: Sendable {
                 let result = try check(app, interactiveCatalog: true)
                 if result.requiresUserAction { return result.detail }
                 if result.state == .current { return nil }
-            case .docker:
-                let output = try process.checked([executable, "desktop", "update", "--check-only"], 120)
-                guard let status = UpdateCatalog.dockerStatus(output) else {
-                    return "Couldn’t confirm whether the update finished."
-                }
-                if status == .current { return nil }
+            case .docker, .google:
+                let result = try check(app)
+                if result.state == .current { return nil }
+                if result.state == .unknown { return "Couldn’t confirm whether the update finished." }
             default: return nil
             }
             return "An update is still available. Check for updates again."

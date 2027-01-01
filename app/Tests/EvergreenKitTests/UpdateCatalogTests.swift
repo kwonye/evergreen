@@ -72,6 +72,46 @@ struct UpdateCatalogTests {
         #expect(UpdateCatalog.dockerStatus("An update is available") == .available)
     }
 
+    @Test func dockerReadOnlyCheckDoesNotAdvertiseAnUpdateWhenCurrent() throws {
+        let app = sample(id: "com.docker.docker")
+        let runner = UpdaterProcess { args, _ in
+            #expect(args == ["/docker", "desktop", "update", "--check-only"])
+            return processOutput(stdout: "Docker Desktop 4.103.0 is already the latest version\n")
+        }
+        let backend = UpdateBackend(kind: .docker, process: runner, executable: "/docker")
+        #expect(try backend.check(app).state == .current)
+    }
+
+    @Test func dockerUnknownDoesNotAdvertiseAnInstall() throws {
+        let runner = UpdaterProcess { _, _ in processOutput(stdout: "Docker Desktop is not running") }
+        let backend = UpdateBackend(kind: .docker, process: runner, executable: "/docker")
+        #expect(try backend.check(sample(id: "com.docker.docker")).state == .unknown)
+        #expect(UpdateCatalog.dockerStatus("Docker Desktop is not up to date") != .current)
+        #expect(UpdateCatalog.dockerStatus("Unable to check whether Docker Desktop is up to date") == nil)
+        #expect(UpdateCatalog.dockerStatus("Docker Desktop 4.103.0 is already the latest version") == .current)
+        #expect(UpdateCatalog.dockerStatus("A new update is available: 4.104.0") == .available)
+        #expect(UpdateCatalog.dockerStatus("An update is available\nNo updates available") == nil)
+    }
+
+    @Test func googleUpdateListIsExactAndProductScoped() {
+        let listing = """
+        Available updates: (
+            {
+            kServerProductID = "com.google.Chrome";
+            kServerDisplayVersion = "142.0.1.2";
+            kServerVersion = "142.0.1.2";
+            }
+        )
+        """
+        #expect(UpdateBackend.googleUpdateList("Available updates: (\n)\n", productID: "com.google.Chrome")?.state == .current)
+        #expect(UpdateBackend.googleUpdateList(listing, productID: "com.google.chrome")?.target == "142.0.1.2")
+        for malformed in [listing + "\nUnexpected output", listing.replacingOccurrences(of: "com.google.Chrome", with: "com.google.Chrome.beta"),
+                          listing.replacingOccurrences(of: "kServerVersion", with: "kServerOther"),
+                          listing.replacingOccurrences(of: "142.0.1.2", with: "unverified"), "No updates available", ""] {
+            #expect(UpdateBackend.googleUpdateList(malformed, productID: "com.google.Chrome") == nil)
+        }
+    }
+
     @Test func runtimeSparkleFeedsOnlyUseSupportedStableChannels() {
         let tailscale = "io.tailscale.ipn.macsys"
         #expect(BackendRegistry.stableSparkleFeed(bundleID: tailscale, version: "1.106.5")?.absoluteString

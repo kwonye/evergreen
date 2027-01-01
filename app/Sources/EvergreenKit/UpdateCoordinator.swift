@@ -155,7 +155,7 @@ struct UpdateCoordinator {
                 result.detail = check.state == .current ? "Already up to date." : "Couldn’t confirm an update."
                 return result
             }
-            if check.state == .unknown && !config.restartUnmanaged {
+            if check.state == .unknown && (!config.restartUnmanaged || backend.kind == .docker || backend.kind == .google) {
                 result.status = .unsupported
                 result.detail = "Update availability is unknown. Evergreen leaves this app running."
                 return result
@@ -201,7 +201,7 @@ struct UpdateCoordinator {
                 installStarted = true
                 result.attemptedUpdate = true
                 result.phase = .installing
-                if let outcome = try backend.apply(app) {
+                if let outcome = try backend.apply(app, reviewedTarget: check.target) {
                     result.updateOutcome = outcome.outcome
                     result.detail = outcome.detail
                 }
@@ -218,7 +218,7 @@ struct UpdateCoordinator {
                 }
             }
             if try platform.current(app).isEmpty { try platform.relaunch(app) }
-            let (metadata, pids) = try platform.verify(app, since: started, target: check.target)
+            let (metadata, pids) = try platform.verify(app, since: started, target: result.updateOutcome == "no_update" ? "" : check.target)
             recoveryNeeded = false
             result.after = metadata.version
             result.afterBuild = metadata.build

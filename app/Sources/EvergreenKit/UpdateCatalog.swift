@@ -378,7 +378,7 @@ struct UpdateCatalog: Sendable {
                 .recheckCask(backend.identifier, reviewedVersion: reviewedVersion)
         }
         let check = try backend.check(app, interactiveCatalog: true)
-        if backend.kind == .command, check.state == .available, check.target != reviewedVersion {
+        if (backend.kind == .command || backend.kind == .google), check.state == .available, check.target != reviewedVersion {
             throw EngineFailure("This update changed. Check for updates again.")
         }
         return check
@@ -1023,7 +1023,7 @@ struct UpdateCatalog: Sendable {
             guard try platform.current(app).isEmpty else { throw EngineFailure("This app opened. Check for updates again.") }
             try Task.checkCancellation()
             outcome.phase = .installing
-            let result = try backend.apply(app)
+            let result = try backend.apply(app, reviewedTarget: check.target)
             outcome.phase = .verifying
             try platform.checkSignature(app, expectedTeam: signer)
             let after = try BundleMetadata.read(app.path, observed: [])
@@ -1181,21 +1181,6 @@ struct UpdateCatalog: Sendable {
                 switch backend.kind {
                 case .homebrew:
                     return packageResult(item, offers: await brewOffers?.value, canUpgrade: true)
-                case .google:
-                    _ = try backend.check(app) // Exact registration is required by the engine.
-                    item.status = .openUpdater
-                    item.action = .install
-                    item.detail = "Evergreen can ask this app’s updater to check and install."
-                case .docker:
-                    let output = try process.checked([backend.executable, "desktop", "update", "--check-only"], 120)
-                    if let result = Self.dockerStatus(output) {
-                        item.status = result
-                        item.action = result == .available ? .install : nil
-                    } else {
-                        item.status = .openUpdater
-                        item.action = .install
-                        item.detail = "Evergreen can ask this app’s updater to check and install."
-                    }
                 default:
                     let result = try backend.check(app, interactiveCatalog: true)
                     switch result.state {
@@ -1204,10 +1189,14 @@ struct UpdateCatalog: Sendable {
                         item.action = result.requiresUserAction ? .openApp : .install
                         item.offeredVersion = result.target
                         if result.requiresUserAction { item.detail = result.detail }
-                    case .current: item.status = .current
+                    case .current:
+                        item.status = .current
+                        item.action = nil
                     case .unknown:
                         item.status = .checkInApp
-                        item.action = .openApp
+                        // Unknown native availability is not an install offer.
+                        if backend.kind != .google || item.action == nil { item.action = .openApp }
+                        item.detail = result.detail
                     }
                 }
             case .store:
@@ -1283,10 +1272,22 @@ struct UpdateCatalog: Sendable {
     }
 
     static func dockerStatus(_ output: String) -> UpdateItem.Status? {
-        let output = output.lowercased()
-        if output.contains("up to date") || output.contains("no update available") { return .current }
-        if output.contains("update available") || output.contains("update is available") { return .available }
-        return nil
+        let lines = output.lowercased().split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!")))
+        }
+        let current = lines.contains { line in
+            ["docker desktop is up to date", "docker desktop is already up to date", "already up to date",
+             "up to date", "no update available", "no updates available", "no update is available",
+             "your docker desktop is up to date"].contains(line) ||
+                line.wholeMatch(of: /docker desktop [0-9]+(?:\.[0-9]+){1,3} is (?:already the latest version|(?:already )?up to date)/) != nil
+        }
+        let available = lines.contains { line in
+            ["an update is available", "a new update is available", "update available", "update is available", "docker desktop update available"].contains {
+                line == $0 || line.hasPrefix($0 + ": ")
+            }
+        }
+        guard current != available else { return nil }
+        return current ? .current : .available
     }
 
     enum StoreResult: Sendable { case current, available(id: String, version: String, direct: Bool) }
