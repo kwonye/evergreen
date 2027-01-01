@@ -61,6 +61,44 @@ struct NativeStoreTests {
         #expect(throws: EngineFailure.self) { try StoreReceipt(verified: data) }
     }
 
+    @Test func findsOnlyOneTopLevelAppInExpandedStoreComponents() throws {
+        let files = FileManager.default
+        let root = temporaryURL()
+        defer { try? files.removeItem(at: root) }
+        let payload = root.appendingPathComponent("expanded")
+        let id = "org.example.fixture"
+
+        func makeApp(_ url: URL, bundleID: String) throws {
+            let contents = url.appendingPathComponent("Contents")
+            try files.createDirectory(at: contents, withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": bundleID], format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        let apps = payload.appendingPathComponent("component.pkg/Payload/Applications")
+        let app = apps.appendingPathComponent("Fixture.app")
+        try makeApp(apps.appendingPathComponent("Other.app"), bundleID: "org.example.other")
+        try makeApp(apps.appendingPathComponent("Other.app/Contents/Helpers/Helper.app"), bundleID: id)
+        try makeApp(apps.appendingPathComponent("Resources.bundle/Helper.app"), bundleID: id)
+        let outside = root.appendingPathComponent("Outside.app")
+        try makeApp(outside, bundleID: id)
+        try files.createSymbolicLink(at: apps.appendingPathComponent("Link.app"), withDestinationURL: outside)
+        #expect(try NativeStoreUpdate.packagedApp(in: payload, bundleID: id) == nil)
+
+        try makeApp(app, bundleID: id)
+        let expected = try #require(canonicalPath(app.path))
+        #expect(try NativeStoreUpdate.packagedApp(in: payload, bundleID: id) == expected)
+        let second = payload.appendingPathComponent("second.pkg/Payload/Fixture.app")
+        try makeApp(second, bundleID: id)
+        #expect(try NativeStoreUpdate.packagedApp(in: payload, bundleID: id) == nil)
+
+        try files.removeItem(at: second)
+        let flat = payload.appendingPathComponent("Fixture.app")
+        try files.moveItem(at: app, to: flat)
+        let flatPath = try #require(canonicalPath(flat.path))
+        #expect(try NativeStoreUpdate.packagedApp(in: payload, bundleID: id) == flatPath)
+    }
+
     @Test func nativeStorePreflightReadsAnInstalledApp() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["DAYBREAK_STORE_TEST_APP"] else { return }
