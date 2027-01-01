@@ -754,7 +754,7 @@ struct UpdateCatalog: Sendable {
         -> (AppOutcome, InstalledPackage?) {
         var outcome = AppOutcome(package: before.package, before: before.version)
         do {
-            guard ManagedPackage.isValidVersion(offer.version) else {
+            guard before.package.acceptsOfferVersion(offer.version) else {
                 throw EngineFailure("The offered version can’t be installed.")
             }
             outcome.phase = .installing
